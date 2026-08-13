@@ -1,0 +1,18 @@
+# 直接依赖。版本为实测可用的组合。
+#
+# 另需两个命令行程序(pip 装不了):
+#   brew install ffmpeg rubberband
+# ffmpeg/ffprobe 用于解码与探测(素材扩展名是 .mp3 但实为 MP4/AAC,
+# 只能靠 ffprobe 拿到准确参数);rubberband 是 pyrubberband 的后端。
+
+numpy==2.4.6
+soundfile==0.14.0
+librosa==0.11.0
+pyloudnorm==0.2.0
+pyrubberband==0.4.0
+
+# beat_this(ISMIR 2024)直接输出 downbeat。低频能量启发式在这批素材上
+# 5/8 首判错小节头,不能用,所以这个依赖是必需的,不是可选加速。
+beat-this==1.1.0
+torch==2.13.0
+torchaudio==2.11.0

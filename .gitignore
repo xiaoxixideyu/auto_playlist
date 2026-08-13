@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# 素材与成品都很大(单是 music_wav 就 500MB),不进版本库
+music_src/
+music_wav/
+music_test/
+music_test_wav/
+out/
+
+# 分析缓存(音源分离 403MB,可重建)
+.cache/
