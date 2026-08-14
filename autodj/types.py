@@ -52,4 +52,6 @@ class Transition:
     # 渲染从未用过的窗口,报出的问题和放过的问题都不可信。
     a_window: tuple[float, float] = (0.0, 0.0)   # A 侧 ramp+crossfade 覆盖区间
     b_window: tuple[float, float] = (0.0, 0.0)   # B 侧 crossfade 覆盖区间
+    a_bar: float = 0.0   # 实际用的 A 侧小节长度(crossfade 窗内中位)
+    b_bar: float = 0.0   # 实际用的 B 侧小节长度(crossfade 窗内中位)
 

@@ -27,11 +27,28 @@ TRANSITION_BARS_MIN = 8       # ramp 长度下限(小跳变)
 TRANSITION_BARS_MAX = 24      # ramp 长度上限(大跳变)
 COMFORT_ZONE_PCT = 6.0        # CDJ ±6% 舒适区,超出此阈值按幅度拉长 ramp
 EXIT_CANDIDATES = 12          # 每处过渡在 A 上考察多少个候选退出点
-ENTRY_CANDIDATES = 10         # 在 B 上考察多少个候选进入点
 TAIL_BARS = 2                 # 过渡须在片段结束前这么多小节完成
 MAX_GAIN_DB = 12.0            # 逐首增益的上限,别把安静的歌连底噪一起推上来
 RAMP_KEYFRAMES_PER_SEC = 20   # time map 的关键帧密度
 DIP_PENALTY = 1.2             # 「退到自己的死尾巴上」的罚,单位是 dB 的倍数
+
+# 电平测量窗的地板(秒)。选锚点和算补偿时量"将要叠在一起的那段"的电平,
+# 不能只量 crossfade 那几小节 —— 人耳按十几秒判,而 fade 窗常落在一小段
+# 安静嘴上(实测窗内 −26.7dB、之后 10 秒 −11.9dB,差 15.2dB)。窗至少取
+# 12 秒,锚点与补偿看到的就是耳朵听到的那个电平。
+LEVEL_WINDOW_SEC = 12.0
+
+# `_first_rap_entry` 的进入点电平一致性:B 的进入窗(≥LEVEL_WINDOW_SEC)
+# 不得比 B 自己片段的中位电平低超过这么多 dB。低更多说明落进了 intro /
+# 安静头,那是让 verify_mix 报 +9dB 的 4:07 型失败 —— 该换一个进入点,
+# 而不是在锚点上硬补(曾试图把 quiet 头拉到中位,需 +12.8dB,被上限夹掉)。
+ENTRY_LEVEL_MAX_DB = 8.0
+
+# 进入点之后至少要剩这么多小节给退场过渡。退场要放得下 ramp(最少
+# TRANSITION_BARS_MIN)+ 退场 crossfade + TAIL_BARS,而进场 crossfade 又
+# 占掉最前面 fade 小节。不够时退场会被排到 clip.end 之外 —— Redbone 实测
+# 整个片段最后只剩 3 秒。16 覆盖 8 小节 ramp + 4 小节 crossfade 的常见配置。
+MIN_ENTRY_TAIL_BARS = 16
 SEG_GAIN_MAX_DB = 6.0         # 分段增益补偿的上限。再大就该换锚点而不是硬推
 SEG_GAIN_TRIM_DB = 2.0        # 锚点已选在常规电平上,补偿只做小幅残差修正
 SEG_GAIN_BARS = 32            # 补偿退回原样的长度(小节)
@@ -40,6 +57,10 @@ SEG_GAIN_KEEP = 0.6           # 退不回到 0,保留这个比例
 TEASE_BARS_BEFORE = 12        # 预告放在交接点前多少小节
 TEASE_LEN_BARS = 2            # 预告露多少小节
 TEASE_DB = -14.0              # 预告的音量
+TEASE_MIN_SPACING = 90.0      # 两次预告的最短间隔(秒)。毎处过渡都做预告,
+                              # 平均 54 秒一次,手法就成了背景噪声 —— 隔开。
+TEASE_AFTER_CROSSFADE = 2.0   # 预告必须落在上一处 crossfade 结束这么久之后,
+                              # 否则正赶上两首歌交接,第三首人声插进来就是串台。
 
 
 # 逐首增益里人声电平占的权重,余下给整混 LUFS。0.5 是量出来的:在 0~0.7 上
@@ -381,30 +402,54 @@ def _level_of(c, t0: float, t1: float, lift_db: float = 0.0,
 
 
 def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
-               floor: float) -> list[tuple[float, float]]:
-    """在 A 的片段里挑候选退出锚点(A 的本地时间轴)。
+               floor: float) -> list[tuple[float, float, float]]:
+    """在 A 的片段里挑候选退出锚点(A 的本地时间轴),返回
+    [(退出时刻, 该处本地 bar 长度, ramp 起点)]。
 
     `floor` 是 A **自己进场的 crossfade 结束**的本地时刻。退出点必须在它之后,
     否则 ramp 会去切一段还没放出来的素材,成品的过渡时刻就不再单调递增 ——
     这不是理论顾虑,v18 第一版实测出现过 2:58 之后接 2:38。
 
     整个 ramp + crossfade 窗口都要落在 tempo 稳定区里:crossfade 期间 A 仍在
-    响,它那一段如果换了拍,照样对不上 B。返回 [(退出时刻, 该处本地 bar 长度)]。
+    响,它那一段如果换了拍,照样对不上 B。
+
+    ramp 起点钉在网格上:从退出点往回数 `bars` 个小节就是 `ramp_at`。早期用
+    `t_exit - bar_period*bars` 算,bar_period 带 10ms 级抖动(3.0000→3.0100),
+    累计 8~16 小节后 ramp 起点偏离小节线最大 15.9% —— 变速从半拍外开始。
     """
     local = grid.bars
     want = clip.end - bar * (fade + TAIL_BARS)
     lo = max(clip.start, floor) + bar * bars
     cand = local[(local >= lo) & (local <= want + bar)]
     if not len(cand):
-        return [(float(np.clip(want, lo, max(lo, clip.end))), bar)]
+        # 没有候选:floor 太靠后(此前进入点选得过晚)。退回 clip 末尾附近
+        # 的 last resort。可能偏离网格 —— anchor_error 会记下,verify_mix
+        # 的锚点检查就真的能失败。
+        t0 = float(np.clip(want, max(lo, clip.start), clip.end - bar * fade))
+        p = grid.bar_period_over(t0, t0 + grid.local_bar_period(t0) * fade)
+        return [(t0, p, t0 - p * bars)]
+
+    def _snap(t0: float) -> float | None:
+        """t0 往回数 bars 个小节,作为 ramp 起点;放不下返回 None。"""
+        i_t = int(np.searchsorted(local, t0, side="right")) - 1
+        i_ramp = i_t - bars
+        if i_ramp < 0:
+            return None
+        ramp_at = float(local[i_ramp])
+        if ramp_at < clip.start - 1e-6 or ramp_at < floor - bar * 0.1:
+            return None
+        return ramp_at
 
     stable = []
     for t0 in cand[::-1]:
+        ramp_at = _snap(t0)
+        if ramp_at is None:
+            continue
         # 小节长度要代表整个区间,不能只看锚点那一瞬间 —— 紧邻 tempo 突变时
         # 后者会取到突变另一侧的值,和后面算比例用的 bpm_over 对不上。
         p = grid.bar_period_over(t0, t0 + grid.local_bar_period(t0) * fade)
-        if grid.tempo_stable(t0 - p * bars, t0 + p * fade):
-            stable.append((float(t0), p))
+        if grid.tempo_stable(ramp_at, t0 + p * fade):
+            stable.append((float(t0), p, float(ramp_at)))
             if len(stable) >= EXIT_CANDIDATES:
                 break
     if stable:
@@ -415,14 +460,18 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
     # 窗口,而它前面明明有两百多秒的稳定素材可用。
     scored = []
     for t0 in cand[::-1]:
+        ramp_at = _snap(t0)
+        if ramp_at is None:
+            continue
         p = grid.bar_period_over(t0, t0 + grid.local_bar_period(t0) * fade)
-        n, bad, run = grid.gap_stats(t0 - p * bars, t0 + p * fade)
-        scored.append((bad, run, -t0, float(t0), p))
+        n, bad, run = grid.gap_stats(ramp_at, t0 + p * fade)
+        scored.append((bad, run, -t0, float(t0), p, float(ramp_at)))
     scored.sort()
-    return [(s[3], s[4]) for s in scored[:EXIT_CANDIDATES]]
+    return [(s[3], s[4], s[5]) for s in scored[:EXIT_CANDIDATES]]
 
 
-def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int) -> float:
+def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int,
+                     level_check: bool = True) -> float:
     """B 的第一个「有人声」的稳定 downbeat —— 也就是 B 的 rap/verse 起点。
 
     用户反馈过:希望「A 唱完马上接 B 的 rap 开始那里」。从这种位置进,听感
@@ -430,80 +479,85 @@ def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int) -> float:
     不参与电平匹配 —— 进入点的电平由分段增益补偿处理,不该让电平把进入点
     带去中段。
 
-    判据:该 downbeat 的**起始那一小节**人声电平 ≥ -22dB。rap 开始处的第一
-    小节一定有人在唱( voc_db ≈ -20dB);intro/器乐段的小节 voc_db ≤ -28dB
-    (分离残留底噪)。之前量整个 fade 窗口的中位会被骗:7.1s 是 intro,但它的
-    4 小节窗口包含了后面 14.3s 才进的人声,中位达标了 —— 选出来是 intro
-    不是 rap 起点。
+    判据:
+    - 该 downbeat 的**起始那一小节**人声电平 ≥ -22dB。rap 开始处的第一
+      小节一定有人在唱( voc_db ≈ -20dB);intro/器乐段的小节 voc_db ≤ -28dB
+      (分离残留底噪)。用 `take(t, 1)` 量,不按时间窗 `bars_in(t, t+p)`:后者
+      的 p 带 10ms 级抖动(3.0000→3.0100),会多吃进下一个小节,把低音段拖进
+      来 —— Redbone 的人声中位 −24.8dB、片段内只有两小节勉强过线,被抖动的
+      双小节窗刷掉后,函数一路走到片段最后一个小节(离 clip.end 只有 3 秒)。
+    - 进入点之后至少要剩 MIN_ENTRY_TAIL_BARS 小节,否则退场过渡排不下,
+      a_floor 会超过 clip.end(Redbone 整段只剩 3 秒就是这个后果)。
+    - 进入点前 ≥LEVEL_WINDOW_SEC 的电平窗不得比 B 片段中位低超过
+      ENTRY_LEVEL_MAX_DB:低这么多说明落进了 intro / 安静头,听感是"B 很轻"
+      (4:07 那处窗内 −26.7dB、之后 −11.9dB,verify 报 +9.2dB)。
     """
     g, c = b.grid, b.curves
-    bars = g.bars[(g.bars >= b_clip.start) & (g.bars < b_clip.end)]
+    clip_end = b_clip.end
+    bars = g.bars[(g.bars >= b_clip.start) & (g.bars < clip_end)]
+    if not len(bars):
+        return float(b_clip.start)
+    med = float(np.median(c.rms_db[c.bars_in(b_clip.start, clip_end)]))
     for t in bars:
         p = g.bar_period_over(float(t), float(t) + g.local_bar_period(float(t)) * fade)
         if not g.tempo_stable(float(t), float(t) + p * fade):
             continue
+        if t > clip_end - p * (MIN_ENTRY_TAIL_BARS + fade):
+            continue
         # 量起始**那一小节**的人声 —— rap 第一拍就在唱;窗口太长会把 intro
         # 后面的 rap 拉进来,误判 intro 为 rap 起点
-        idx = c.bars_in(float(t), float(t) + p)
+        idx = c.take(float(t), 1)
         if not len(idx):
             continue
-        if float(np.median(c.vocal_db[idx])) >= -22.0:
-            return float(t)
+        if float(np.median(c.vocal_db[idx])) < -22.0:
+            continue
+        if level_check:
+            # 量 crossfade **之后**那一段的电平 —— 那是耳朵在混音落定后
+            # 第一个持续接收的内容,verify_mix 的 after 窗就是这里。进入段
+            # 本身正常、之后 10 秒却掉到 −25dB 的失败,量进入段的中位数是
+            # 看不见的(实测那里 entry 窗 −8.8dB、之后 −23.7dB)。
+            n_win = max(fade, int(np.ceil(LEVEL_WINDOW_SEC / max(p, 1e-3))))
+            widx = c.take(float(t) + p * fade, n_win)
+            if len(widx) and float(np.median(c.rms_db[widx])) < med - ENTRY_LEVEL_MAX_DB:
+                continue
+        return float(t)
     return float(b_clip.start)
 
 
 
 
-def _choose_anchors(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Clip,
-                    exits: list[tuple[float, float]],
-                    entries: list[tuple[float, float]],
-                    fade: int, ga_db: float, gb_db: float,
-                    bal_a: tuple[float, float] = (0.0, 0.0),
-                    bal_b: tuple[float, float] = (0.0, 0.0)):
-    """在候选里挑一对锚点,让**将要叠在一起的那段素材**电平对得上。
+def _measure(c: "BarCurves", t0: float, fade: int, bar: float) -> tuple[float, float]:
+    """电平测量的时间窗。fade 小节,但至少 LEVEL_WINDOW_SEC。
 
-    量的是 crossfade 覆盖的那一段,不是「crossfade 之前 A 还是主角的 10 秒」。
-    后者是 v17 的写法,它量的位置和实际混进去的素材差了整整一个窗口:A 的
-    退出点常常落在尾巴的淡出段,而窗口前半还是正常段,一平均就看不见了。
-
-    另外单独罚「退到自己的死尾巴上」:两侧都很轻时电平差也是 0,但那种过渡
-    听感是整场陷下去一块。用户对 #1 的原话正是这个 —— 「B 鼓点重,A 结尾舒缓」。
-
-    进入点(entries)现在带人声活跃度。偏好**靠前且有人声**的进入点 ——
-    那正是 B 的 rap/verse 起点而不是中段。用户反馈过「希望接 B 的 rap 开始
-    那里」,所以进入点选 B 自己的开头段落,而不是电平最匹配的中段。
+    选锚点和算补偿都量「将要叠在一起的那段」的电平,而人耳按十几秒判 ——
+    只量 crossfade 那几小节会落在一小段安静嘴上(实测窗内 −26.7dB、之后
+    10 秒 −11.9dB)。用 `take` 取连续小节,不因 bar 周期抖动多吃/少吃小节。
     """
-    ca, cb = a.curves, b.curves
-    a_med = float(np.median(ca.rms_db)) + lift_mix_bump(
-        ca, float(ca.bars[0]), float(ca.bars[-1]), bal_a)
-    best = None
-    for t_exit, p in exits:
-        bump_a = lift_mix_bump(ca, t_exit, t_exit + p * fade, bal_a)
-        a_db, a_pct, a_mix = _level_of(ca, t_exit, t_exit + p * fade,
-                                       bal_a[0], bump_a)
-        for b_start, b_voc in entries:
-            pb = b.grid.bar_period_over(
-                b_start, b_start + b.grid.local_bar_period(b_start) * fade)
-            bump_b = lift_mix_bump(cb, b_start, b_start + pb * fade, bal_b)
-            b_db, b_pct, b_mix = _level_of(cb, b_start, b_start + pb * fade,
-                                           bal_b[0], bump_b)
-            b_med_here = float(np.median(cb.rms_db)) + lift_mix_bump(
-                cb, float(cb.bars[0]), float(cb.bars[-1]), bal_b)
-            cost = (abs(a_mix - a_med) * DIP_PENALTY
-                    + abs(b_mix - b_med_here) * DIP_PENALTY
-                    # 轻微偏好靠后的退出点
-                    + (exits[0][0] - t_exit) * 0.02
-                    # 偏好靠前且有人声的进入点 —— 这是「接 B 的开头」的实现。
-                    # 之前用 0.02 太小,被电平项压住,结果选了 B 的中段;
-                    # 用户反馈「能听出切歌痕迹」。靠前偏好用小系数(0.05/秒),
-                    # 人声罚项用大系数(1.0) —— 这样会选「第一个有人声的
-                    # downbeat」而不是「最早的任意 downbeat」(intro 那种
-                    # 没人声的位置会被罚掉)。
-                    + (b_start - entries[0][0]) * 0.05
-                    + (1.0 - b_voc) * 1.0)
-            if best is None or cost < best[0]:
-                best = (cost, t_exit, p, b_start, pb, a_pct, b_pct, a_mix, b_mix)
-    return best[1:]
+    n = max(fade, 1, int(np.ceil(LEVEL_WINDOW_SEC / max(bar, 1e-3))))
+    idx = c.take(t0, n)
+    if not len(idx):
+        return float(t0), float(t0 + fade * bar)
+    last = idx[-1]
+    t1 = (c.bars[last + 1] if last + 1 < len(c.bars) else c.bars[last] + bar)
+    return float(c.bars[idx[0]]), float(t1)
+
+
+def _measure_after(c: "BarCurves", t0: float, fade: int, bar: float,
+                   sec: float = LEVEL_WINDOW_SEC) -> tuple[float, float]:
+    """crossfade **之后**那一段的电平窗(verify_mix 的 after 窗就是这里)。
+
+    耳朵在混音落定之后第一个持续接收的电平,不在 crossfade 里 —— 那段时间
+    A 还在响,安静段被混音盖住了。逐段补偿和进入点判据都该量这一窗:
+    B 的进入段正常、之后 10 秒掉到 −25dB 的失败,量进入段本身是看不到的。
+    """
+    t_start = t0 + fade * bar
+    n = max(1, int(np.ceil(sec / max(bar, 1e-3))))
+    idx = c.take(t_start, n)
+    if not len(idx):
+        return float(t_start), float(t_start + sec)
+    last = idx[-1]
+    t1 = (c.bars[last + 1] if last + 1 < len(c.bars) else c.bars[last] + bar)
+    return float(c.bars[idx[0]]), float(t1)
 
 
 def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Clip,
@@ -544,18 +598,23 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         # 进入点固定为 B 的第一个 rap phrase,只在 A 侧选退出点来匹配它
         b_start = b_start_fixed
         b_bar = b.grid.bar_period_over(b_start, b_start + b.grid.local_bar_period(b_start) * fade)
-        bump_b = lift_mix_bump(b.curves, b_start, b_start + b_bar * fade, bal_b)
-        b_db, b_pct, b_mix = _level_of(b.curves, b_start, b_start + b_bar * fade,
-                                       bal_b[0], bump_b)
+        b_w0, b_w1 = _measure(b.curves, b_start, fade, b_bar)
+        bump_b = lift_mix_bump(b.curves, b_w0, b_w1, bal_b)
+        b_db, b_pct, b_mix = _level_of(b.curves, b_w0, b_w1, bal_b[0], bump_b)
         # A 的退出点:优先 **phrase 边界**(每 4 个 downbeat)+ **A 鼓还在响**
         # (drums_db > -30)。用户反馈「前一首还在唱,突然就切,没有鼓点衔接」——
         # 退出点选在 breakdown(鼓停)处,B 进来时没有节拍可以接,当然生硬。
         # phrase 边界让退出落在乐句收尾(听众在等下一段),鼓在响让节拍可以连续。
         best = None
-        for t_exit, p in exits:
-            bump_a = lift_mix_bump(a.curves, t_exit, t_exit + p * fade, bal_a)
-            a_db, a_pct_here, a_mix = _level_of(a.curves, t_exit, t_exit + p * fade,
-                                               bal_a[0], bump_a)
+        for t_exit, p, ramp_at in exits:
+            # A 侧电平量退出点**之前**的那段(fade 窗够短):那是耳朵在过渡
+            # 前听到的 A 的尾巴。量窗口拖长会把前 12 秒的正常电平混进中位数,
+            # 把「A 的尾巴在往下走」整个藏掉 —— 三处 verify 报 +7dB 的失败
+            # 里两处是 A 死尾巴:窗口 −22dB、之前 10 秒只有 −12dB。
+            a_dip0, a_dip1 = t_exit - p * fade, t_exit
+            bump_a = lift_mix_bump(a.curves, a_dip0, a_dip1, bal_a)
+            a_db, a_pct_here, a_mix = _level_of(a.curves, a_dip0, a_dip1,
+                                                bal_a[0], bump_a)
             a_med = float(np.median(a.curves.rms_db)) + lift_mix_bump(
                 a.curves, float(a.curves.bars[0]), float(a.curves.bars[-1]), bal_a)
             # 退出点是不是 phrase 边界(每 4 个 downbeat)
@@ -573,21 +632,26 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
                     + (0.0 if drums_on else 1.5)
                     + (exits[0][0] - t_exit) * 0.01)
             if best is None or cost < best[0]:
-                best = (cost, t_exit, p, a_pct_here)
+                best = (cost, t_exit, p, ramp_at, a_pct_here, a_mix)
         if best is None:
-            t_exit, p = exits[0] if exits else (float(a_clip.end), bar_here)
+            t_exit = exits[0][0] if exits else float(a_clip.end)
+            p = exits[0][1] if exits else bar_here
+            ramp_at = exits[0][2] if exits else t_exit - p * bars
             a_pct_here = a_pct
+            a_mix = b_mix
         else:
-            _, t_exit, p, a_pct_here = best
+            _, t_exit, p, ramp_at, a_pct_here, a_mix = best
         a_bar = p
+        if ramp_at is None:
+            ramp_at = t_exit - a_bar * bars
 
         # 比例要按**被变速的那段素材**的实际速度算。全局 BPM 在中途变速的曲子
         # 上是错的(本批有一首 220s 处从 71.6 跳到 108);只取锚点一瞬间又容易
-        # 被网格修复的残留带偏。区间必须取 [退出点 - ramp, 退出点 + crossfade]
+        # 被网格修复的残留带偏。区间必须取 [ramp 起点, 退出点 + crossfade]
         # 整段:ramp 拉伸的是退出点**之前**那 bars 个小节,只看退出点之后就会
         # 张冠李戴 —— 实测一处过渡的 ramp 素材在 108 BPM,而比例按退出点之后的
         # 72.9 算,于是那段被按错了将近 1.5 倍的比例拉伸。
-        bpm_from = a.grid.bpm_over(t_exit - a_bar * bars, t_exit + a_bar * fade)
+        bpm_from = a.grid.bpm_over(ramp_at, t_exit + a_bar * fade)
         bpm_to = b.grid.bpm_over(b_start, b_start + b_bar * fade)
         ratio = stretch_ratio(bpm_from, bpm_to)
         nxt_bars = int(np.clip(_ramp_bars(ratio), 4, max(4, int(room))))
@@ -601,6 +665,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
             a_mix_db=a_mix, b_mix_db=b_mix)
 
         plan = {"t_exit": t_exit, "a_bar": a_bar, "b_start": b_start, "b_bar": b_bar,
+                "ramp_at": ramp_at,
                 "bpm_from": bpm_from, "bpm_to": bpm_to, "ratio": ratio,
                 "bars": bars, "fade": fade, "tech": tech,
                 "a_pct": a_pct_here, "b_pct": b_pct, "a_db": a_mix, "b_db": b_mix}
@@ -638,7 +703,7 @@ def predict_duration(order: list[int], clips: list[Clip], plans: list[dict]) -> 
     total = 0.0
     prev = clips[order[0]].start
     for p in plans:
-        ramp_at = p["t_exit"] - p["a_bar"] * p["bars"]
+        ramp_at = p.get("ramp_at", p["t_exit"] - p["a_bar"] * p["bars"])
         total += max(0.0, ramp_at - prev)
         total += (p["t_exit"] - ramp_at) / p["ratio"]
         total += p["fade"] * p["b_bar"]
@@ -647,16 +712,46 @@ def predict_duration(order: list[int], clips: list[Clip], plans: list[dict]) -> 
 
 
 def plan_set(analyses: list[TrackAnalysis], total_sec: float,
-             tries: int = 6) -> tuple[list[Clip], list[int], list[dict]]:
+             tries: int = 6) -> tuple[list[Clip], list[int], list[dict], list[int]]:
     """选段 + 排序 + 规划过渡,并把总时长收敛到 total_sec 附近。
 
     片段长度和实际损耗是互相依赖的:crossfade 多长要看两侧的能量分档,而
     片段该多长又要扣掉 crossfade。所以按预测时长反复调整每段的目标长度,
     而不是拿一个固定的「每处叠加 25 秒」去估 —— 那个估法实测差了 3.5 分钟。
+
+    返回 (clips, order, plans, kept):`kept` 是剔掉不兼容歌后保留下的
+    analyses 下标(没剔就是全下标),渲染要按它取 analyses,否则 order 的下标
+    就对不上了。
     """
     from autodj.clip import MAX_SEC, MIN_SEC, plan_clips
+    from autodj.sequence import filter_incompatible
+
+    # 先剔除和整个 set 都对不上速度的歌。它们放在任何位置都会毁掉一处过渡
+    # (放中间毁两处),而且是现成的「丢掉几首」路径:35 首 × MIN_SEC 的
+    # 理论最短 27 分钟,--minutes 20 根本要不到,只能少放几首。filter_incompatible
+    # 之前没接进流水线,sequence 那半边的 TSP/音色代价也被 clip.order_clips
+    # 取代,悬着的那半边在这里落地。
+    kept, dropped = filter_incompatible(analyses)
+    if dropped:
+        print(f"剔除 {len(dropped)} 首与整个 set 对不上速度的歌:", flush=True)
+        for i, r, j in dropped:
+            print(f"  · {analyses[i].name[:40]}  最近邻要变速 {r * 100:+.1f}%"
+                  f"(对 {analyses[j].name[:20]})")
+        analyses = [analyses[i] for i in kept]
+
+    for i, a in enumerate(analyses):
+        c = a.curves
+        if c is None:
+            continue
+        v = float(np.median(c.vocal_db))
+        m = float(np.median(c.rms_db))
+        if v > -110.0 and v - m < -13.0:
+            print(f"⚠ {a.name[:44]} 人声比整混低 {v - m:+.1f}dB"
+                  f"(选歌标准:低于 -13dB 不适合进 set)", flush=True)
 
     n = len(analyses)
+    if n < 2:
+        raise ValueError(f"筛选后只剩 {n} 首,没法排 set")
     want = float(np.clip(total_sec / n + 25.0, MIN_SEC, MAX_SEC))
     best = None
     for _ in range(tries):
@@ -673,7 +768,13 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float,
         if abs(nxt - want) < 0.5:        # 已经顶到 MIN/MAX,再调也不会动
             break
         want = nxt
-    return best[1], best[2], best[3]
+    dur = best[0]
+    if dur > total_sec + 30.0:
+        print(f"\n目标 {total_sec / 60:.0f} 分钟达不到:碎片最长就 MIN_SEC=55 秒,"
+              f"{len(analyses)} 首扣掉 {len(best[3])} 处过渡重叠后,"
+              f"最短也得 {dur / 60:.0f} 分钟。要么把 --minutes 调大,"
+              f"要么源目录少放几首。")
+    return best[1], best[2], best[3], kept
 
 
 def find_hook(b: TrackAnalysis, clip: Clip, bars: int = TEASE_LEN_BARS) -> float:
@@ -740,6 +841,8 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
     cur_origin = -fclip.start          # 本地 0 落在成品的第几秒
     a_floor = fclip.start              # A 自己进场的 crossfade 结束的本地时刻
     transitions: list[Transition] = []
+    last_tease_at = float("-inf")     # 上一次预告的成品时刻(限流)
+    prev_region_end = 0.0             # 上一处 crossfade 结束的成品时刻
 
     for k in range(1, len(ordered)):
         a, b = ordered[k - 1], ordered[k]
@@ -754,6 +857,8 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         t_exit, a_bar = plan["t_exit"], plan["a_bar"]
         b_start, b_bar = plan["b_start"], plan["b_bar"]
         ratio, bars, fade = plan["ratio"], plan["bars"], plan["fade"]
+        ramp_at = plan.get("ramp_at", t_exit - a_bar * bars)   # A 本地,钉在网格上
+        at_candidate = float(ramp_at + cur_origin - a_bar * TEASE_BARS_BEFORE)
 
         # 分段增益:把两侧「将要叠在一起的那段」的电平差补掉一半,过渡后
         # 在 SEG_GAIN_BARS 小节内平滑退回原样。逐首增益按整曲响度算,管不了
@@ -762,10 +867,15 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         # 一半的落差 —— 实测 15:15 那处差 6.3dB,按一半补完仍然跳 6.3dB。
         # plan["a_db"] / plan["b_db"] 是人声/整混的加权值,用来选窗口;gain 补偿
         # 要的是**整混跳变**,所以用 _level_of 回传的纯整混分量重算一遍。
-        bump_a = lift_mix_bump(a.curves, t_exit, t_exit + a_bar * fade, bal[k - 1])
-        bump_b = lift_mix_bump(b.curves, b_start, b_start + b_bar * fade, bal[k])
-        a_mix_db = _level_of(a.curves, t_exit, t_exit + a_bar * fade, 0.0, bump_a)[2]
-        b_mix_db = _level_of(b.curves, b_start, b_start + b_bar * fade, 0.0, bump_b)[2]
+        # A 侧量退出点前的尾巴,这是「A 死尾巴」类失败的窗口(见 plan_transition
+        # 里同一处);B 侧量 **crossfade 之后** 的一段 —— verify 的 after 窗
+        # 就是它:耳朵在混音落定后第一个持续接到的电平,补偿要对上那个。
+        a_dip0, a_dip1 = t_exit - a_bar * fade, t_exit
+        bump_a = lift_mix_bump(a.curves, a_dip0, a_dip1, bal[k - 1])
+        a_mix_db = _level_of(a.curves, a_dip0, a_dip1, 0.0, bump_a)[2]
+        b_after0, b_after1 = _measure_after(b.curves, b_start, fade, b_bar)
+        bump_b = lift_mix_bump(b.curves, b_after0, b_after1, bal[k])
+        b_mix_db = _level_of(b.curves, b_after0, b_after1, 0.0, bump_b)[2]
         # 补偿只处理「B 这一段相对 B 自己偏轻 / 偏响」,不去追平 A。
         #
         # 追平 A 是错的:A 的退出点常常落在它自己偏静的段落(-18.7dB,而全场
@@ -783,7 +893,6 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         corr_db = float(np.clip(b_med - b_mix_db, -SEG_GAIN_TRIM_DB,
                                 SEG_GAIN_TRIM_DB))
 
-        ramp_at = t_exit - a_bar * bars                    # A 本地
         n_fade = int(round(fade * b_bar * sr))
 
         # ---- A 侧 ----
@@ -833,25 +942,28 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             region = a_seg[:n] * fo[:, None] + b_seg[:n] * fi[:, None]
 
         # ---- 预告:在 A 还在独奏时露一下 B 的 hook ----
+        # 限流两条:上一处 crossfade 必须已经结束(不然正赶上两首歌交接,再插
+        # 第三首人声就是串台),且和上一次预告拉开 TEASE_MIN_SPACING(毎处过渡
+        # 都做预告,平均 54 秒一次,手法就成了背景噪声)。
         head = out[:i_ramp]
         tease_at = 0.0
-        if tease and stems and tech != "drop_cut":
+        if tease and stems and tech != "drop_cut" \
+                and at_candidate - last_tease_at >= TEASE_MIN_SPACING:
             hook_at = find_hook(b, b_clip)
             hs = slice_stems(b_path, b.audio, sr, hook_at,
                              hook_at + TEASE_LEN_BARS * b_bar)
             # 预告放在 ramp 起点之前若干小节 —— 那一段还没被变速,吸到 A 的
             # 小节线上就是真的落在小节线上。
-            at = float(np.min(np.abs(
-                a.grid.bars + cur_origin
-                - (ramp_at + cur_origin - a_bar * TEASE_BARS_BEFORE))) * 0.0
-                + ramp_at + cur_origin - a_bar * TEASE_BARS_BEFORE)
+            at = float(ramp_at + cur_origin - a_bar * TEASE_BARS_BEFORE)
             grid_out = a.grid.bars + cur_origin
-            near = grid_out[(grid_out > 1.0) & (grid_out < (i_ramp / sr))]
+            near = grid_out[(grid_out > prev_region_end + TEASE_AFTER_CROSSFADE)
+                            & (grid_out < (i_ramp / sr))]
             if len(near):
                 at = float(near[np.argmin(np.abs(near - at))])
                 head = _tease(head.copy(), sr, at,
                               hs["vocals"] * gains[k], b_bar / a_bar)
                 tease_at = at
+                last_tease_at = at
 
         b_tail = _lift_span(b.audio, b_path if stems else None, sr,
                             b_start + fade * b_bar, b_clip.end,
@@ -867,14 +979,26 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             len(b_tail), sr, corr_db, b_bar, SEG_GAIN_BARS)])
         cur_origin = a_at + n / sr - (b_start + fade * b_bar)
         a_floor = b_start + fade * b_bar
+        prev_region_end = a_at + n / sr
+
+        # 锚点误差:ramp 起点与退出点对 A 真实小节线的偏离。ramp 起点在
+        # `_pick_exit` 里钉在网格上,这里只是如实记录 —— 退场兜底分支走
+        # off-grid 位置时它大于 1%,verify_mix 的锚点检查就该真的报出来。
+        ga = a.grid
+        ne = float(ga.bars[np.argmin(np.abs(ga.bars - ramp_at))])
+        ae1 = 100.0 * abs(ramp_at - ne) / max(a_bar, 1e-9)
+        nt = float(ga.bars[np.argmin(np.abs(ga.bars - t_exit))])
+        ae2 = 100.0 * abs(t_exit - nt) / max(a_bar, 1e-9)
+        anchor_error = float(max(ae1, ae2))
 
         transitions.append(Transition(
             from_track=a.name, to_track=b.name, at=a_at, bars=bars, fade=fade,
             bpm_from=plan["bpm_from"], bpm_to=plan["bpm_to"], ratio=ratio,
-            anchor_error=0.0, tech=plan["tech"], corr_db=corr_db,
+            anchor_error=anchor_error, tech=plan["tech"], corr_db=corr_db,
             tease_at=tease_at,
             a_window=(ramp_at, t_exit + a_len),
-            b_window=(b_start, b_start + fade * b_bar)))
+            b_window=(b_start, b_start + fade * b_bar),
+            a_bar=a_bar, b_bar=b_bar))
 
     return _normalize(_fade_out_tail(out, sr, ordered[-1]), sr, target_lufs), transitions
 

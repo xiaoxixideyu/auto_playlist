@@ -17,7 +17,10 @@ from autodj.types import TrackAnalysis
 MIN_SEC, MAX_SEC = 55.0, 175.0
 HOT_PCT = 0.6          # 「高能量」的分位门槛(取 8 小节窗口的均值)
 HOT_BARS = 8           # 高能段至少要这么多小节
-W_CURVE = 2.0          # 贴合情绪曲线的权重(相对 tempo 代价)
+W_CURVE = 3.0          # 贴合情绪曲线的权重(相对 tempo 代价)。2.0 时曲线被 tempo
+                       # 项压住,35 首上 peak 段锯齿失真的主因是「贴合项的权重不够」
+                       # —— 扫 2.0~6.0,3.0 处贴合偏差从 0.138/0.481 降到
+                       # 0.112/0.369,而舒适区外过渡数不变(2/34)。
 
 # 一个片段至少要放得下:进场 crossfade + ramp + 退场 crossfade + 尾部余量。
 # 按各 8 小节加 2 小节余量算就是 26,取 28 留一点。这不是审美偏好而是硬约束 ——
@@ -139,16 +142,20 @@ def order_clips(analyses: list[TrackAnalysis], clips: list[Clip]) -> list[int]:
 
     n ≤ 12 用精确解 Held-Karp(O(2^n·n²)),否则用贪心 + 2-opt。
     35 首的 2^35 不可能算完,必须有启发式兜底。
+
+    相邻代价用 `sequence.transition_cost`:tempo + **音色** + 响度 + 置信度。
+    sequence 那半边的 order_tracks 是纯 TSP(不考虑位置),在这里被取代;
+    但 transition_cost 里的音色项是它留着唯一的意义 —— 整曲音色每首都算了
+    缓存了,排序却不参与就等于白算。
     """
-    from autodj.sequence import COMFORT_LOG2, tempo_distance
+    from autodj.sequence import transition_cost
 
     n = len(analyses)
     if n <= 2:
         return list(range(n))
 
     def trans(i: int, j: int) -> float:
-        d = tempo_distance(analyses[i].grid.bpm, analyses[j].grid.bpm)
-        return d / COMFORT_LOG2 if d <= COMFORT_LOG2 else 1.0 + (d - COMFORT_LOG2) * 40.0
+        return transition_cost(analyses[i], analyses[j])
 
     def pos(i: int, k: int) -> float:
         return abs(clips[i].energy - target_energy((k + 0.5) / n)) * W_CURVE
@@ -224,27 +231,60 @@ def _energies(analyses: list[TrackAnalysis], clips: list[Clip]) -> None:
     # 摊到目标曲线的量程上。原始值是「曲内分位 + 折叠 BPM」的加权和,落在
     # 0.3~0.7 的窄带里,而目标曲线要走到 1.0 —— 不摊开的话贴合项对所有顺序
     # 几乎一样大,等于没有这一项。
+    #
+    # 用**排名**摊而不是 min-max:min-max 会拿极值当分母,任一首的 max(比如
+    # 第一首从段首直取、天然偏高)就把其余 34 首全压进 0.4~0.6 的窄带 ——
+    # 那是 v38 情绪曲线在 peak 段锯齿失真的直接原因。排名只保留相对次序,
+    # 不复刻间距,每首都能占满量程,排序才有得挑。
     e = np.array([c.energy for c in clips])
-    if e.max() > e.min():
-        for c, v in zip(clips, 0.4 + 0.6 * (e - e.min()) / (e.max() - e.min())):
-            c.energy = float(v)
+    if len(e) < 2:
+        return
+    r = np.argsort(np.argsort(e))
+    for c, v in zip(clips, 0.4 + 0.6 * r / max(len(e) - 1, 1)):
+        c.energy = float(v)
 
 
-def _clip_from_start(a: TrackAnalysis, want: float) -> Clip:
+def _clip_from_start(a: TrackAnalysis, want: float,
+                     target_pct: float | None = None) -> Clip:
     """从开头选段:第一首歌不需要衔接,应该从开头完整播,不跳过 intro。
 
     长度按 want 选,边界落在小节线上。如果整曲不够长就整首用。
+
+    `target_pct` 不为 None 时,在「不跳过开头」的约束下选结束位置,让片段的
+    平均分位尽量贴近目标 —— 否则第一首永远是「从开头到 want」的完整一段,
+    它的能量天然是全场最高(慢热 + 高潮都在里面),而 set 开头要的是 warmup
+    的低能量:_energies 的 min-max 摊开后那一个 1.00 把其余 34 首全压进
+    0.4~0.6 的窄带,情绪曲线直接失效。开头一段就取前几小节,能量跟着目标走。
     """
-    g = a.grid
+    g, c = a.grid, a.curves
     edges = g.bars
     if len(edges) < 2:
         return Clip(0.0, float(len(a.audio) / a.sr), 1)
-    end_t = want
-    # 找最接近 want 的小节线作为结束
-    j = int(np.argmin(np.abs(edges - end_t)))
-    j = max(j, MIN_BARS)
-    if j >= len(edges):
-        j = len(edges) - 1
+    if target_pct is None:
+        # 找最接近 want 的小节线作为结束
+        j = int(np.argmin(np.abs(edges - want)))
+        j = max(j, MIN_BARS)
+        if j >= len(edges):
+            j = len(edges) - 1
+        return Clip(float(edges[0]), float(edges[j]), j)
+    best = None
+    for j in range(MIN_BARS, len(edges)):
+        dur = float(edges[j] - edges[0])
+        if dur > MAX_SEC * 1.1:
+            break
+        if not g.tempo_stable(float(edges[0]), float(edges[j])):
+            continue
+        mean_pct = float(np.mean(c.percentile[:j]))
+        fit = -2.0 * abs(mean_pct - target_pct) - abs(dur - want) / max(want, 1e-6)
+        if best is None or fit > best[0]:
+            best = (fit, j)
+    if best is None:
+        j = int(np.argmin(np.abs(edges - want)))
+        j = max(j, MIN_BARS)
+        if j >= len(edges):
+            j = len(edges) - 1
+    else:
+        j = best[1]
     return Clip(float(edges[0]), float(edges[j]), j)
 
 
@@ -263,16 +303,18 @@ def plan_clips(analyses: list[TrackAnalysis], want: float) -> tuple[list[Clip], 
     order = order_clips(analyses, clips)
 
     for pos, idx in enumerate(order):
+        tgt = target_energy((pos + 0.5) / n)
+        tgt_pct = 0.35 + 0.45 * (tgt - 0.4) / 0.6
         if pos == 0:
             # 第一首:从开头完整播,不跳过 intro。set 的开始不需要衔接,
             # 用户反馈「开头都不用衔接,怎么第一首开头就切片段了」。
-            clips[idx] = _clip_from_start(analyses[idx], want)
+            # 但开头要的是 warmup 的低能量:带目标选结束位置,让第一首的
+            # 能量贴近目标,而不是全场最响(见 _clip_from_start 的注)。
+            clips[idx] = _clip_from_start(analyses[idx], want, tgt_pct)
             continue
-        tgt = target_energy((pos + 0.5) / n)
         # 目标能量是跨曲量程(0.4~1.0),片段分位是曲内排名 —— 直接比是两把尺子。
         # 映射到 0.35~0.80:cool down 的位置去找这首歌 35 分位附近的一段。
-        clips[idx] = choose_clip(analyses[idx], want,
-                                 0.35 + 0.45 * (tgt - 0.4) / 0.6)
+        clips[idx] = choose_clip(analyses[idx], want, tgt_pct)
     _energies(analyses, clips)
     return clips, order
 

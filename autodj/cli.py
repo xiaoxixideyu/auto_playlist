@@ -54,12 +54,14 @@ def main(argv: list[str] | None = None) -> int:
     analyses = analyze_all(paths, io.SAMPLE_RATE)
 
     print("\n选段 + 排序 ...")
-    clips, order, plans = plan_set(analyses, args.minutes * 60.0)
+    clips, order, plans, kept = plan_set(analyses, args.minutes * 60.0)
+    ans = [analyses[i] for i in kept]
+    keep_paths = [paths[i] for i in kept]
     print(f"预测时长 {predict_duration(order, clips, plans) / 60:.1f} 分钟")
 
     print("\n播放顺序(片段 / 能量 / 目标):")
     for pos, idx in enumerate(order):
-        a, c = analyses[idx], clips[idx]
+        a, c = ans[idx], clips[idx]
         tgt = target_energy((pos + 0.5) / len(order))
         print(f"  {pos + 1:2}. {_clean(a.name)[:40]:<40} {a.grid.bpm:6.1f} BPM  "
               f"{c.start:6.1f}~{c.end:6.1f}s ({c.duration:5.1f}s {c.bars:3}小节)  "
@@ -67,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n过渡:")
     for i, j in zip(order, order[1:]):
-        a, b = analyses[i], analyses[j]
+        a, b = ans[i], ans[j]
         d = tempo_distance(a.grid.bpm, b.grid.bpm)
         r = stretch_ratio(a.grid.bpm, b.grid.bpm)
         print(f"  {_clean(a.name)[:24]:<24} → {_clean(b.name)[:24]:<24} "
@@ -76,7 +78,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n渲染 ...")
     t0 = time.time()
-    audio, transitions = render(analyses, order, clips, paths, target_lufs=args.lufs,
+    audio, transitions = render(ans, order, clips, keep_paths,
+                                target_lufs=args.lufs,
                                 tease=not args.no_tease, plans=plans)
     print(f"完成 ({time.time() - t0:.1f}s)")
 
@@ -87,8 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     cue.write_text(json.dumps({
         "output": str(args.output),
         "duration": dur,
-        "order": [_clean(analyses[i].name) for i in order],
-        "clips": [{"track": _clean(analyses[i].name),
+        "order": [_clean(ans[i].name) for i in order],
+        "clips": [{"track": _clean(ans[i].name),
                    "start": round(clips[i].start, 2), "end": round(clips[i].end, 2),
                    "bars": clips[i].bars, "energy": round(clips[i].energy, 3)}
                   for i in order],
@@ -98,9 +101,10 @@ def main(argv: list[str] | None = None) -> int:
              "bpm_from": round(t.bpm_from, 1), "bpm_to": round(t.bpm_to, 1),
              "speed_pct": round((t.ratio - 1) * 100, 1),
              "corr_db": round(t.corr_db, 2), "tease_at": round(t.tease_at, 2),
-             "anchor_error_pct": round(t.anchor_error, 1),
+             "anchor_error_pct": round(t.anchor_error, 2),
              "a_window": [round(t.a_window[0], 2), round(t.a_window[1], 2)],
-             "b_window": [round(t.b_window[0], 2), round(t.b_window[1], 2)]}
+             "b_window": [round(t.b_window[0], 2), round(t.b_window[1], 2)],
+             "a_bar": round(t.a_bar, 3), "b_bar": round(t.b_bar, 3)}
             for t in transitions],
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
