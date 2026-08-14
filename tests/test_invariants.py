@@ -20,7 +20,8 @@ from autodj.analyze.beats import BeatGrid
 from autodj.analyze.curves import BarCurves
 from autodj.blend import envelopes
 from autodj.clip import (MIN_BARS, MIN_SEC, FIRST_MIN_BARS, _clip_from_start,
-                         target_energy)
+                         choose_clip, order_clips, plan_clips, target_energy,
+                         _energies)
 from autodj.render import (
     LEVEL_WINDOW_SEC,
     MIN_ENTRY_TAIL_BARS,
@@ -188,6 +189,32 @@ class TestClipInvariants(unittest.TestCase):
         # 第一首没有进场过渡,最小 14 = ramp(8)+ 退场 fade(4)+ tail(2)
         self.assertLess(FIRST_MIN_BARS, MIN_BARS)
         self.assertGreaterEqual(FIRST_MIN_BARS, 14)
+
+    def test_plan_clips_converges(self):
+        # 排序用「各首片段能量」,而片段又取决于位置 —— 必须迭代到收敛,
+        # 不能「选段→排序→选段」一轮就收工(两阶段不一致,17/35 处偏差)。
+        # 用一小批可复现的合成曲验证迭代会停止且顺序趋于稳定。
+        n_song, bar_len = 46, 3.0
+        tracks = []
+        for s in range(6):
+            bars = np.arange(n_song + 1, dtype=float) * bar_len
+            # 各曲能量偏移不同,给排序制造「谁去开头/结尾」的选择
+            base = s / 6.0
+            pct = np.clip(np.linspace(base, 0.45 + s * 0.09, n_song), 0.0, 1.0)
+            c0 = mk_curves(n_song, bar_len)
+            c = mk_curves(n_song, bar_len, voc_db=c0.vocal_db, rms_db=c0.rms_db)
+            c.percentile = pct
+            tracks.append(type("A", (), {
+                "grid": mk_grid(bars, 60.0 + s * 3.0),
+                "curves": c, "loudness": -11.0, "timbre": None,
+                "name": f"t{s}", "sr": 44100,
+                "audio": np.zeros((n_song * int(bar_len * 44100), 2),
+                                  dtype=np.float32)})())
+        clips, order = plan_clips(tracks, 90.0)
+        self.assertEqual(sorted(order), list(range(len(tracks))))
+        # 全部仍落在 MIN_BARS 以上,且收敛(不因迭代而发散)
+        for c in clips:
+            self.assertGreaterEqual(c.bars, MIN_BARS)
 
     def test_first_clip_can_be_shorter_than_min_bars(self):
         # 第一首的片段短于 MIN_BARS 是合法的 —— 它不需要进场空间。

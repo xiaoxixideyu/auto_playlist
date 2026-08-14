@@ -305,31 +305,41 @@ def _clip_from_start(a: TrackAnalysis, want: float,
 def plan_clips(analyses: list[TrackAnalysis], want: float) -> tuple[list[Clip], list[int]]:
     """选段 + 排序。`want` 是每段的目标长度(秒)。
 
-    两段式:先用「各自最精彩的一段」定顺序,顺序定了再按该位置的目标能量重挑
-    片段。一次做完是做不到的 —— 选段时还不知道自己会被排到第几首,而
-    「第几首」恰恰决定了该拿这首歌的哪一段。
+    顺序和片段互相依赖,必须迭代到收敛:
+      排序用每首的「能量」,而能量由选出来的片段决定;片段又因排在
+      第几首(目标能量在那里)而不同。只做「选段→排序→再选段」一轮,
+      第二轮的片段变了,排序用的却还是旧片段的能量 —— 实测 17/35 处
+      偏差 >0.15(HUMBLE 高能 1.000 被排在 build,低能歌却进了 peak),
+      情绪曲线就是在这个断点上失真的。
     """
     n = len(analyses)
     want = float(np.clip(want, MIN_SEC, MAX_SEC))
 
+    # 第一轮:没有位置信息,先按「各自最精彩的一段」估能量、定一个初始顺序。
     clips = [choose_clip(a, want) for a in analyses]
     _energies(analyses, clips)
     order = order_clips(analyses, clips)
 
-    for pos, idx in enumerate(order):
-        tgt = target_energy((pos + 0.5) / n)
-        tgt_pct = 0.35 + 0.45 * (tgt - 0.4) / 0.6
-        if pos == 0:
-            # 第一首:从开头完整播,不跳过 intro。set 的开始不需要衔接,
-            # 用户反馈「开头都不用衔接,怎么第一首开头就切片段了」。
-            # 但开头要的是 warmup 的低能量:带目标选结束位置,让第一首的
-            # 能量贴近目标,而不是全场最响(见 _clip_from_start 的注)。
-            clips[idx] = _clip_from_start(analyses[idx], want, tgt_pct)
-            continue
-        # 目标能量是跨曲量程(0.4~1.0),片段分位是曲内排名 —— 直接比是两把尺子。
-        # 映射到 0.35~0.80:cool down 的位置去找这首歌 35 分位附近的一段。
-        clips[idx] = choose_clip(analyses[idx], want, tgt_pct)
-    _energies(analyses, clips)
+    # 之后:当前位置 → 带目标重选段 → 重排,直到顺序不再变化。
+    for _ in range(8):
+        for pos, idx in enumerate(order):
+            tgt = target_energy((pos + 0.5) / n)
+            tgt_pct = 0.35 + 0.45 * (tgt - 0.4) / 0.6
+            if pos == 0:
+                # 第一首:从开头完整播,不跳过 intro。set 的开始不需要衔接,
+                # 用户反馈「开头都不用衔接,怎么第一首开头就切片段了」。
+                # 但开头要的是 warmup 的低能量:带目标选结束位置,让第一首的
+                # 能量贴近目标,而不是全场最响(见 _clip_from_start 的注)。
+                clips[idx] = _clip_from_start(analyses[idx], want, tgt_pct)
+                continue
+            # 目标能量是跨曲量程(0.4~1.0),片段分位是曲内排名 —— 直接比是两把尺子。
+            # 映射到 0.35~0.80:cool down 的位置去找这首歌 35 分位附近的一段。
+            clips[idx] = choose_clip(analyses[idx], want, tgt_pct)
+        _energies(analyses, clips)
+        new_order = order_clips(analyses, clips)
+        if new_order == order:
+            break
+        order = new_order
     return clips, order
 
 

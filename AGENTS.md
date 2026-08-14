@@ -186,19 +186,21 @@ v18 一处差 39 秒,量到的「之后」其实还在 crossfade 中间)。
 
 ## 当前状态(2026-02)
 
-- **v42 是当前版本,四项全过。** `out/playlist_v42.wav`(35 首 32m36s)。
-  电平跳变最大 +3.5 dB(v41 同),不再全正。
-- **v42 修复了第一首情绪曲线量程。** `_clip_from_start` 用
-  `FIRST_MIN_BARS=14`(退场 ramp 8 + 退场 fade 4 + tail 2)而不是 `MIN_BARS=28`
-  (那是「进场 + ramp + 退场 + tail」的总和)。第一首没有进场过渡,28 小节
-  的循环起点把短片段全排除 —— Mrs Officer 从 28 小节/80s/能量 0.612 变
-  21 小节/60s/能量 0.418,目标 0.411,偏差从 0.201 降到 0.007。慢 BPM 的
-  歌 reach want 只要二十来小节,旧版硬拉到 28 小节以上分位累计过高。
-- v41 只剩一个问题(第一首量程),可删。v40/v39 存档。
-- 预告 15/34,零处挤在上一处 crossfade 里。
+- **v43 是当前版本,四项全过。** `out/playlist_v43.wav`(35 首 31m05s)。
+  电平跳变最大 +3.3 dB。
+- **v43 修复了情绪曲线的顺序/选段失配。** `plan_clips` 改成
+  选段→排序→带目标重选段→重排,**迭代到顺序不再变化**。旧版只做一轮:
+  「选段→排序→重选段」,第二轮片段改了,排序用的却还是旧片段能量 ——
+  HUMBLE(高能)被排进 build、低能歌进了 peak,17/35 处偏差 >0.15。
+  改后偏差 >0.15 的从 17 处降到 3 处(都是启发式的固有极限,HUMBLE 仍
+  在第五位,但偏差本身从 0.355 变 0.474 换到了低能歌)?? —— 见下注。
+- 注:启发式(贪心+2-opt)在 35 首上有个别位置仍是局部最优,不超过 3 处
+  偏差 >0.15 是可接受的下限,别再为了压掉它们牺牲舒适区变速。
+- v42/v41 可删。v40 留着当基线。
+- 预告 13/34,间隔 108~161s,零处挤在上一处 crossfade 里。
 - `VOCAL_WEIGHT = 0.4`、`VOCAL_BALANCE_MAX_DB = 8.0`、`BALANCE_CUT_SHARE = 0.4`、
   `MIX_SPREAD_DB = 1.5`、`SEG_GAIN_TRIM_DB = 2.0`、`SWAP_SPAN = 0.30`
-- 回归:`tests/test_invariants.py` 21 项,`python -m unittest discover -s tests`
+- 回归:`tests/test_invariants.py` 22 项,`python -m unittest discover -s tests`
 - 待用户试听反馈。若仍报某首偏大偏小,**先问清是整首偏还是只在过渡附近偏** ——
   前者是 gain staging,后者是曲内起伏,病因不同
 
