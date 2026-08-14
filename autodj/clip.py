@@ -28,6 +28,13 @@ W_CURVE = 3.0          # 贴合情绪曲线的权重(相对 tempo 代价)。2.0 
 # 成品的过渡时刻于是不再单调递增。
 MIN_BARS = 28
 
+# **第一首**的最小片段长度。它没有进场过渡(是 set 的开头,不需要和上一首衔接),
+# 只需要放得下:退场 ramp(最小 8)+ 退场 crossfade(4)+ TAIL_BARS(2)= 14。
+# 用 MIN_BARS=28 会把它卡死在最长的区间:入口分位只累计到早期小节,能量整体
+# 偏高(实测 80s 的 28 小节平均分位 0.456 vs 目标 0.359),而目标 warmup 曲线
+# 要的是开头的低能量 —— 排名摊开后第一首永远贴不上下行段。
+FIRST_MIN_BARS = 14
+
 
 @dataclass
 class Clip:
@@ -255,20 +262,27 @@ def _clip_from_start(a: TrackAnalysis, want: float,
     它的能量天然是全场最高(慢热 + 高潮都在里面),而 set 开头要的是 warmup
     的低能量:_energies 的 min-max 摊开后那一个 1.00 把其余 34 首全压进
     0.4~0.6 的窄带,情绪曲线直接失效。开头一段就取前几小节,能量跟着目标走。
+
+    最小长度用 `FIRST_MIN_BARS`(14)而不是 `MIN_BARS`(28):第一首没有进场
+    crossfade,只需要退场 ramp + 退场 crossfade + 尾部余量。28 是「进场 +
+    ramp + 退场 + 尾部」的总和,套在第一首上会把短片段全排除,只留下入口
+    分位累计过高的长段 —— warmup 段永远贴不上(实测第一首 28 小节平均分位
+    0.456 vs 目标 0.359,能量 0.612 vs 目标 0.411)。
     """
     g, c = a.grid, a.curves
     edges = g.bars
     if len(edges) < 2:
         return Clip(0.0, float(len(a.audio) / a.sr), 1)
+    lo = FIRST_MIN_BARS
     if target_pct is None:
         # 找最接近 want 的小节线作为结束
         j = int(np.argmin(np.abs(edges - want)))
-        j = max(j, MIN_BARS)
+        j = max(j, lo)
         if j >= len(edges):
             j = len(edges) - 1
         return Clip(float(edges[0]), float(edges[j]), j)
     best = None
-    for j in range(MIN_BARS, len(edges)):
+    for j in range(lo, len(edges)):
         dur = float(edges[j] - edges[0])
         if dur > MAX_SEC * 1.1:
             break
@@ -280,7 +294,7 @@ def _clip_from_start(a: TrackAnalysis, want: float,
             best = (fit, j)
     if best is None:
         j = int(np.argmin(np.abs(edges - want)))
-        j = max(j, MIN_BARS)
+        j = max(j, lo)
         if j >= len(edges):
             j = len(edges) - 1
     else:

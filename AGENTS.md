@@ -186,17 +186,19 @@ v18 一处差 39 秒,量到的「之后」其实还在 crossfade 中间)。
 
 ## 当前状态(2026-02)
 
-- **v40 是当前版本,四项全过。** `out/playlist_v40.wav`(35 首 32m47s)。
-  电平跳变最大 +5.5 dB(v38 是 +9.2、三处失败;v18 是 +6.9),且不再全是
-  正跳变 —— ramp 电平修好之后有几处转成负的。预告 13/34(之前 34/34),
-  零处挤在上一处 crossfade 里。Redbone 进入点 36.1s(之前 163.6s,只给
-  退场留 3 秒)。
-- v39 是这轮的中间产物,可删。v38 留着当基线(三个失败的最小复现)。
-- v28 作废:那时 `_first_rap_entry` 还是 `bars_in` 时间窗、`anchor_error`
-  硬编码 0、预告没限流 —— 现在都是回归测试覆盖的不变式。
+- **v42 是当前版本,四项全过。** `out/playlist_v42.wav`(35 首 32m36s)。
+  电平跳变最大 +3.5 dB(v41 同),不再全正。
+- **v42 修复了第一首情绪曲线量程。** `_clip_from_start` 用
+  `FIRST_MIN_BARS=14`(退场 ramp 8 + 退场 fade 4 + tail 2)而不是 `MIN_BARS=28`
+  (那是「进场 + ramp + 退场 + tail」的总和)。第一首没有进场过渡,28 小节
+  的循环起点把短片段全排除 —— Mrs Officer 从 28 小节/80s/能量 0.612 变
+  21 小节/60s/能量 0.418,目标 0.411,偏差从 0.201 降到 0.007。慢 BPM 的
+  歌 reach want 只要二十来小节,旧版硬拉到 28 小节以上分位累计过高。
+- v41 只剩一个问题(第一首量程),可删。v40/v39 存档。
+- 预告 15/34,零处挤在上一处 crossfade 里。
 - `VOCAL_WEIGHT = 0.4`、`VOCAL_BALANCE_MAX_DB = 8.0`、`BALANCE_CUT_SHARE = 0.4`、
   `MIX_SPREAD_DB = 1.5`、`SEG_GAIN_TRIM_DB = 2.0`、`SWAP_SPAN = 0.30`
-- 回归:`tests/test_invariants.py` 20 项,`python -m unittest discover -s tests`
+- 回归:`tests/test_invariants.py` 21 项,`python -m unittest discover -s tests`
 - 待用户试听反馈。若仍报某首偏大偏小,**先问清是整首偏还是只在过渡附近偏** ——
   前者是 gain staging,后者是曲内起伏,病因不同
 

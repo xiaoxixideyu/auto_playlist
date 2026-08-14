@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autodj.analyze.beats import BeatGrid
 from autodj.analyze.curves import BarCurves
 from autodj.blend import envelopes
-from autodj.clip import MIN_BARS, MIN_SEC, _clip_from_start, target_energy
+from autodj.clip import (MIN_BARS, MIN_SEC, FIRST_MIN_BARS, _clip_from_start,
+                         target_energy)
 from autodj.render import (
     LEVEL_WINDOW_SEC,
     MIN_ENTRY_TAIL_BARS,
@@ -184,6 +185,29 @@ class TestClipInvariants(unittest.TestCase):
         # 片段必须有 28 小节,否则放不下进场 crossfade + ramp + 退场
         self.assertGreaterEqual(MIN_BARS, 28)
         self.assertGreaterEqual(MIN_SEC, 55.0)
+        # 第一首没有进场过渡,最小 14 = ramp(8)+ 退场 fade(4)+ tail(2)
+        self.assertLess(FIRST_MIN_BARS, MIN_BARS)
+        self.assertGreaterEqual(FIRST_MIN_BARS, 14)
+
+    def test_first_clip_can_be_shorter_than_min_bars(self):
+        # 第一首的片段短于 MIN_BARS 是合法的 —— 它不需要进场空间。
+        # 慢 BPM 的歌 reach 目标时长(want)只要 20 小节,而 28 小节的循环
+        # 起点会把你 60 秒的片段硬拉成 84+ 秒、分位累计过高的长段。
+        # 4.0s/小节 = 60 BPM,want=80s → 20 小节 < MIN_BARS。
+        n = 40
+        bar = 4.0
+        bars = np.arange(n + 1, dtype=float) * bar
+        pct = np.linspace(0.05, 1.0, n)      # 能量随小节上涨
+        c0 = mk_curves(n, bar)
+        c = mk_curves(n, bar, voc_db=c0.vocal_db, rms_db=c0.rms_db)
+        c.percentile = pct
+        a = type("A", (), {"grid": mk_grid(bars, 60.0),
+                           "curves": c,
+                           "sr": 44100,
+                           "audio": np.zeros((n * 4 * 44100, 2), dtype=np.float32)})()
+        clip = _clip_from_start(a, want=80.0, target_pct=0.2)
+        self.assertLess(clip.bars, MIN_BARS)
+        self.assertGreaterEqual(clip.bars, FIRST_MIN_BARS)
 
     def test_target_energy_shape(self):
         self.assertAlmostEqual(target_energy(0.0), 0.4)
