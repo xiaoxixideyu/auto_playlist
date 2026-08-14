@@ -136,6 +136,9 @@ def order_clips(analyses: list[TrackAnalysis], clips: list[Clip]) -> list[int]:
 
     不再是纯 tempo 的 TSP。位置本身带代价(第几首该多热),所以在
     Held-Karp 的状态里用 popcount(mask) 当位置 —— 那正好是已经排了几首。
+
+    n ≤ 12 用精确解 Held-Karp(O(2^n·n²)),否则用贪心 + 2-opt。
+    35 首的 2^35 不可能算完,必须有启发式兜底。
     """
     from autodj.sequence import COMFORT_LOG2, tempo_distance
 
@@ -150,32 +153,67 @@ def order_clips(analyses: list[TrackAnalysis], clips: list[Clip]) -> list[int]:
     def pos(i: int, k: int) -> float:
         return abs(clips[i].energy - target_energy((k + 0.5) / n)) * W_CURVE
 
-    dp: dict[tuple[int, int], tuple[float, int]] = {}
-    for i in range(n):
-        dp[(1 << i, i)] = (pos(i, 0), -1)
-    for mask in range(1 << n):
-        k = bin(mask).count("1")
-        for last in range(n):
-            cur = dp.get((mask, last))
-            if cur is None or not mask & (1 << last):
-                continue
-            for nxt in range(n):
-                if mask & (1 << nxt):
-                    continue
-                cand = cur[0] + trans(last, nxt) + pos(nxt, k)
-                key = (mask | (1 << nxt), nxt)
-                if key not in dp or cand < dp[key][0]:
-                    dp[key] = (cand, last)
+    def _path_cost(order: list[int]) -> float:
+        c = pos(order[0], 0)
+        for k in range(1, len(order)):
+            c += trans(order[k - 1], order[k]) + pos(order[k], k)
+        return c
 
-    full = (1 << n) - 1
-    end = min(range(n), key=lambda i: dp[(full, i)][0])
-    order, mask, last = [], full, end
-    while last != -1:
-        order.append(last)
-        prev = dp[(mask, last)][1]
-        mask ^= 1 << last
-        last = prev
-    return order[::-1]
+    if n <= 12:
+        dp: dict[tuple[int, int], tuple[float, int]] = {}
+        for i in range(n):
+            dp[(1 << i, i)] = (pos(i, 0), -1)
+        for mask in range(1 << n):
+            k = bin(mask).count("1")
+            for last in range(n):
+                cur = dp.get((mask, last))
+                if cur is None or not mask & (1 << last):
+                    continue
+                for nxt in range(n):
+                    if mask & (1 << nxt):
+                        continue
+                    cand = cur[0] + trans(last, nxt) + pos(nxt, k)
+                    key = (mask | (1 << nxt), nxt)
+                    if key not in dp or cand < dp[key][0]:
+                        dp[key] = (cand, last)
+        full = (1 << n) - 1
+        end = min(range(n), key=lambda i: dp[(full, i)][0])
+        order, mask, last = [], full, end
+        while last != -1:
+            order.append(last)
+            prev = dp[(mask, last)][1]
+            mask ^= 1 << last
+            last = prev
+        return order[::-1]
+
+    # n > 12:贪心最近邻(每个起点都试) + 2-opt 局部改进
+    best: list[int] | None = None
+    best_cost = math.inf
+    for start in range(n):
+        order = [start]
+        remaining = set(range(n)) - {start}
+        while remaining:
+            last = order[-1]
+            k = len(order)
+            nxt = min(remaining, key=lambda j: trans(last, j) + pos(j, k))
+            order.append(nxt)
+            remaining.discard(nxt)
+        c = _path_cost(order)
+        if c < best_cost:
+            best, best_cost = order, c
+
+    order = list(best or [])
+    improved = True
+    while improved:
+        improved = False
+        for i in range(len(order) - 1):
+            for j in range(i + 2, len(order)):
+                cand = order[:i + 1] + order[i + 1:j + 1][::-1] + order[j + 1:]
+                c = _path_cost(cand)
+                if c < best_cost - 1e-9:
+                    order, best_cost = cand, c
+                    improved = True
+    return order
 
 
 def _energies(analyses: list[TrackAnalysis], clips: list[Clip]) -> None:
