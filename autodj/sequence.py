@@ -49,17 +49,6 @@ def stretch_ratio(bpm_from: float, bpm_to: float) -> float:
     return s * 2.0 ** -round(math.log2(s))
 
 
-def fold_to(bpm: float, reference: float) -> float:
-    """把 bpm 折到 reference 的同一八度内,返回折算后的 BPM。
-
-    检测器给 trap 的 140 和给 boom bap 的 70 其实是同一种律动,
-    统一到一个八度后才能比较和对齐。
-    """
-    if bpm <= 0 or reference <= 0:
-        return bpm
-    return bpm * 2.0 ** -round(math.log2(bpm / reference))
-
-
 def transition_cost(a: "TrackAnalysis", b: "TrackAnalysis") -> float:
     """A 接 B 的代价。综合考虑 tempo、响度、置信度、频谱匹配。"""
     # tempo:舒适区内线性,超出后陡增 —— 拉伸过头 transient 会糊
