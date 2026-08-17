@@ -25,12 +25,14 @@ from autodj.clip import (MIN_BARS, MIN_SEC, FIRST_MIN_BARS, _clip_from_start,
 from autodj.render import (
     LEVEL_WINDOW_SEC,
     MIN_ENTRY_TAIL_BARS,
+    PHRASE_BARS,
     TRANSITION_BARS_MAX,
     TRANSITION_BARS_MIN,
     _first_rap_entry,
     _measure,
     _pick_technique,
     _ramp_bars,
+    phrase_offset,
 )
 from autodj.sequence import (
     MAX_NEIGHBOR_LOG2,
@@ -169,6 +171,63 @@ class TestRampAndTechnique(unittest.TestCase):
                                      a_drums_db=-40, b_drums_db=-15,
                                      a_mix_db=-14, b_mix_db=-13)
         self.assertEqual((fade, tech), (4, "drum_bridge"))
+
+    def test_phrase_drop_requires_b_on_phrase(self):
+        # phrase_drop 只有 2 小节 fade、B 从起点满功率 —— B 不在乐句头时它会把
+        # 「跳轨」放大成一记硬砸。gain staging 之后「鼓都在 + 电平匹配」几乎恒真
+        # (v43 有 21/34 处判成 phrase_drop),乐句条件是唯一能拦住它的判据。
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13)
+        self.assertEqual(_pick_technique(0.9, 0.9, b_on_phrase=True, **kw),
+                         (2, "phrase_drop"))
+        self.assertEqual(_pick_technique(0.9, 0.9, b_on_phrase=False, **kw),
+                         (4, "drum_bridge"))
+
+
+class TestPhraseOffset(unittest.TestCase):
+    """乐句相位推断必须带对照 —— 固定 dB 阈值那一版会在纯噪声上造假相位。
+
+    实测:阈值取 0.5dB 时,每小节 σ=2dB 的纯噪声就能造出 1.97dB 的分差、
+    报出余数 3;那一版在 35 首真素材上把 23 首都判成 3 —— 不是「碰巧一致」,
+    是 argmax 在噪声上的输出。现在用打乱重排的 95 分位当阈值。
+    """
+
+    @staticmethod
+    def _curves(n, off, amp, noise, seed=0):
+        rng = np.random.default_rng(seed)
+        boost = np.where(np.arange(n) % PHRASE_BARS == off, amp, 0.0)
+        return BarCurves(
+            bars=np.arange(n) * 3.0, vocal=np.zeros(n), energy=np.zeros(n),
+            percentile=np.zeros(n), rms_db=np.full(n, -14.0),
+            vocal_db=-20.0 + boost + rng.normal(0, noise, n),
+            bass_db=np.full(n, -20.0),
+            drums_db=-20.0 + boost + rng.normal(0, noise, n),
+            frame_t=np.zeros(1), frame_vocal=np.zeros(1))
+
+    def test_recovers_known_offset(self):
+        # 乐句头明确时,四个相位都要能复原(噪声 3dB 也要撑住)
+        for off in range(PHRASE_BARS):
+            for noise in (1.0, 3.0):
+                c = self._curves(48, off, 6.0, noise, off * 10 + int(noise))
+                self.assertEqual(phrase_offset(c, 0.0, 144.0), off,
+                                 f"相位 {off} / 噪声 {noise}dB 没复原")
+
+    def test_pure_noise_does_not_fabricate_offset(self):
+        # 对照组:没有乐句结构就必须退化成 0,不能猜一个出来
+        bad = sum(phrase_offset(self._curves(48, 0, 0.0, noise, 900 + s),
+                                0.0, 144.0) != 0
+                  for noise in (0.5, 1.0, 2.0, 4.0) for s in range(5))
+        self.assertLessEqual(bad, 1, f"20 组纯噪声里有 {bad} 个假阳性")
+
+    def test_weak_signal_prefers_degrading(self):
+        # 信号弱到和起伏分不开时,宁可报 0(退化成原行为)也不要猜
+        r = [phrase_offset(self._curves(48, 2, 1.0, 3.0, 700 + s), 0.0, 144.0)
+             for s in range(8)]
+        self.assertGreaterEqual(r.count(0), 6)
+
+    def test_too_short_returns_zero(self):
+        # 小节数不够估不出相位,别硬给
+        self.assertEqual(phrase_offset(self._curves(8, 1, 6.0, 0.5), 0.0, 24.0), 0)
 
 
 class TestEnvelopes(unittest.TestCase):

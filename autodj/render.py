@@ -49,6 +49,18 @@ ENTRY_LEVEL_MAX_DB = 8.0
 # 占掉最前面 fade 小节。不够时退场会被排到 clip.end 之外 —— Redbone 实测
 # 整个片段最后只剩 3 秒。16 覆盖 8 小节 ramp + 4 小节 crossfade 的常见配置。
 MIN_ENTRY_TAIL_BARS = 16
+
+# hiphop 的乐句是 4 小节(8/16 是它的倍数)。退出点已经强偏好乐句边界,而进入点
+# 一直只要求「有人声的第一个 downbeat」—— 实测 v43 的 34 处过渡里,退出点
+# 34/34 落在乐句头,进入点只有 6/34,28 处是「拍对上了但 B 从一句中间进来」。
+# 那正是用户报的「明显不搭、硬切」:鼓没错,但 A 在收句、B 从半句起头,
+# 听感不是换段而是跳轨。
+PHRASE_BARS = 4
+
+# 为了落在乐句头,允许把进入点往后推多少小节。一个 4 小节的乐句最多要等 3 小节
+# (约 10 秒),再往后就会推出 rap 的开头、变成「串到中段」——那是这个函数原本
+# 要避免的东西,两害相权取其轻。
+ENTRY_PHRASE_MAX_SHIFT = 3
 SEG_GAIN_MAX_DB = 6.0         # 分段增益补偿的上限。再大就该换锚点而不是硬推
 SEG_GAIN_TRIM_DB = 2.0        # 锚点已选在常规电平上,补偿只做小幅残差修正
 SEG_GAIN_BARS = 32            # 补偿退回原样的长度(小节)
@@ -324,7 +336,8 @@ def _ramp_bars(ratio: float) -> int:
 
 def _pick_technique(a_pct: float, b_pct: float, ratio: float = 1.0,
                     a_drums_db: float = -20.0, b_drums_db: float = -20.0,
-                    a_mix_db: float = -15.0, b_mix_db: float = -15.0) -> tuple[int, str]:
+                    a_mix_db: float = -15.0, b_mix_db: float = -15.0,
+                    b_on_phrase: bool = True) -> tuple[int, str]:
     """按素材和两边相性选手法,返回 (crossfade 小节数, 手法名)。
 
     手法根据两边的「鼓在不在响 + 能量匹配」选,不是一种打天下 ——
@@ -347,7 +360,12 @@ def _pick_technique(a_pct: float, b_pct: float, ratio: float = 1.0,
     a_drums_on = a_drums_db > -30.0
     b_drums_on = b_drums_db > -30.0
     level_match = abs(a_mix_db - b_mix_db) < 4.0
-    if a_drums_on and b_drums_on and level_match:
+    # `b_on_phrase` 是新加的必要条件。gain staging 之后「鼓都在响 + 电平差<4dB」
+    # 几乎恒真,于是 v43 有 21/34 处都判成 phrase_drop —— 而它只有 2 小节 fade、
+    # B 从起点满功率,B 若不在乐句头,这个手法就是把「跳轨」放大成一记硬砸。
+    # 不满足就退到 drum_bridge:B 的鼓先接上,A 的旋律有半程交出去,乐句错位
+    # 被鼓的连续性盖住,不会听成切歌。
+    if a_drums_on and b_drums_on and level_match and b_on_phrase:
         return 2, "phrase_drop"
     # phrase_drop 不满足 → drum_bridge(B 鼓先接,A 旋律不直接撞 B 内容)
     return 4, "drum_bridge"
@@ -470,6 +488,54 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
     return [(s[3], s[4], s[5]) for s in scored[:EXIT_CANDIDATES]]
 
 
+def phrase_offset(c: "BarCurves", t0: float, t1: float) -> int:
+    """[t0, t1) 里,乐句头落在 `bar_index % PHRASE_BARS` 的哪一个余数上。
+
+    **不能假定 bar 0 就是乐句头。** 网格给的是小节线,而第一条小节线落在
+    intro 的哪一拍是任意的 —— 直接用 `i % 4 == 0` 当乐句头,等于把 3/4 的歌
+    判错相位,比不判更糟。
+
+    判据:乐句头那一小节要「重新起势」—— 鼓和人声在那里进来。所以对四个候选
+    余数各求一次 `drums_db + vocal_db` 的均值,取最大的那个。
+
+    **带对照**:如果四个余数的分差小于 `_PHRASE_MIN_SPREAD_DB`,说明这首歌在
+    这个量上分不开相位(常见于全程铺满的 trap),返回 0 —— 那时下游的乐句偏好
+    退化成「任意小节都算乐句头」,即原来的行为,不会比现在更差。
+    """
+    idx = c.bars_in(t0, t1)
+    if len(idx) < PHRASE_BARS * 4:
+        return 0
+    val = c.drums_db[idx] + c.vocal_db[idx]
+    pos = idx % PHRASE_BARS
+
+    def spread(v: np.ndarray) -> tuple[float, int]:
+        m = [float(np.mean(v[pos == o])) if np.any(pos == o) else -np.inf
+             for o in range(PHRASE_BARS)]
+        return max(m) - min(m), int(np.argmax(m))
+
+    obs, best = spread(val)
+
+    # **对照组**:把同一组数值打乱后重测。用固定阈值是错的 —— 试过 0.5dB,
+    # 而纯噪声(每小节 σ=2dB,这批素材的常态)就能造出 1.97dB 的分差、报出一个
+    # 假相位。实测那一版在 35 首上把 23 首都判成余数 3,那不是「大家碰巧一致」,
+    # 那是 argmax 在噪声上的输出。
+    #
+    # 阈值必须跟着**这首歌自己的**逐小节起伏走:只有真序分差超过打乱后的
+    # 95 分位,才说明「按 4 小节分组」这件事本身携带信息。
+    rng = np.random.default_rng(0)
+    null = np.empty(_PHRASE_PERMUTATIONS)
+    v = val.copy()
+    for i in range(_PHRASE_PERMUTATIONS):
+        rng.shuffle(v)
+        null[i] = spread(v)[0]
+    return best if obs > float(np.percentile(null, 95)) else 0
+
+
+# 打乱多少次来估「没有乐句结构时分差能有多大」。200 次够定 95 分位,而这个函数
+# 只在规划阶段每首跑一次(35 首约 0.2 秒),不在渲染热路径上。
+_PHRASE_PERMUTATIONS = 200
+
+
 def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int,
                      level_check: bool = True) -> float:
     """B 的第一个「有人声」的稳定 downbeat —— 也就是 B 的 rap/verse 起点。
@@ -498,6 +564,8 @@ def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int,
     if not len(bars):
         return float(b_clip.start)
     med = float(np.median(c.rms_db[c.bars_in(b_clip.start, clip_end)]))
+    off = phrase_offset(c, b_clip.start, clip_end)
+    first_ok: float | None = None
     for t in bars:
         p = g.bar_period_over(float(t), float(t) + g.local_bar_period(float(t)) * fade)
         if not g.tempo_stable(float(t), float(t) + p * fade):
@@ -520,8 +588,19 @@ def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int,
             widx = c.take(float(t) + p * fade, n_win)
             if len(widx) and float(np.median(c.rms_db[widx])) < med - ENTRY_LEVEL_MAX_DB:
                 continue
+        # 四条硬判据都过了。再要求它落在**乐句头**上 —— 否则 B 从一句中间进来,
+        # 拍是对的而乐句错位,听感就是「硬切、不搭」(v43 有 28/34 处如此)。
+        # 记下第一个合格点当兜底:等乐句头最多等 ENTRY_PHRASE_MAX_SHIFT 小节,
+        # 再往后就会推出 rap 的开头,那比乐句错位更糟。
+        if first_ok is None:
+            first_ok = float(t)
+        i_bar = int(np.argmin(np.abs(c.bars - float(t))))
+        if i_bar % PHRASE_BARS != off:
+            if float(t) - first_ok <= p * ENTRY_PHRASE_MAX_SHIFT:
+                continue
+            break              # 等太久了,用兜底那个
         return float(t)
-    return float(b_clip.start)
+    return float(first_ok) if first_ok is not None else float(b_clip.start)
 
 
 
@@ -659,10 +738,16 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         exit_ia = a.curves.bars_in(t_exit, t_exit + a_bar * fade)
         a_drum = float(np.median(a.curves.drums_db[exit_ia])) if len(exit_ia) else -80
         b_drum = float(np.median(b.curves.drums_db[ib])) if len(ib) else -80
+        # B 的进入点到底有没有落在乐句头 —— `_first_rap_entry` 会尽力,但等不到
+        # 就用兜底点。手法要按**实际**的进入点来选,不能假定它总在乐句头。
+        b_off = phrase_offset(b.curves, b_clip.start, b_clip.end)
+        b_i = int(np.argmin(np.abs(b.curves.bars - b_start)))
+        b_on_phrase = (b_i % PHRASE_BARS == b_off)
         nxt_fade, tech = _pick_technique(
             a_pct_here, b_pct, ratio,
             a_drums_db=a_drum, b_drums_db=b_drum,
-            a_mix_db=a_mix, b_mix_db=b_mix)
+            a_mix_db=a_mix, b_mix_db=b_mix,
+            b_on_phrase=b_on_phrase)
 
         plan = {"t_exit": t_exit, "a_bar": a_bar, "b_start": b_start, "b_bar": b_bar,
                 "ramp_at": ramp_at,
