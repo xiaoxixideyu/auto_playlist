@@ -61,6 +61,12 @@ PHRASE_BARS = 4
 # (约 10 秒),再往后就会推出 rap 的开头、变成「串到中段」——那是这个函数原本
 # 要避免的东西,两害相权取其轻。
 ENTRY_PHRASE_MAX_SHIFT = 3
+
+# phrase_drop 的 2 小节是「快速落下」而不是固定秒数。B 如果是 60~70 BPM,
+# 两小节会变成 7~8 秒,而 A 侧同一个窗口可能只有 4 秒 —— 这不是快速 drop,
+# 是把 B 的整段满功率压进 A 的尾巴,正是 v44 22:13 那处 6.9dB 跳变的结构条件。
+# 超过这个秒数即使在乐句头也走 drum_bridge,让鼓和旋律有时间交接。
+PHRASE_DROP_MAX_SEC = 6.0
 SEG_GAIN_MAX_DB = 6.0         # 分段增益补偿的上限。再大就该换锚点而不是硬推
 SEG_GAIN_TRIM_DB = 2.0        # 锚点已选在常规电平上,补偿只做小幅残差修正
 SEG_GAIN_BARS = 32            # 补偿退回原样的长度(小节)
@@ -337,7 +343,8 @@ def _ramp_bars(ratio: float) -> int:
 def _pick_technique(a_pct: float, b_pct: float, ratio: float = 1.0,
                     a_drums_db: float = -20.0, b_drums_db: float = -20.0,
                     a_mix_db: float = -15.0, b_mix_db: float = -15.0,
-                    b_on_phrase: bool = True) -> tuple[int, str]:
+                    b_on_phrase: bool = True,
+                    b_bar: float = 0.0) -> tuple[int, str]:
     """按素材和两边相性选手法,返回 (crossfade 小节数, 手法名)。
 
     手法根据两边的「鼓在不在响 + 能量匹配」选,不是一种打天下 ——
@@ -366,7 +373,13 @@ def _pick_technique(a_pct: float, b_pct: float, ratio: float = 1.0,
     # 不满足就退到 drum_bridge:B 的鼓先接上,A 的旋律有半程交出去,乐句错位
     # 被鼓的连续性盖住,不会听成切歌。
     if a_drums_on and b_drums_on and level_match and b_on_phrase:
-        return 2, "phrase_drop"
+        # 2 小节对慢歌也可能是 8 秒以上的长叠加。跨过八度关系时 B 的
+        # 实际小节很长、A 的 ramp 又只覆盖 4 秒左右,phrase_drop 会把 B
+        # 的整句满功率塞进一个很短的 A 尾巴,听成硬砸。此时 drum_bridge
+        # 反而更像正常的 half-time / double-time 交接。
+        if b_bar <= 0.0 or 2 * b_bar <= PHRASE_DROP_MAX_SEC:
+            return 2, "phrase_drop"
+        return 4, "drum_bridge"
     # phrase_drop 不满足 → drum_bridge(B 鼓先接,A 旋律不直接撞 B 内容)
     return 4, "drum_bridge"
 
@@ -747,7 +760,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
             a_pct_here, b_pct, ratio,
             a_drums_db=a_drum, b_drums_db=b_drum,
             a_mix_db=a_mix, b_mix_db=b_mix,
-            b_on_phrase=b_on_phrase)
+            b_on_phrase=b_on_phrase, b_bar=b_bar)
 
         plan = {"t_exit": t_exit, "a_bar": a_bar, "b_start": b_start, "b_bar": b_bar,
                 "ramp_at": ramp_at,

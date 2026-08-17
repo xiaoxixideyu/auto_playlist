@@ -26,6 +26,7 @@ from autodj.render import (
     LEVEL_WINDOW_SEC,
     MIN_ENTRY_TAIL_BARS,
     PHRASE_BARS,
+    PHRASE_DROP_MAX_SEC,
     TRANSITION_BARS_MAX,
     TRANSITION_BARS_MIN,
     _first_rap_entry,
@@ -181,6 +182,18 @@ class TestRampAndTechnique(unittest.TestCase):
         self.assertEqual(_pick_technique(0.9, 0.9, b_on_phrase=True, **kw),
                          (2, "phrase_drop"))
         self.assertEqual(_pick_technique(0.9, 0.9, b_on_phrase=False, **kw),
+                         (4, "drum_bridge"))
+
+    def test_phrase_drop_caps_at_max_seconds(self):
+        # 跨过八度关系时 B 的小节很长,2 小节 phrase_drop 会变成 8 秒长窗,
+        # 不再是「B 砸进来」而是「B 满功率塞进 A 的短尾巴」—— v44 22:13 的
+        # 6.9dB 跳变就是这个结构条件。超过时间门限就退到 drum_bridge。
+        kw = dict(ratio=1.0, a_pct=0.9, b_pct=0.9, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_on_phrase=True)
+        self.assertEqual(_pick_technique(b_bar=2.5, **kw), (2, "phrase_drop"))
+        self.assertEqual(_pick_technique(b_bar=PHRASE_DROP_MAX_SEC / 2.0, **kw),
+                         (2, "phrase_drop"))
+        self.assertEqual(_pick_technique(b_bar=PHRASE_DROP_MAX_SEC / 2.0 + 0.1, **kw),
                          (4, "drum_bridge"))
 
 
