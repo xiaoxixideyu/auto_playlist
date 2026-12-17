@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 if TYPE_CHECKING:
     from autodj.types import TrackAnalysis
 
@@ -50,9 +52,24 @@ def stretch_ratio(bpm_from: float, bpm_to: float) -> float:
 
 
 def transition_cost(a: "TrackAnalysis", b: "TrackAnalysis") -> float:
-    """A 接 B 的代价。综合考虑 tempo、响度、置信度、频谱匹配。"""
-    # tempo:舒适区内线性,超出后陡增 —— 拉伸过头 transient 会糊
-    d = tempo_distance(a.grid.bpm, b.grid.bpm)
+    """A 接 B 的代价。综合考虑 tempo、响度、置信度、频谱匹配、分轨比例。
+
+    音色与分轨比例都优先用**已选片段**的(`clip_timbre` / `clip_stem_ratio`),
+    没有再退化到整曲 —— 整曲平均会把抒情段和节奏段平均掉,在 PLAN 已被
+    证伪:最该分开的一对音色代价反而更低(0.62 vs 搭的 1.66,信号反了)。
+    片段区间算的特征才是用户感知的「这一段是什么风格」。
+    """
+    from autodj.preferences import pair_rejected
+    if pair_rejected(a.name, b.name):
+        return math.inf
+    # tempo:舒适区内线性,超出后陡增 —— 拉伸过头 transient 会糊。
+    # 片段区间内的 BPM 优先于 grid.bpm:中途变速的曲子(如 Frank Ocean《Nights》
+    # 在 200s 换拍)选中的片段可能完全在后半段,grid.bpm 是前半段的速度,
+    # 排序按 grid.bpm 会把它放进错的 tempo 簇、再被 ramp 拉出全场最大变速
+    # (v50 诊断 F9)。
+    a_bpm = getattr(a, "clip_bpm", None) or a.grid.bpm
+    b_bpm = getattr(b, "clip_bpm", None) or b.grid.bpm
+    d = tempo_distance(a_bpm, b_bpm)
     if d <= COMFORT_LOG2:
         tempo = d / COMFORT_LOG2
     else:
@@ -64,16 +81,54 @@ def transition_cost(a: "TrackAnalysis", b: "TrackAnalysis") -> float:
     # beat 置信度低的歌放哪都难混,给个固定惩罚
     unreliable = (1.0 - a.grid.confidence) + (1.0 - b.grid.confidence)
 
-    # 音色:整曲特征的距离。相邻两首音色差太远,再怎么对齐也听着不搭。
-    # 这里只用整曲平均 —— 过渡点附近的精细匹配由 render 的锚点选择负责,
-    # 排序阶段还不知道锚点会落在哪。
+    # 音色:优先用已选片段的特征,退化到整曲。过渡点附近的精细匹配由
+    # render 的锚点选择负责,排序阶段还不知道锚点会落在哪。
+    # 用 getattr 兼容测试 mock(没有这些字段);真实 TrackAnalysis 一定有。
     timbre = 0.0
-    if a.timbre is not None and b.timbre is not None:
+    ta = getattr(a, "clip_timbre", None)
+    if ta is None:
+        ta = a.timbre
+    tb = getattr(b, "clip_timbre", None)
+    if tb is None:
+        tb = b.timbre
+    if ta is not None and tb is not None:
         from autodj.analyze import spectral_distance
-        timbre = spectral_distance(a.timbre, b.timbre)
+        timbre = spectral_distance(ta, tb)
 
-    # 加权:tempo 最重要(3.0),音色次之(1.5),响度和置信度辅助
-    return tempo * 3.0 + timbre * 1.5 + loudness + unreliable * 0.5
+    # 分轨比例:vocals / bass / drums 三轨相对整混的电平。demucs 直接给、
+    # 跨曲可比,是比整曲 MFCC 稳定得多的风格指纹(trap 的 bass+drums 主导、
+    # 人声被压在底下;boom bap 的 drums+vocals 接近;R&B vocal-led 的人声
+    # 接近整混)。已选片段的比例来自 curves 的逐小节中位 —— 那是该片段
+    # 真正在响的东西,不是整曲平均。
+    stem = 0.0
+    sa = getattr(a, "clip_stem_ratio", None)
+    sb = getattr(b, "clip_stem_ratio", None)
+    if sa is not None and sb is not None:
+        stem = float(np.sqrt(np.mean((sa - sb) ** 2)))
+
+    # 9 维律动与伴奏风格距离：与 style.py 筛歌使用同一把尺子，
+    # 在排序阶段就让律动和伴奏相近的曲目靠近（如 Passionfruit 靠向 The Weekend），
+    # 而不压过 tempo 舒适区约束。
+    style_dist = 0.0
+    za = getattr(a, "clip_style", None)
+    zb = getattr(b, "clip_style", None)
+    if za is not None and zb is not None:
+        style_dist = float(np.sqrt(np.mean((za - zb) ** 2)))
+        timbre_w = 1.0
+    else:
+        timbre_w = 1.5
+
+    # CLAP 曲风语义距离：同子流派内（≤0.28）温和，跨子流派（如 R&B-Slow ↔ HardTrap，>0.38）
+    # 陡增惩罚，推动排序把同曲风曲目自然聚团、由桥梁曲平滑过渡。
+    from autodj.analyze.genre import genre_distance
+    gd = genre_distance(a, b)
+    genre_cost = 0.0
+    if gd is not None:
+        genre_cost = gd * 3.5 + max(0.0, gd - 0.35) * 14.0
+
+    # 加权:tempo(3.0) + 曲风连贯(genre_cost) + 音色/9维律动 + 分轨比例 + 响度与置信度
+    return (tempo * 3.0 + genre_cost + timbre * timbre_w + style_dist * 0.75
+            + stem * 1.0 + loudness + unreliable * 0.5)
 
 
 def filter_incompatible(

@@ -102,7 +102,7 @@ def run(bpm_a: float, bpm_b: float, shift_b: float = 0.0) -> tuple[float, float,
     t = trans[0]
     a_final = t.bpm_from * t.ratio
     beat = 60.0 / max(a_final, t.bpm_to)
-    span = t.bars * 4 * 60.0 / t.bpm_to
+    span = t.crossfade_end - t.at
 
     mix = beat_coherence(out, SR, t.at + span * 0.25, t.at + span * 0.75, beat)
     solo = beat_coherence(out, SR, t.at + span, t.at + span * 1.5, beat)

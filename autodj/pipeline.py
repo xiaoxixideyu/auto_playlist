@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from pathlib import Path
 
@@ -22,20 +23,49 @@ from autodj.analyze.curves import (
     curves_to_arrays,
 )
 from autodj.analyze.stems import separate
+from autodj.analyze.harmony import bar_chroma
+from autodj.analyze.rhythm import rhythm_levels
 from autodj.types import TrackAnalysis
 
 GRID_VERSION = 1
 TRACK_VERSION = 3      # 曲线、响度、音色共用;改了任何一个的算法就 +1
 
 
+def _algo_version(base: int, *funcs) -> int | str:
+    """把版本号和算法函数的源码 hash 拼起来,改了算法就自动失效缓存。
+
+    AGENTS 反复提醒「改了算法要 +TRACK_VERSION」,手工 bump 容易忘 —— 改了
+    `compute_curves` 忘了 +1 就用旧缓存,调试时被旧结果带偏(项目里踩过)。
+    这里把关键算法函数的源码 hash 进版本号,源码一改 hash 就变,旧缓存自动失效。
+
+    `inspect.getsource` 在 REPL / 编译过的环境里可能失败,这时退回纯版本号
+    —— 宁可不自动失效,也不要把渲染堵死。
+    """
+    try:
+        import hashlib
+        h = hashlib.sha1()
+        for f in funcs:
+            h.update(inspect.getsource(f).encode())
+        return f"{base}:{h.hexdigest()[:8]}"
+    except Exception:
+        return base
+
+
+# 把算法函数钉在这里:grid 端只看 beat 分析,track 端要看曲线 + 音色 + 分离。
+# 改了这些函数的实现,_grid / _rest 的缓存自动失效,不必手动 +1。
+_GRID_V = _algo_version(GRID_VERSION, analyze_beats_file)
+_TRACK_V = _algo_version(TRACK_VERSION, compute_curves, extract_transition_features,
+                         separate, rhythm_levels, bar_chroma)
+
+
 def _grid(path: Path) -> BeatGrid:
-    hit = cache.load(path, "grid", GRID_VERSION)
+    hit = cache.load(path, "grid", _GRID_V)
     if hit is not None:
         arrays, scalars = hit
         return BeatGrid(beats=arrays["beats"], bars=arrays["bars"], **scalars)
 
     grid = analyze_beats_file(path)
-    cache.save(path, "grid", GRID_VERSION,
+    cache.save(path, "grid", _GRID_V,
                {"beats": grid.beats, "bars": grid.bars},
                {"bpm": grid.bpm, "confidence": grid.confidence, "source": grid.source})
     return grid
@@ -45,7 +75,7 @@ def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
           meter: pyloudnorm.Meter) -> tuple[float, np.ndarray, BarCurves]:
     """响度、整曲音色、逐小节曲线。曲线依赖网格,所以拿网格指纹做 salt。"""
     salt = cache.fingerprint(grid.bars)
-    hit = cache.load(path, "track", TRACK_VERSION, salt)
+    hit = cache.load(path, "track", _TRACK_V, salt)
     if hit is not None:
         arrays, scalars = hit
         timbre = arrays.pop("timbre")
@@ -58,7 +88,7 @@ def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
     timbre = extract_transition_features(audio, sr, 0.0, len(audio) / sr)
     curves = compute_curves(audio, sr, grid.bars, separate(path, audio, sr))
 
-    cache.save(path, "track", TRACK_VERSION,
+    cache.save(path, "track", _TRACK_V,
                {**curves_to_arrays(curves), "timbre": timbre},
                {"loudness": loudness}, salt)
     return loudness, timbre, curves
@@ -70,7 +100,7 @@ def analyze_track(path: Path, sr: int, meter: pyloudnorm.Meter) -> TrackAnalysis
     loudness, timbre, curves = _rest(path, audio, sr, grid, meter)
     return TrackAnalysis(
         name=path.stem, audio=audio, sr=sr, grid=grid,
-        loudness=loudness, timbre=timbre, curves=curves,
+        loudness=loudness, timbre=timbre, curves=curves, source_path=path,
     )
 
 

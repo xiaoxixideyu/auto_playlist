@@ -1,0 +1,300 @@
+"""基于本地词级 ASR (faster-whisper) 与 Demucs 人声分轨波形精修的完整句界提取。
+
+设计原则：
+  1. 语义先行：只由本地 ASR 转写出的完整语义句段触发，绝不把纯声学气口当句子；
+  2. 波形精修：针对两类真实声学场景分别精确对齐 5ms 细分辨率人声包络（150–3800Hz）：
+     - 场景 A（长静音后开口，如前奏后/间奏后）：若 ASR start 落在静音内，向右推进到
+       首个清晰发声起音前沿；
+     - 场景 B（连唱句间短气口/混响尾巴）：在 ASR 词界附近定位局部能量最低谷，将首字
+       起音 `at` 钉在低谷右侧能量抬升前沿，将 `lead` 限制在真实低谷宽度内，避免吞字
+       或带入前句尾音；
+  3. 人工目录始终最高优先级，绝不覆盖 `data/vocal-phrases.json` 已有录音。
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from math import gcd
+import re
+
+import numpy as np
+from scipy import signal
+
+from autodj import cache
+from autodj.analyze.stems import STEM_VERSION, slice_stems
+
+ASR_RAW_VERSION = 1
+ASR_PHRASE_VERSION = 2
+_MEM_CACHE: dict[tuple[str, str], dict] = {}
+
+_HALLUCINATION_RE = re.compile(
+    r"^\s*(\[.*?\]|\(.*?\)|thank you( for watching)?|thanks for watching|"
+    r"subscribe|subtitles by|music|applause|laughter|you|yeah|uh|oh|ah|hmm|ooh|whoa)\W*$",
+    re.IGNORECASE,
+)
+_WORD_RE = re.compile(r"[A-Za-z0-9'一-鿿]+")
+_FILLERS = {
+    "uh", "uhh", "um", "umm", "ah", "ahh", "oh", "ohh", "ooh",
+    "yeah", "yea", "ya", "ay", "ayy", "yo", "hey", "hmm", "mm", "mhm", "woah", "whoa",
+}
+
+
+@lru_cache(maxsize=2)
+def _load_model(model_size: str = "base"):
+    from faster_whisper import WhisperModel
+    return WhisperModel(model_size, device="cpu", compute_type="int8")
+
+
+def _clean_text(text: str) -> str:
+    return " ".join(text.strip().split())
+
+
+def _is_valid_phrase_text(text: str) -> bool:
+    t = _clean_text(text)
+    if len(t) < 6 or _HALLUCINATION_RE.match(t):
+        return False
+    words = _WORD_RE.findall(t.lower())
+    if len(words) < 2:
+        return False
+    non_fillers = [w for w in words if w not in _FILLERS]
+    if len(non_fillers) < 2:
+        return False
+    if len(set(words)) == 1 and len(words) >= 3:
+        return False
+    return True
+
+
+def _vocal_fine_envelope(vocals: np.ndarray, sr: int) -> tuple[np.ndarray, float, float]:
+    """返回 (5ms 步进的 150–3800Hz 带通人声 dBFS 曲线, hop_sec, p95_db)。"""
+    voc = vocals.mean(axis=1).astype(np.float32) if vocals.ndim == 2 else vocals.astype(np.float32)
+    hop = max(1, round(sr * 0.005))   # 5ms
+    win = max(16, round(sr * 0.015))  # 15ms
+    if len(voc) < win * 10:
+        return np.empty(0, dtype=np.float32), hop / sr, -120.0
+    sos = signal.butter(4, [150.0, min(3800.0, sr * 0.45)],
+                        btype="bandpass", fs=sr, output="sos")
+    v_bp = signal.sosfiltfilt(sos, voc)
+    frames = np.lib.stride_tricks.sliding_window_view(v_bp, win)[::hop]
+    v_db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1) + 1e-12))
+    loud = v_db[v_db > -50.0]
+    p95 = float(np.percentile(loud, 95)) if len(loud) >= 40 else float(np.percentile(v_db, 95))
+    return v_db.astype(np.float32), hop / sr, p95
+
+
+def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
+                        duration: float) -> dict:
+    """用 5ms 人声分轨包络精修 ASR 语义句段，产出高置信度 starts 与 exits。"""
+    v_db, hop, p95 = _vocal_fine_envelope(vocals, sr)
+    if len(v_db) < 20 or p95 < -42.0:
+        return {"starts": [], "exits": [], "source": "asr_whisper"}
+
+    hi_thr = max(-42.0, p95 - 14.0)
+    quiet_thr = max(-52.0, p95 - 19.0)
+    n_f = len(v_db)
+
+    def _sec_to_f(t: float) -> int:
+        return int(np.clip(round(t / hop), 0, n_f - 1))
+
+    starts: list[dict] = []
+    exits: list[dict] = []
+
+    for seg in segments:
+        nsp = float(seg.get("no_speech_prob", 0.0))
+        lp = float(seg.get("avg_logprob", 0.0))
+        # Melodic Trap 的重 Auto-Tune / 混响唱腔在 Whisper 里常报高 no_speech_prob(0.75~0.88)，
+        # 但 avg_logprob 置信度高(>= -0.75)且后续还会经过真实 5ms Demucs 人声波形门槛检验；
+        # 仅拒绝极高 no_speech_prob(>0.92) 或低置信高静音概率的真幻觉。
+        if (nsp > 0.92 or (nsp > 0.70 and lp < -0.75)
+                or lp < -1.15
+                or seg.get("compression_ratio", 1.0) > 2.45):
+            continue
+        text = _clean_text(seg.get("text", ""))
+        if not _is_valid_phrase_text(text):
+            continue
+        t_start = float(seg["start"])
+        t_end = float(seg["end"])
+        if t_end - t_start < 0.55 or t_start < 0.05 or t_end > duration - 0.05:
+            continue
+
+        f_s = _sec_to_f(t_start)
+        f_e = _sec_to_f(t_end)
+
+        # --- 1. 精修句首起音 ---
+        onset_f = None
+        lead_sec = 0.0
+        # 情况 A：ASR 起点落在长静音内（如前奏/间奏留白），向右推进到真正发声前沿（最多 2.5s）
+        if v_db[f_s] < quiet_thr:
+            scan_hi = min(f_e, _sec_to_f(t_start + 2.5))
+            above = v_db[f_s:scan_hi] > hi_thr
+            run = 0
+            for k, val in enumerate(above):
+                run = run + 1 if val else 0
+                if run == 6:  # 30ms 连续发声
+                    cand_f = f_s + k - 5
+                    # 防止误抓上一句遗留的短暂尾音：若其后 400ms 内主体又回到长静音则跳过
+                    check_hi = min(scan_hi, cand_f + 80)
+                    if check_hi > cand_f + 20 and float(np.mean(v_db[cand_f:check_hi] > quiet_thr)) < 0.35:
+                        run = 0
+                        continue
+                    onset_f = cand_f
+                    # 向左回溯起音前沿到 quiet_thr
+                    back = 0
+                    while onset_f > 1 and back < 20 and v_db[onset_f - 1] > quiet_thr:
+                        onset_f -= 1
+                        back += 1
+                    break
+            if onset_f is not None:
+                clean = 0
+                while onset_f - clean - 1 >= 0 and clean < 32 and v_db[onset_f - clean - 1] <= quiet_thr + 4.0:
+                    clean += 1
+                lead_sec = float(np.clip(min(clean * hop, onset_f * hop - 0.01), 0.0, 0.14))
+        else:
+            # 情况 B：连唱句间换气/混响尾 —— 在 [t_start - 0.35s, t_start + 0.35s] 找局部能量最低谷
+            v_lo = max(1, _sec_to_f(t_start - 0.35))
+            v_hi = min(f_e - 10, _sec_to_f(t_start + 0.35))
+            if v_hi > v_lo + 4:
+                val_f = v_lo + int(np.argmin(v_db[v_lo:v_hi]))
+                val_db = float(v_db[val_f])
+                post_hi = min(n_f, val_f + 40)  # 后 200ms 峰值
+                post_peak = float(np.max(v_db[val_f:post_hi])) if post_hi > val_f else val_db
+                # 要求低谷之后确实有清晰的首字抬升（至少比谷底高 4.5 dB 且进入正常演唱电平）
+                if post_peak >= hi_thr and (post_peak - val_db) >= 4.5:
+                    # 从谷底向右走到刚抬升 3.0 dB 处作为首字前沿
+                    rise_f = val_f
+                    while rise_f < min(f_e, val_f + 30) and v_db[rise_f] < val_db + 3.0:
+                        rise_f += 1
+                    onset_f = rise_f
+                    # 统计低谷左侧宽容静音宽度作为 lead
+                    clean = 0
+                    while onset_f - clean - 1 >= 0 and clean < 28 and v_db[onset_f - clean - 1] <= val_db + 4.5:
+                        clean += 1
+                    lead_sec = float(np.clip(min(clean * hop, onset_f * hop - 0.01), 0.0, 0.12))
+
+        # --- 2. 精修句尾收声 ---
+        end_f = None
+        tail_sec = 0.0
+        if onset_f is not None:
+            e_lo = max(onset_f + 80, _sec_to_f(t_end - 0.40))
+            e_hi = min(n_f - 2, _sec_to_f(t_end + 0.55))
+            if e_hi > e_lo + 4:
+                val_e = e_lo + int(np.argmin(v_db[e_lo:e_hi]))
+                val_e_db = float(v_db[val_e])
+                pre_e_lo = max(onset_f, val_e - 50)
+                pre_peak = float(np.max(v_db[pre_e_lo:val_e])) if val_e > pre_e_lo else val_e_db
+                if pre_peak >= hi_thr and (pre_peak - val_e_db) >= 5.0:
+                    # 从低谷向左退到刚好高于谷底 3.5 dB 的尾字收声处
+                    drop_f = val_e
+                    while drop_f > max(onset_f + 60, val_e - 30) and v_db[drop_f] < val_e_db + 3.5:
+                        drop_f -= 1
+                    end_f = drop_f + 1
+                    clean = 0
+                    while end_f + clean < n_f and clean < 32 and v_db[end_f + clean] <= val_e_db + 4.0:
+                        clean += 1
+                    tail_sec = float(np.clip(clean * hop, 0.0, 0.16))
+            if end_f is None:
+                # 兜底用 ASR 终点供 starts 的 end 字段参考（但不作为 exit 收录）
+                end_f = max(onset_f + 100, f_e)
+
+        if onset_f is None or end_f is None:
+            continue
+        at = onset_f * hop
+        end = end_f * hop
+        if end <= at + 0.5:
+            continue
+
+        if lead_sec >= 0.025:
+            if not starts or abs(at - starts[-1]["at"]) > 0.30:
+                starts.append({
+                    "at": round(float(at), 3),
+                    "end": round(float(end), 3),
+                    "lead": round(float(lead_sec), 3),
+                    "text": text,
+                    "boundary": "sentence",
+                    "source": "asr_whisper",
+                })
+        if tail_sec >= 0.04:
+            if not exits or abs(end - exits[-1]["end"]) > 0.30:
+                exits.append({
+                    "at": round(float(at), 3),
+                    "end": round(float(end), 3),
+                    "tail": round(float(tail_sec), 3),
+                    "boundary": "sentence",
+                    "source": "asr_whisper",
+                })
+
+    return {"starts": starts, "exits": exits, "source": "asr_whisper"}
+
+
+def transcribe_vocal_stem(vocals: np.ndarray, sr: int, *,
+                          model_size: str = "base",
+                          language: str | None = None) -> list[dict]:
+    """用 faster-whisper 在 Demucs 人声轨上做词级转写。"""
+    voc = vocals.mean(axis=1).astype(np.float32) if vocals.ndim == 2 else vocals.astype(np.float32)
+    target_sr = 16000
+    if sr != target_sr:
+        g = gcd(sr, target_sr)
+        voc = signal.resample_poly(voc, target_sr // g, sr // g).astype(np.float32)
+    model = _load_model(model_size)
+    kwargs = dict(word_timestamps=True, vad_filter=True,
+                  vad_parameters=dict(min_silence_duration_ms=220))
+    if language:
+        kwargs["language"] = language
+    raw_segs, _ = model.transcribe(voc, **kwargs)
+    out = []
+    for s in raw_segs:
+        words = list(s.words or [])
+        st = float(words[0].start) if words else float(s.start)
+        en = float(words[-1].end) if words else float(s.end)
+        out.append({
+            "start": st,
+            "end": en,
+            "text": s.text,
+            "no_speech_prob": float(getattr(s, "no_speech_prob", 0.0)),
+            "avg_logprob": float(getattr(s, "avg_logprob", 0.0)),
+            "compression_ratio": float(getattr(s, "compression_ratio", 1.0)),
+        })
+    return out
+
+
+def _cached_raw_asr(path, audio: np.ndarray, sr: int, pcm_sha: str,
+                    model_size: str, language: str | None) -> list[dict]:
+    from autodj.pipeline import _algo_version
+
+    version = _algo_version(ASR_RAW_VERSION, transcribe_vocal_stem)
+    salt = f"raw:s{STEM_VERSION}:{model_size}:{language or 'auto'}:{pcm_sha[:16]}"
+    hit = cache.load(path, "asr_raw", version, salt)
+    if hit is not None:
+        return hit[1]["segments"]
+    stems = slice_stems(path, audio, sr, 0.0, len(audio) / sr)
+    segs = transcribe_vocal_stem(stems["vocals"], sr, model_size=model_size, language=language)
+    cache.save(path, "asr_raw", version, {"_empty": np.zeros(1, dtype=np.int8)}, {"segments": segs}, salt)
+    return segs
+
+
+def extract_track_asr_phrases(track, *, model_size: str = "base",
+                              language: str | None = None) -> dict:
+    """带两级磁盘缓存（raw ASR + 波形精修）的单曲语义句界提取。"""
+    from autodj.pipeline import _algo_version
+
+    path = getattr(track, "source_path", None)
+    audio = getattr(track, "audio", None)
+    sr = getattr(track, "sr", None)
+    if path is None or audio is None or sr != 44100:
+        return {}
+    version = _algo_version(ASR_PHRASE_VERSION, refine_asr_segments, transcribe_vocal_stem)
+    salt = f"s{STEM_VERSION}:{model_size}:{language or 'auto'}:{track.pcm_sha256[:16]}"
+    mem_key = (track.pcm_sha256, salt)
+    if mem_key in _MEM_CACHE:
+        return _MEM_CACHE[mem_key]
+    hit = cache.load(path, "asr_phrases", version, salt)
+    if hit is not None:
+        _, scalars = hit
+        _MEM_CACHE[mem_key] = scalars
+        return scalars
+    dur = len(audio) / sr
+    segs = _cached_raw_asr(path, audio, sr, track.pcm_sha256, model_size, language)
+    stems = slice_stems(path, audio, sr, 0.0, dur)
+    result = refine_asr_segments(segs, stems["vocals"], sr, dur)
+    cache.save(path, "asr_phrases", version, {"_empty": np.zeros(1, dtype=np.int8)}, result, salt)
+    _MEM_CACHE[mem_key] = result
+    return result

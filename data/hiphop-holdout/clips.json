@@ -1,0 +1,132 @@
+{
+  "order": [
+    "Lil Mosey - Blueberry Faygo",
+    "Lil Tecca - Ransom",
+    "Juice WRLD - Lucid Dreams",
+    "Playboi Carti - Magnolia",
+    "Juice WRLD - All Girls Are The Same",
+    "Lil Uzi Vert - XO TOUR Llif3",
+    "Travis Scott - HIGHEST IN THE ROOM",
+    "Post Malone - Better Now",
+    "Future - Life Is Good",
+    "Travis Scott - BUTTERFLY EFFECT",
+    "Gunna - fukumean",
+    "Don Toliver - No Idea",
+    "Lil Uzi Vert - 20 Min",
+    "Roddy Ricch - The Box"
+  ],
+  "clips": [
+    {
+      "start": 38.86,
+      "end": 160.06,
+      "bars": 50,
+      "energy": 0.9076923076923077,
+      "track": "Lil Mosey - Blueberry Faygo",
+      "pcm_sha256": "4779d41b2745ae0be8b132e696cb852806f10e3d5066083c15eb508a81ca002c"
+    },
+    {
+      "start": 8.22,
+      "end": 125.56,
+      "bars": 44,
+      "energy": 0.8615384615384616,
+      "track": "Lil Tecca - Ransom",
+      "pcm_sha256": "738fdb1dd8d767eabd48033aaab1a6aca3ef50dd49bd446f4ca1f863b42007f5"
+    },
+    {
+      "start": 82.96,
+      "end": 202.92,
+      "bars": 42,
+      "energy": 0.8153846153846154,
+      "track": "Juice WRLD - Lucid Dreams",
+      "pcm_sha256": "e3edaefd16080c5dd70ac153905d9b299f5a2075b8c6550cd6a85cfaf0c03375"
+    },
+    {
+      "start": 50.22,
+      "end": 168.02,
+      "bars": 40,
+      "energy": 0.7230769230769232,
+      "track": "Playboi Carti - Magnolia",
+      "pcm_sha256": "00ba70cbaf398bffc932edd30265637ca8bd644c8fbdb08ea5db100ece9fe2f9"
+    },
+    {
+      "start": 2.98,
+      "end": 121.5,
+      "bars": 40,
+      "energy": 0.676923076923077,
+      "track": "Juice WRLD - All Girls Are The Same",
+      "pcm_sha256": "5ea8224e979293f7bf9ba1dd1a264afcbf0ee07b60ff3dd4abb0da4585334a6c"
+    },
+    {
+      "start": 24.82,
+      "end": 142.5,
+      "bars": 38,
+      "energy": 0.7692307692307692,
+      "track": "Lil Uzi Vert - XO TOUR Llif3",
+      "pcm_sha256": "5bf1f06521a83d2862bb9bb0888068736a57424ebeabf2a75bae99511b04415b"
+    },
+    {
+      "start": 12.6,
+      "end": 131.84,
+      "bars": 38,
+      "energy": 0.5846153846153846,
+      "track": "Travis Scott - HIGHEST IN THE ROOM",
+      "pcm_sha256": "5f9738ca863e2fa0418b6ddc31b3c211fd78fdb2befffce971ea2375456ec41a"
+    },
+    {
+      "start": 79.48,
+      "end": 198.64,
+      "bars": 36,
+      "energy": 0.5384615384615384,
+      "track": "Post Malone - Better Now",
+      "pcm_sha256": "e758caf39331bd47a89f6cc03b67c519695169f9a9160336473592441634c4b3"
+    },
+    {
+      "start": 91.3,
+      "end": 214.14,
+      "bars": 36,
+      "energy": 0.6307692307692307,
+      "track": "Future - Life Is Good",
+      "pcm_sha256": "493c7285a6cdbbc46cc95c9eb441f654f0069cdbafe95e083030e6c90ba3e880"
+    },
+    {
+      "start": 54.48,
+      "end": 177.02,
+      "bars": 36,
+      "energy": 0.49230769230769234,
+      "track": "Travis Scott - BUTTERFLY EFFECT",
+      "pcm_sha256": "16bdd330707d60edca4217d2f7e9b7fd0617cef57ee87c88ef11e7bf5639b315"
+    },
+    {
+      "start": 0.04,
+      "end": 118.18,
+      "bars": 32,
+      "energy": 0.4461538461538462,
+      "track": "Gunna - fukumean",
+      "pcm_sha256": "db02053204c9f97731d15768ff7c4be55621bbf9e7fd49997d0953e88912bb37"
+    },
+    {
+      "start": 0.04,
+      "end": 123.8,
+      "bars": 66,
+      "energy": 1.0,
+      "track": "Don Toliver - No Idea",
+      "pcm_sha256": "a8461e80a153d738e3f8780897683b89c576f865ef245b4ef3176b92b9f72d7d"
+    },
+    {
+      "start": 78.66,
+      "end": 203.12,
+      "bars": 32,
+      "energy": 0.4,
+      "track": "Lil Uzi Vert - 20 Min",
+      "pcm_sha256": "acd7d0c314b1463bd4fc5400db7154509c4575968cf9eee2a9ad220012e5ffcd"
+    },
+    {
+      "start": 4.08,
+      "end": 127.12,
+      "bars": 60,
+      "energy": 0.9538461538461538,
+      "track": "Roddy Ricch - The Box",
+      "pcm_sha256": "8c19fd883c23116e20cfa5d17eb566ed82c78d6d5349da5862064352766297cb"
+    }
+  ]
+}

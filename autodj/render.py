@@ -17,19 +17,31 @@ import numpy as np
 import pyloudnorm
 import pyrubberband
 
-from autodj import blend
+from autodj import blend, dynamics, tempo
 from autodj.analyze.stems import slice_stems
-from autodj.clip import Clip
+from autodj.analyze.harmony import local_compatibility
+from autodj.analyze.rhythm import beat_shift, local_beat_alignment
+from autodj.arrangement import arrange_passages
+from autodj.clip import Clip, first_hot_end
+from autodj.handoff import (backing_dropout_cost, double_drop_cost, entry_gain, phrase_entry,
+                           plan_vocal_space, restrain_rendered_entry, rhythm_break_cost,
+                           rhythm_handoff, short_peak_level, vocal_events, vocal_pickup,
+                           vocal_present_near_exit, vocal_release)
+from autodj.preferences import accepted_recipe
+from autodj.phrases import (exit_gain, protect_entry, recording, select_exit, space_vocals,
+                             vocal_gain)
 from autodj.sequence import stretch_ratio
 from autodj.types import TrackAnalysis, Transition
 
 TRANSITION_BARS_MIN = 8       # ramp 长度下限(小跳变)
 TRANSITION_BARS_MAX = 24      # ramp 长度上限(大跳变)
 COMFORT_ZONE_PCT = 6.0        # CDJ ±6% 舒适区,超出此阈值按幅度拉长 ramp
-EXIT_CANDIDATES = 12          # 每处过渡在 A 上考察多少个候选退出点
+EXIT_CANDIDATES = 24          # 每处过渡在 A 上考察多少个候选退出点。
+# 12 太窄:片段从 28 拉到 46 小节时候选数不变,21/34 处 A 还在句中就被交出去。
+# 放宽到 24 后,21 处 sustained 里有 13 处能在更宽窗口里找到「已收句 + 乐句头
+# + 鼓在响」的替代(v50 诊断 F4);再放宽到 48 只多 2 处,边际收益递减。
 TAIL_BARS = 2                 # 过渡须在片段结束前这么多小节完成
 MAX_GAIN_DB = 12.0            # 逐首增益的上限,别把安静的歌连底噪一起推上来
-RAMP_KEYFRAMES_PER_SEC = 20   # time map 的关键帧密度
 DIP_PENALTY = 1.2             # 「退到自己的死尾巴上」的罚,单位是 dB 的倍数
 
 # 电平测量窗的地板(秒)。选锚点和算补偿时量"将要叠在一起的那段"的电平,
@@ -67,19 +79,16 @@ ENTRY_PHRASE_MAX_SHIFT = 3
 # 是把 B 的整段满功率压进 A 的尾巴,正是 v44 22:13 那处 6.9dB 跳变的结构条件。
 # 超过这个秒数即使在乐句头也走 drum_bridge,让鼓和旋律有时间交接。
 PHRASE_DROP_MAX_SEC = 6.0
+
+# B 若在 phrase 头立即起句,A 的 crossfade 里仍有主唱就不能 phrase_drop。
+# 这不是「人声重叠越少越好」的通用评分(那个已在历史反馈上证伪),而是一个
+# 方向性约束:不要在 A 的一句还没收完时用快速 drop 把主唱强行换人。该项只在
+# B 确实立即起句时,用于在已有的合格 A phrase exit 中优先选收句的位置。
+A_VOCAL_TAIL_PENALTY = 2.0
 SEG_GAIN_MAX_DB = 6.0         # 分段增益补偿的上限。再大就该换锚点而不是硬推
 SEG_GAIN_TRIM_DB = 2.0        # 锚点已选在常规电平上,补偿只做小幅残差修正
 SEG_GAIN_BARS = 32            # 补偿退回原样的长度(小节)
 SEG_GAIN_KEEP = 0.6           # 退不回到 0,保留这个比例
-
-TEASE_BARS_BEFORE = 12        # 预告放在交接点前多少小节
-TEASE_LEN_BARS = 2            # 预告露多少小节
-TEASE_DB = -14.0              # 预告的音量
-TEASE_MIN_SPACING = 90.0      # 两次预告的最短间隔(秒)。毎处过渡都做预告,
-                              # 平均 54 秒一次,手法就成了背景噪声 —— 隔开。
-TEASE_AFTER_CROSSFADE = 2.0   # 预告必须落在上一处 crossfade 结束这么久之后,
-                              # 否则正赶上两首歌交接,第三首人声插进来就是串台。
-
 
 # 逐首增益里人声电平占的权重,余下给整混 LUFS。0.5 是量出来的:在 0~0.7 上
 # 扫过一遍,人声极差随权重下降(10.8→3.2dB)而整混 LUFS 极差上升(0.5→7.5dB),
@@ -132,6 +141,51 @@ VOCAL_BALANCE_MAX_DB = 8.0
 BALANCE_CUT_SHARE = 0.4
 
 
+def _singing_bars(curves: "BarCurves", idx: np.ndarray) -> np.ndarray:
+    """返回 `idx` 里「在唱」的小节下标:人声电平 ≥ 该段自己 60 分位的那部分。
+
+    旧的口径用**全部小节**的 `median(vocal_db) − median(rms_db)` 量「人声埋得多深」,
+    对有大段无人声的曲子是错的:中位数量的是「有多少段没人唱」,而不是「人声
+    在唱的时候比整混低多少」。实测 ICEMAN 用全片段中位被推 +3.7dB 人声(它在唱时
+    是 −4.1,本来就够突出),God's Plan 真需要 +3.0 却没拿到;Passionfruit
+    −32.3dB 的中位是纯假象,它在唱时是 −9.9。
+
+    在唱小节用「该段自己 60 分位」做门限:跨曲可比(每首歌的分母是它自己),
+    不会因为某首 intro 长就被判无人声。和 `phrase_offset` 用置换对照定阈值是
+    同一个思路 —— 用曲目自身的分布当参考,不假设一个绝对 dB。
+    """
+    if not len(idx):
+        return idx
+    v = curves.vocal_db[idx]
+    thr = float(np.percentile(v, 60))
+    return idx[v >= thr]
+
+
+# pyloudnorm.Meter 构造慢,缓存按采样率复用(渲染只一个 sr)。
+_meter_cache: dict[int, "pyloudnorm.Meter"] = {}
+
+
+def _clip_lufs(a: TrackAnalysis, c: "Clip", meter) -> float:
+    """clip 段的真 LUFS。比整曲 LUFS 更接近耳朵在成品里听到的电平。
+
+    clip 段常常比整曲静(God's Plan clip 段比整曲静 3.5dB —— 选段落在 verse
+    而整曲含更响的 chorus)。按整曲对齐管不了这个落差,正是 v51 电平跳变的
+    主因。段长不足 1 秒 pyloudnorm 会返回 -inf,退回整曲 LUFS。
+    """
+    if a.audio is None or c is None:
+        return a.loudness
+    i0 = max(0, int(c.start * a.sr))
+    i1 = min(len(a.audio), int(c.end * a.sr))
+    seg = a.audio[i0:i1]
+    if len(seg) < a.sr:
+        return a.loudness
+    if a.levels is not None and (a.levels.start, a.levels.end) == (c.start, c.end):
+        return a.levels.lufs
+    v = float(meter.integrated_loudness(seg))
+    a.levels = dynamics.ClipLevels.measured(seg, a.sr, c.start, c.end, meter, v)
+    return v if np.isfinite(v) else a.loudness
+
+
 def _match_gains(analyses: list[TrackAnalysis],
                  clips: list[Clip] | None = None) -> list[float]:
     """把每首歌的响度对齐到全 set 的中位数,返回各自的线性增益。
@@ -140,16 +194,40 @@ def _match_gains(analyses: list[TrackAnalysis],
     一首 -15.9 LUFS 接一首 -8.3 LUFS,过渡处就是硬跳 8dB。DJ 台上这一步叫
     gain staging,要在混之前做。基准取中位数:这样一半被推、一半被拉,
     单首的幅度最小,推得过猛会把底噪和母带压缩的呼吸声一起放大。
+
+    **mix 用 clip 段的真 LUFS,不是整曲 LUFS。** 早期版本用整曲,但 clip 选段
+    常常比整曲静(God's Plan clip 段比整曲静 3.5dB)或响,按整曲对齐后 clip 段
+    仍差几 dB —— 这正是 v51 verify_mix 报的电平跳变主因(见 AGENTS「v51 诊断
+    发现」)。改用 clip 段 LUFS 后,对齐的就是耳朵实际听到的段。
+
+    口径仍用真 LUFS 而非逐小节 RMS:RMS 不做 K 加权,808 猛的歌会被读得比听感
+    响得多(AGENTS 已验证)。
     """
-    mix = np.array([a.loudness if np.isfinite(a.loudness) else np.nan
-                    for a in analyses], dtype=float)
+    if clips is not None and len(clips) == len(analyses):
+        meter = _meter_cache.get(sr := analyses[0].sr)
+        if meter is None:
+            meter = pyloudnorm.Meter(sr)
+            _meter_cache[sr] = meter
+        mix = np.array([
+            _clip_lufs(a, c, meter) if a.audio is not None and c is not None
+            else (a.loudness if np.isfinite(a.loudness) else np.nan)
+            for a, c in zip(analyses, clips)
+        ], dtype=float)
+    else:
+        mix = np.array([a.loudness if np.isfinite(a.loudness) else np.nan
+                        for a in analyses], dtype=float)
     if not np.isfinite(mix).any():
         return [1.0] * len(analyses)
 
     # 人声电平。只对齐整混 LUFS 是不够的:实测 v18 对齐后各片段整混只差
     # 0.4 dB,而**人声**电平仍横跨 10.8 dB(-26.5 ~ -15.7)。耳朵跟着人声走,
     # 于是听感就是「这首人声太小」「那首显得响」。In My Feelings 的人声比
-    # 整混低 17.5 dB(其余 10 首在 -4.1 ~ -10.3),鼓和 808 把人声压在底下。
+    # 整混低 17.5 dB(其余 10 魩在 -4.1 ~ -10.3),鼓和 808 把人声压在底下。
+    #
+    # 口径用「在唱小节」(`_singing_bars`)而不是全部小节的中位 —— 后者对
+    # 有大段无人声的曲子量的是「没人唱的段数」,而不是「人声埋得多深」,
+    # 实测把 ICEMAN 推了不该推的 +3.7dB、God's Plan 该推的没推到
+    # (v50 诊断 F8)。
     voc = np.full(len(analyses), np.nan)
     for i, a in enumerate(analyses):
         if a.curves is None:
@@ -157,8 +235,9 @@ def _match_gains(analyses: list[TrackAnalysis],
         c = clips[i] if clips else None
         idx = (a.curves.bars_in(c.start, c.end) if c is not None
                else np.arange(len(a.curves)))
-        if len(idx):
-            v = float(np.median(a.curves.vocal_db[idx]))
+        sing = _singing_bars(a.curves, idx)
+        if len(sing):
+            v = float(np.median(a.curves.vocal_db[sing]))
             if v > -110.0:                 # -120 是「这一轨是空的」的哨兵值
                 voc[i] = v
 
@@ -167,7 +246,7 @@ def _match_gains(analyses: list[TrackAnalysis],
     # 连鼓带 808 一起上,它就成了全场最猛的一首),所以只走一半。
     d_mix = np.where(np.isfinite(mix), float(np.nanmedian(mix)) - mix, 0.0)
     w = VOCAL_WEIGHT if np.isfinite(voc).sum() >= 2 else 0.0
-    d_voc = np.where(np.isfinite(voc), float(np.nanmedian(voc)) - voc, 0.0)
+    d_voc = np.where(np.isfinite(voc), float(np.nanmedian(voc)) - voc, 0.0) if w else 0.
 
     db = (1.0 - w) * d_mix + w * d_voc
 
@@ -211,9 +290,16 @@ def vocal_lift(analyses: list[TrackAnalysis],
                else np.arange(len(a.curves)))
         if not len(idx):
             continue
-        v = float(np.median(a.curves.vocal_db[idx]))
+        # 在唱小节里量「人声比整混低多少」。全片段中位会拿无人声段把值拉低,
+        # 量的是「有多少段没人唱」,而不是「人声埋得多深」—— 实测 ICEMAN
+        # 因此被推 +3.7dB(它在唱时 −4.1,本就够突出)、God's Plan 该推的没推到
+        # (v50 诊断 F8)。
+        sing = _singing_bars(a.curves, idx)
+        if not len(sing):
+            continue
+        v = float(np.median(a.curves.vocal_db[sing]))
         if v > -110.0:
-            rel[i] = v - float(np.median(a.curves.rms_db[idx]))
+            rel[i] = v - float(np.median(a.curves.rms_db[sing]))
     if np.isfinite(rel).sum() < 2:
         return [(0.0, 0.0)] * len(analyses)
 
@@ -258,19 +344,11 @@ def equal_power_fade(n: int) -> tuple[np.ndarray, np.ndarray]:
     return np.cos(t * np.pi / 2), np.sin(t * np.pi / 2)
 
 
-def _rb_args() -> dict[str, str]:
-    """R3 引擎。默认的 R2 更快,但这批素材是密集鼓组,R3 的 transient
-    处理明显更干净。变速只发生在过渡窗口,慢一点无所谓。"""
-    return {"-3": ""}
-
-
 def _stretch(audio: np.ndarray, sr: int, rate: float) -> np.ndarray:
-    """保持音高的恒速变速。rate > 1 为加速,时长变为原来的 1/rate。"""
-    if abs(rate - 1.0) < 1e-3 or not len(audio):
+    """保持音高的恒速变速，供变速诊断工具构造对照。"""
+    if abs(rate - 1.) < tempo.BYPASS or not len(audio):
         return audio
-    out = pyrubberband.time_stretch(audio, sr, rate, rbargs=_rb_args())
-    out = out if out.ndim == 2 else np.repeat(out[:, None], 2, axis=1)
-    return _restore_level(audio, out)
+    return _restore_level(audio, tempo.process(audio, sr, round(len(audio) / rate)))
 
 
 def _restore_level(src: np.ndarray, out: np.ndarray) -> np.ndarray:
@@ -296,33 +374,35 @@ def _restore_level(src: np.ndarray, out: np.ndarray) -> np.ndarray:
     return (out * (a / b)).astype(np.float32)
 
 
-def _ramp(audio: np.ndarray, sr: int, rate_end: float) -> np.ndarray:
-    """把整段 audio 从原速平滑变速到 rate_end。
+def _outgoing(ramp: np.ndarray, tail: np.ndarray, sr: int, rate: float,
+              tail_frames: int, *, frozen: bool = False,
+              shift_sec: float = 0.) -> tuple[np.ndarray, np.ndarray]:
+    """渐变速与施过分轨包络的 A 尾段一次连续变速，按映射里的目标帧拆开。
 
-    做法是给 rubberband 一张 time map,整段**只做一次**变速,速度沿 smoothstep
-    连续变化。早期版本把这段切成几百个小片、每片按不同倍率单独 _stretch 再拼
-    —— rubberband 每次只看到 60ms(两三个分析帧,不够它判断 transient),而且
-    25 秒里留下 400 个拼接点。实测听感是毛躁、杂音、卡顿,幅度越大越明显。
-    连续变速必须交给变速器一次算完,不能靠拼接近似。
+    在交接起点重启变速器会丢失前半段的相位和瞬态上下文。两段独立恢复
+    RMS 还会令同一声鼓突然变响。B 不参加这次变速，仍按自己的网格入场。
     """
-    if abs(rate_end - 1.0) < 1e-3 or not len(audio):
-        return audio
-    n = len(audio)
-    steps = max(8, int(n / sr * RAMP_KEYFRAMES_PER_SEC))
-    u = np.linspace(0.0, 1.0, steps + 1)
-    speed = 1.0 + (rate_end - 1.0) * (u * u * (3.0 - 2.0 * u))
-
-    # 输出位置是 1/速度 沿输入的积分(dy/dx = 1/s),梯形法累积
-    src = u * n
-    inv = 1.0 / speed
-    dst = np.concatenate([[0.0], np.cumsum(np.diff(src) * 0.5 * (inv[:-1] + inv[1:]))])
-    src_i = np.maximum.accumulate(np.round(src).astype(int))
-    dst_i = np.maximum.accumulate(np.round(dst).astype(int))
-    src_i[-1] = n                      # timemap_stretch 要求末项等于输入长度
-    out = pyrubberband.timemap_stretch(
-        audio, sr, list(zip(src_i.tolist(), dst_i.tolist())), rbargs=_rb_args())
-    out = out if out.ndim == 2 else np.repeat(out[:, None], 2, axis=1)
-    return _restore_level(audio, out)
+    if abs(rate - 1.) < tempo.BYPASS:
+        return ramp, tail
+    mapping = tempo.ramp_map(len(ramp), sr, rate)
+    if frozen:
+        # 仅用于复现已试听认可的旧配方，包括当时的 R3 量化和分段方式。
+        seg = pyrubberband.timemap_stretch(ramp, sr, mapping.tolist(), rbargs={'-3': ''})
+        out = pyrubberband.time_stretch(tail, sr, rate, rbargs={'-3': ''})
+        return _restore_level(ramp, seg), _restore_level(tail, out)
+    split = int(mapping[-1, 1])
+    src = np.concatenate((ramp, tail)).astype(np.float32, copy=False)
+    dest = split + tail_frames
+    mapping = np.vstack((mapping, [len(src), dest]))
+    mapping = tempo.shift_handoff(mapping, round(shift_sec * sr))
+    out = _restore_level(src, tempo.process(src, sr, dest, mapping))
+    # 入口仍接原速原声。前 12ms 的速度差可忽略，让变速器平滑接管，
+    # 避免把首个分析帧的淡入/相位差接到非零的干声上。
+    m = min(int(.012 * sr), len(ramp), split)
+    if m > 1:
+        wet = blend._smoothstep(np.linspace(0., 1., m))[:, None]
+        out[:m] = ramp[:m] * (1.-wet) + out[:m] * wet
+    return out[:split], out[split:]
 
 
 def _ramp_bars(ratio: float) -> int:
@@ -340,48 +420,202 @@ def _ramp_bars(ratio: float) -> int:
                TRANSITION_BARS_MAX)
 
 
+def _vocal_timing(curves: "BarCurves", t0: float, t1: float,
+                  lift_db: float = 0.0) -> tuple[bool, str]:
+    """主唱时序:窗口内人声是否立即完整存在,或快速淡去 / 延后起入。
+
+    返回 (主唱活跃, 时序描述)。不是"人声重叠评分",而是回答操作性事实:
+      - A 在实际 crossfade 内仍留有完整主唱吗?
+      - B 从窗口第 0 秒就有完整主唱吗,还是有延后?
+
+    选型保留窗口中位数对“主导主唱”的判据,再补回中位数会漏掉的短尾词。
+    精确起音/收尾另读vocal_events,不能把远处一个短词也判成整窗持续主唱。
+    """
+    f=curves.frames_in(t0,t1)
+    if len(f)<4:
+        return False,'unknown'
+    v=f+lift_db
+    head=float(np.median(v[:min(16,len(v)//2)]))
+    tail=float(np.median(v[min(16,len(v)//2):])) if len(v)>16 else head
+    if head>-22. and tail>-22.:
+        return True,'sustained'
+    if head>-22. and tail<head-8.:
+        return True,'clearing'
+    if head<-30. and tail>-22.:
+        return True,'delayed'
+    if tail>-22.:
+        return True,'sustained'
+    event=vocal_events(curves,t0,t1,lift_db,floor_db=-22.)
+    if event['active'] and event['onset_sec']<.4 and event['last_sec']<.8:
+        return True,'clearing'
+    return False,'absent'
+
+
+def _b_entry_role(b: "TrackAnalysis", b_start: float, bars: int = 2) -> str:
+    """B 进入段的角色:B 的 phrase 头里**有什么**,决定该用什么手法。
+
+    乐句头只是「节拍对上了」,不等于「这里适合用这套手法」。B 的头是纯鼓 /
+    有人声起音 / 空拍,续下去的对策完全不同 —— 用户反馈后段 7 连 drum_bridge
+    的根因就是只判断了「能否接」没判断「为什么这样接」。用已有的分轨曲线分:
+      vocal 段(人声起音) —— 适合 phrase_drop(A 让位、B 落句)或紧切;
+      纯鼓段              —— 适合 bass_swap(B 的鼓分层进,和 A 鼓逐步交接);
+      空拍段              —— 两边都没有要立即交给对方的,慢 blend 最稳。
+    """
+    idx = b.curves.take(b_start, bars)
+    if not len(idx):
+        return "sparse"
+    voc = float(np.median(b.curves.vocal_db[idx]))
+    drum = float(np.median(b.curves.rhythm()[idx]))
+    if voc > -25.0:
+        return "vocal"
+    if drum > -30.0:
+        return "instrumental"
+    return "sparse"
+
+
 def _pick_technique(a_pct: float, b_pct: float, ratio: float = 1.0,
                     a_drums_db: float = -20.0, b_drums_db: float = -20.0,
                     a_mix_db: float = -15.0, b_mix_db: float = -15.0,
                     b_on_phrase: bool = True,
-                    b_bar: float = 0.0) -> tuple[int, str]:
-    """按素材和两边相性选手法,返回 (crossfade 小节数, 手法名)。
+                    b_bar: float = 0.0,
+                    b_role: str = "instrumental",
+                    a_tail_active: bool = False,
+                    b_immediate_vocal: bool = True,
+                    a_tail_phase: str = "absent",
+                    recent: list[str] | None = None,
+                    allow_phrase_drop: bool = True) -> tuple[int, str]:
+    """按素材相性、B 的进入角色、主唱时序和最近序列选手法,返回 (fade 小节数, 手法)。
 
-    手法根据两边的「鼓在不在响 + 能量匹配」选,不是一种打天下 ——
-    用户反馈:「很多 DJ 手法是多样的,Mix 还是突然切歌,完全根据歌曲风格
-    和节奏来的」。
+    v45 的问题用一句话说:手法选择退化成「phrased_drop 条件不满足就
+    drum_bridge」,后段 7 连 drum_bridge —— 每一处单独不坏,连起来就是一台
+    自动混音。v46 的 bass_swap 修掉了鼓和低频,但 phrase_drop 仍在人声未收句
+    时把旧主唱强行关掉(22:42 Fade → TINTS)。这里四层递进:
 
-    phrase_drop(B 砸进来)只在**两边都猛 + 鼓都在响 + 能量匹配**时用:
-      这正是用户说好的 #5(PlaqueBoy→Beat Switch)的情形 —— 两边鼓都在响,
-      能量差 0.8dB,B 满功率砸进来自然衔接。
-    否则退回 blend(让 A 的旋律/层慢慢交出去):
-      用户否的 #2(Ice Frozen→Wanna Kick It)就是反例 —— A 退出段鼓停了
-      (只有「呜呜呜」旋律),B 进入段鼓和贝斯又没起来,硬砸 = 串台。
-
-    大变速 >10% 也走 blend:A 的尾巴必须先 ramp 到 B 的速度,不能瞬切。
+    1. 主唱安全:phrase_drop 只在 A 已收句 + B 立即起句时用;否则 A 还在唱、
+       又把它掐断,听成切歌。
+    2. 角色:先问 B 这个 phrase 头是鼓是词还是空拍(vocal→落句/紧切,
+       纯鼓→分层鼓桥,空拍→慢 blend)。
+    3. 相性:phrase_drop 只在「A 满鼓 + B 满鼓 + 电平匹配 + B 在乐句头 +
+       B 是小节」时用 —— 这些是 v17 用户说好的那处的条件。
+    4. 序列约束:同一种手法最多连续 2 次。连续之后的优先候选换成同角色下
+       可接受的另一种手法 —— 让后半场有变化,而不是学会系统的固定行为。
+    5. 大变速 >10% 仍走 blend:A 的尾巴必须先 ramp 到 B 的速度,不能瞬切。
     """
     pct = abs(ratio - 1.0) * 100.0
     if pct > 10.0:
         return 4, "blend"
-    # 两边鼓都在响(>-30dB)且能量差 <4dB → phrase_drop(B 砸进来)
     a_drums_on = a_drums_db > -30.0
     b_drums_on = b_drums_db > -30.0
     level_match = abs(a_mix_db - b_mix_db) < 4.0
-    # `b_on_phrase` 是新加的必要条件。gain staging 之后「鼓都在响 + 电平差<4dB」
-    # 几乎恒真,于是 v43 有 21/34 处都判成 phrase_drop —— 而它只有 2 小节 fade、
-    # B 从起点满功率,B 若不在乐句头,这个手法就是把「跳轨」放大成一记硬砸。
-    # 不满足就退到 drum_bridge:B 的鼓先接上,A 的旋律有半程交出去,乐句错位
-    # 被鼓的连续性盖住,不会听成切歌。
-    if a_drums_on and b_drums_on and level_match and b_on_phrase:
-        # 2 小节对慢歌也可能是 8 秒以上的长叠加。跨过八度关系时 B 的
-        # 实际小节很长、A 的 ramp 又只覆盖 4 秒左右,phrase_drop 会把 B
-        # 的整句满功率塞进一个很短的 A 尾巴,听成硬砸。此时 drum_bridge
-        # 反而更像正常的 half-time / double-time 交接。
-        if b_bar <= 0.0 or 2 * b_bar <= PHRASE_DROP_MAX_SEC:
-            return 2, "phrase_drop"
-        return 4, "drum_bridge"
-    # phrase_drop 不满足 → drum_bridge(B 鼓先接,A 旋律不直接撞 B 内容)
-    return 4, "drum_bridge"
+
+    # 角色 → 手法:先定「这一段该用什么」。
+    #
+    # 关键判断在 A 的鼓:**A 的满鼓还在响时,B 的任何进场都不能把整套鼓从第 0 秒
+    # 满功率压进来** —— 那正是 v45 后段 7 连 drum_bridge 的根因。此时只有两个
+    # 出口:phrase_drop(B 满足一切砸进来的条件,A 快速让位)或 bass_swap(B 的
+    # 鼓由高频 percussion 起、主 kick 延后,和 A 逐步交接)。A 的鼓已经停了
+    # (breakdown / 清场)时,才让 B 干净落地(tight / blend)。
+    #
+    # v46 → v47:增加主唱安全前提。phrase_drop 必须 A 已收句 + B 立即起句,
+    # 否则听成切歌。"A tail active + B immediate vocal" 路由到专门的
+    # vocal_handoff,不走 bass_swap 的快速主唱换边。
+    if b_role == "sparse":
+        # 空拍:没有要立即交给对方的鼓/词,慢 blend 让 A 让位最稳
+        tech = "blend"
+        fade = 4
+    elif a_tail_active and b_role == "vocal" and not b_immediate_vocal:
+        # A 仍在收句、B 虽然这两小节总体有人声但不是从入口立刻起句 →
+        # 不要提前把 B 的词推上来,保留 A 尾句并用 blend 等 B 自己的起音。
+        # 这是 v46 好案例 ICEMAN → Ice Frozen 的结构;v47 第一版把它误路由到
+        # vocal_handoff / bass_swap,反而破坏了原本自然的长交接。
+        tech = "blend"
+        fade = 4
+    elif a_drums_on:
+        # A 的满鼓还在响 —— 不能让 B 的整套 beat 提前硬塞进来
+        if (allow_phrase_drop and b_role == "vocal" and b_drums_on and level_match and b_on_phrase
+                and (b_bar <= 0.0 or 2.0 * b_bar <= PHRASE_DROP_MAX_SEC)
+                and not a_tail_active and b_immediate_vocal):
+            # B 是人声起音 + B 满鼓 + 电平匹配 + 乐句头 + 短句
+            # **且 A 已收句、B 立即起句** → B 直接砸进来,A 在一小节内让位。
+            # 这是 v17 用户说好的那处的条件 + v47 的主唱安全条件。
+            tech = "phrase_drop"
+            fade = 2
+        elif a_tail_active and b_immediate_vocal:
+            # A 主唱还在、B 主唱也立刻进 → 专门的主唱交接,不是快速换边。
+            #
+            # 再按 A 尾句的时序分两路(v50 诊断 F4):
+            #   "clearing" —— A 正在收句(前半在唱、后半降 8dB),用 vocal_handoff
+            #      让 A 自然收完,B 在 VOCAL_HANDOFF_U 后接上。
+            #   "sustained" —— A 一直唱不肯收,素材里没有干净的收句出口,
+            #      用 echo_throw:把 A 的最后一句叠回声散掉,不硬闸(v50 试听
+            #      确认这 7 对硬出口歌 echo_throw 比 vocal_handoff 顺)。
+            #
+            # echo_throw 的隐含前提:A 散掉时 B 只铺底(B 鼓轻)。若 B 鼓重 + B
+            # 立即起句,A 的回声会叠在 B 完整 beat 上 + B 主唱,三层打架(用户
+            # 报 #25 Young Thug→Anderson .Paak「很不搭」)。此时若 A 鼓在响
+            # 且明显比 B 鼓轻(A 弱 beat 没法主导交接),改走 bass_swap:B 鼓分层
+            # 进、主 kick 延后,A 弱鼓自然退、A 人声在 phrase 头让位 —— 鼓的
+            # 交接连续,不会三层叠。A 鼓已停(< -30)时仍走 echo_throw(A 没
+            # beat 要交,B 鼓进得干净);A 鼓不弱(≥ B 鼓)时也保持(A 能主导)。
+            if a_tail_phase == "sustained":
+                b_heavy_a_weak = (b_drums_on and b_drums_db > -18.0
+                                  and a_drums_on and a_drums_db < b_drums_db - 3.0)
+                if b_heavy_a_weak:
+                    tech = "bass_swap"
+                    fade = 4
+                else:
+                    tech = "echo_throw"
+                    fade = 4
+            else:
+                tech = "vocal_handoff"
+                fade = 4
+        else:
+            # 其余情况(A 的 beat 还在)一律分层鼓桥:B 的鼓从高频 percussion
+            # 起、主 kick / bass 延后,与 A 的鼓逐步交接;B 的人在 phrase 头
+            # 完整出现。替换掉 drum_bridge 的「B 鼓从第 0 秒满功率压进来」。
+            tech = "bass_swap"
+            fade = 4
+    elif b_role == "vocal":
+        if not a_tail_active and b_immediate_vocal:
+            # A 的鼓已经停了,B 是人声起音,A 也已收句 → A 已让出舞台,B 干净落地(紧切)。
+            # 不用 bass_swap:A 没有鼓要和 B 交接,分层反而拖沓。
+            tech = "tight"
+            fade = 4
+        elif a_tail_active:
+            # A 主唱还在,但 A 鼓已停 → blend 让 A 收完
+            tech = "blend"
+            fade = 4
+        else:
+            tech = "tight"
+            fade = 4
+    else:
+        # A 停了、B 是纯鼓/器乐 → B 的鼓补上这块空白(分层鼓桥省得硬切)
+        tech = "bass_swap"
+        fade = 4
+
+    # 序列约束:同一种手法最多连续 2 次。打破连击时换同角色下可接受的候选。
+    # v47:主唱安全否决权高于多样性 —— vocal_handoff **仍然豁免**,因为它是
+    # 主唱时序的硬否决:在 A tail active + B immediate vocal 的结构下,别的手法
+    # 会把 A 的主唱拖到 crossfade 里和 B 主唱并排响。v50 诊断 F3 指出 vocal_handoff
+    # 占 16/34(47%),但根因不在豁免 —— 而在 `_b_entry_role` / `b_immediate_vocal`
+    # 的判据几乎恒真(31/34 是 vocal)。把入口候选扩到「人声起点前 4/8 小节的
+    # 乐句头」(纯鼓进场),`b_immediate_vocal` 自然分叉,vocal_handoff 占比下降;
+    # 豁免改成不豁免会让单处的主唱硬切合法化,代价不对称。
+    last2 = tuple((recent or [])[-2:])
+    if len(last2) == 2 and last2[0] == last2[1] == tech and tech != "vocal_handoff":
+        if tech == "bass_swap":
+            alt = ("tight", 4) if a_drums_on and b_role == "instrumental" \
+                else ("blend", 4)
+            tech, fade = alt
+        elif tech == "tight":
+            tech, fade = "blend", 4
+        elif tech == "phrase_drop":
+            tech, fade = "tight", 4
+        elif tech == "echo_throw":
+            tech, fade = "blend", 4
+        else:
+            tech, fade = "bass_swap", 4
+    return fade, tech
 
 
 def lift_mix_bump(c, t0: float, t1: float, bal: tuple[float, float]) -> float:
@@ -405,8 +639,8 @@ def lift_mix_bump(c, t0: float, t1: float, bal: tuple[float, float]) -> float:
 
 
 def _level_of(c, t0: float, t1: float, lift_db: float = 0.0,
-              mix_bump: float = 0.0) -> tuple[float, float]:
-    """[t0, t1) 内的 (中位小节电平 dB, 中位分位)。
+              mix_bump: float = 0.0) -> tuple[float, float, float]:
+    """[t0, t1) 内的 (人声加权电平 dB, 中位分位, 整混电平 dB)。
 
     取逐小节电平的**中位数**,不取整段 RMS。RMS 会被窗口里最响的那一小段
     支配:实测 In My Feelings 的退出点前 10 秒里,头 4 秒是 -13dB、后 6 秒
@@ -433,13 +667,19 @@ def _level_of(c, t0: float, t1: float, lift_db: float = 0.0,
 
 
 def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
-               floor: float) -> list[tuple[float, float, float]]:
+               floor: float, a_fade_sec: float | None = None, *,
+               early_exit: float | None = None) -> list[tuple[float, float, float]]:
     """在 A 的片段里挑候选退出锚点(A 的本地时间轴),返回
     [(退出时刻, 该处本地 bar 长度, ramp 起点)]。
 
     `floor` 是 A **自己进场的 crossfade 结束**的本地时刻。退出点必须在它之后,
     否则 ramp 会去切一段还没放出来的素材,成品的过渡时刻就不再单调递增 ——
     这不是理论顾虑,v18 第一版实测出现过 2:58 之后接 2:38。
+
+    `a_fade_sec` 是 A 侧 crossfade 源片段的时长(秒)。八度折叠时它**不等于**
+    `fade × a_bar`:`a_len = fade × b_bar × ratio`,折掉的 2 的幂要还回长度上。
+    旧版用 `bar × fade` 预留,半速/倍速过渡上 5/34 处在音频层面断开 ——
+    A 包络中途硬截或 B 中间被剪掉几秒。
 
     整个 ramp + crossfade 窗口都要落在 tempo 稳定区里:crossfade 期间 A 仍在
     响,它那一段如果换了拍,照样对不上 B。
@@ -449,14 +689,16 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
     累计 8~16 小节后 ramp 起点偏离小节线最大 15.9% —— 变速从半拍外开始。
     """
     local = grid.bars
-    want = clip.end - bar * (fade + TAIL_BARS)
+    if a_fade_sec is None:
+        a_fade_sec = bar * fade
+    want = clip.end - a_fade_sec - bar * TAIL_BARS
     lo = max(clip.start, floor) + bar * bars
     cand = local[(local >= lo) & (local <= want + bar)]
     if not len(cand):
         # 没有候选:floor 太靠后(此前进入点选得过晚)。退回 clip 末尾附近
         # 的 last resort。可能偏离网格 —— anchor_error 会记下,verify_mix
         # 的锚点检查就真的能失败。
-        t0 = float(np.clip(want, max(lo, clip.start), clip.end - bar * fade))
+        t0 = float(np.clip(want, max(lo, clip.start), clip.end - a_fade_sec))
         p = grid.bar_period_over(t0, t0 + grid.local_bar_period(t0) * fade)
         return [(t0, p, t0 - p * bars)]
 
@@ -478,10 +720,15 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
             continue
         # 小节长度要代表整个区间,不能只看锚点那一瞬间 —— 紧邻 tempo 突变时
         # 后者会取到突变另一侧的值,和后面算比例用的 bpm_over 对不上。
-        p = grid.bar_period_over(t0, t0 + grid.local_bar_period(t0) * fade)
-        if grid.tempo_stable(ramp_at, t0 + p * fade):
+        # 2:1 八度折叠时实际 A 侧窗口长达 a_fade_sec(可能等于 2 × p × fade)，
+        # 必须按真实窗口 span 校验 tempo_stable，与 plan_transition 终点检查一致。
+        p = grid.bar_period_over(t0, t0 + max(grid.local_bar_period(t0) * fade, a_fade_sec))
+        span = max(p * fade, a_fade_sec)
+        if grid.tempo_stable(ramp_at, t0 + span):
             stable.append((float(t0), p, float(ramp_at)))
-            if len(stable) >= EXIT_CANDIDATES:
+            # 长片段可能整个候选池都在长空段之后。再保留空段前的一个乐句，
+            # 让排序有机会在节奏中断以前完成交接。
+            if len(stable) >= EXIT_CANDIDATES and (early_exit is None or t0 <= early_exit):
                 break
     if stable:
         return stable
@@ -494,8 +741,9 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
         ramp_at = _snap(t0)
         if ramp_at is None:
             continue
-        p = grid.bar_period_over(t0, t0 + grid.local_bar_period(t0) * fade)
-        n, bad, run = grid.gap_stats(ramp_at, t0 + p * fade)
+        p = grid.bar_period_over(t0, t0 + max(grid.local_bar_period(t0) * fade, a_fade_sec))
+        span = max(p * fade, a_fade_sec)
+        n, bad, run = grid.gap_stats(ramp_at, t0 + span)
         scored.append((bad, run, -t0, float(t0), p, float(ramp_at)))
     scored.sort()
     return [(s[3], s[4], s[5]) for s in scored[:EXIT_CANDIDATES]]
@@ -518,7 +766,7 @@ def phrase_offset(c: "BarCurves", t0: float, t1: float) -> int:
     idx = c.bars_in(t0, t1)
     if len(idx) < PHRASE_BARS * 4:
         return 0
-    val = c.drums_db[idx] + c.vocal_db[idx]
+    val = c.rhythm()[idx] + c.vocal_db[idx]
     pos = idx % PHRASE_BARS
 
     def spread(v: np.ndarray) -> tuple[float, int]:
@@ -571,49 +819,114 @@ def _first_rap_entry(b: TrackAnalysis, b_clip: Clip, fade: int,
       ENTRY_LEVEL_MAX_DB:低这么多说明落进了 intro / 安静头,听感是"B 很轻"
       (4:07 那处窗内 −26.7dB、之后 −11.9dB,verify 报 +9.2dB)。
     """
+    cands = _entry_candidates(b, b_clip, fade, level_check=level_check)
+    return cands[0][0] if cands else float(b_clip.start)
+
+
+# 进入点的候选角色。v50 诊断 F3 / F6 指出:`_first_rap_entry` 钉死人声起点之后,
+# `b_immediate_vocal` 几乎恒真(31/34),`_b_entry_role` 退化成只剩 vocal,
+# vocal_handoff 吃掉 47%。把候选扩到「人声起点前 4 / 8 小节的乐句头」,
+# 才会有「纯鼓进场」「人声延后」的分叉,手法选型才有真分叉。
+#   "vocal"      —— B 从人声起句(原行为)
+#   "instrumental" —— B 从纯鼓/器乐乐句头进场,人声延后若干小节
+# 每首歌最多 2 个候选:人声起点 + 它前面 4 小节的乐句头(如果有鼓在响)。
+ENTRY_CANDIDATE_LOOKBACK_BARS = (4, 8)
+
+
+def _entry_candidates(b: TrackAnalysis, b_clip: Clip, fade: int,
+                      level_check: bool = True) -> list[tuple[float, str]]:
+    """B 的进入点候选列表,返回 [(时刻, 角色), ...]。第一个是 vocal 起点,
+    其余是它前面 4/8 小节的乐句头(纯鼓进场)。
+
+    只在「那一段鼓在响 + tempo 稳定 + 留得下退场」时才加 instrumental 候选 ——
+    鼓不在响的纯静音段接进去等于串到 breakdown,不是「B 从开头进」。
+    """
     g, c = b.grid, b.curves
     clip_end = b_clip.end
     bars = g.bars[(g.bars >= b_clip.start) & (g.bars < clip_end)]
     if not len(bars):
-        return float(b_clip.start)
+        return [(float(b_clip.start), "vocal")]
     med = float(np.median(c.rms_db[c.bars_in(b_clip.start, clip_end)]))
     off = phrase_offset(c, b_clip.start, clip_end)
     first_ok: float | None = None
+    vocal_t: float | None = None
     for t in bars:
         p = g.bar_period_over(float(t), float(t) + g.local_bar_period(float(t)) * fade)
         if not g.tempo_stable(float(t), float(t) + p * fade):
             continue
         if t > clip_end - p * (MIN_ENTRY_TAIL_BARS + fade):
             continue
-        # 量起始**那一小节**的人声 —— rap 第一拍就在唱;窗口太长会把 intro
-        # 后面的 rap 拉进来,误判 intro 为 rap 起点
         idx = c.take(float(t), 1)
         if not len(idx):
             continue
         if float(np.median(c.vocal_db[idx])) < -22.0:
             continue
         if level_check:
-            # 量 crossfade **之后**那一段的电平 —— 那是耳朵在混音落定后
-            # 第一个持续接收的内容,verify_mix 的 after 窗就是这里。进入段
-            # 本身正常、之后 10 秒却掉到 −25dB 的失败,量进入段的中位数是
-            # 看不见的(实测那里 entry 窗 −8.8dB、之后 −23.7dB)。
             n_win = max(fade, int(np.ceil(LEVEL_WINDOW_SEC / max(p, 1e-3))))
             widx = c.take(float(t) + p * fade, n_win)
             if len(widx) and float(np.median(c.rms_db[widx])) < med - ENTRY_LEVEL_MAX_DB:
                 continue
-        # 四条硬判据都过了。再要求它落在**乐句头**上 —— 否则 B 从一句中间进来,
-        # 拍是对的而乐句错位,听感就是「硬切、不搭」(v43 有 28/34 处如此)。
-        # 记下第一个合格点当兜底:等乐句头最多等 ENTRY_PHRASE_MAX_SHIFT 小节,
-        # 再往后就会推出 rap 的开头,那比乐句错位更糟。
         if first_ok is None:
             first_ok = float(t)
         i_bar = int(np.argmin(np.abs(c.bars - float(t))))
         if i_bar % PHRASE_BARS != off:
             if float(t) - first_ok <= p * ENTRY_PHRASE_MAX_SHIFT:
                 continue
-            break              # 等太久了,用兜底那个
-        return float(t)
-    return float(first_ok) if first_ok is not None else float(b_clip.start)
+            break
+        vocal_t = float(t)
+        break
+    if vocal_t is None:
+        vocal_t = float(first_ok) if first_ok is not None else float(b_clip.start)
+
+    cands: list[tuple[float, str]] = [(vocal_t, "vocal")]
+    # 若最早人声入口落进无鼓对白/清唱前戏（如 Holdout #8 Life Is Good），
+    # 额外补充片段内首个「满鼓 + 有人声」的乐句头作为可选入口，避免被迫接进对白停顿。
+    v_drum_idx = c.take(vocal_t, 2)
+    if len(v_drum_idx) and float(np.median(c.rhythm()[v_drum_idx])) < -26.0:
+        for t in bars[bars > vocal_t + 0.5]:
+            p = g.bar_period_over(float(t), float(t) + g.local_bar_period(float(t)) * fade)
+            if not g.tempo_stable(float(t), float(t) + p * fade):
+                continue
+            if t > clip_end - p * (MIN_ENTRY_TAIL_BARS + fade):
+                break
+            idx1 = c.take(float(t), 1)
+            idx2 = c.take(float(t), 2)
+            if not len(idx1) or not len(idx2):
+                continue
+            if float(np.median(c.vocal_db[idx1])) < -22.0 or float(np.median(c.rhythm()[idx2])) < -22.0:
+                continue
+            i_bar = int(np.argmin(np.abs(c.bars - float(t))))
+            if i_bar % PHRASE_BARS != off and float(t) - vocal_t < p * PHRASE_BARS * 4:
+                continue
+            cands.append((float(t), "vocal"))
+            break
+    # 加「人声起点前 4 / 8 小节的乐句头」作为纯鼓进场候选。
+    i_v = int(np.argmin(np.abs(c.bars - vocal_t)))
+    for back in ENTRY_CANDIDATE_LOOKBACK_BARS:
+        j = i_v - back
+        if j < 0:
+            continue
+        t0 = float(c.bars[j])
+        if t0 < b_clip.start - 1e-6:
+            continue
+        p = g.bar_period_over(t0, t0 + g.local_bar_period(t0) * fade)
+        if not g.tempo_stable(t0, t0 + p * fade):
+            continue
+        if t0 > clip_end - p * (MIN_ENTRY_TAIL_BARS + fade):
+            continue
+        # 鼓在响(否则是 breakdown,不是 intro)
+        d_idx = c.take(t0, 2)
+        if not len(d_idx) or float(np.median(c.rhythm()[d_idx])) < -30.0:
+            continue
+        # 人声确实延后(那几小节不在唱)
+        v_idx = c.take(t0, back)
+        if len(v_idx) and float(np.median(c.vocal_db[v_idx])) > -22.0:
+            continue
+        # 候选不重复
+        if any(abs(t0 - ct) < 0.5 for ct, _ in cands):
+            continue
+        cands.append((t0, "instrumental"))
+    return cands
 
 
 
@@ -652,10 +965,168 @@ def _measure_after(c: "BarCurves", t0: float, fade: int, bar: float,
     return float(c.bars[idx[0]]), float(t1)
 
 
+def refine_phrase_transition(a: TrackAnalysis, b: TrackAnalysis, b_clip: Clip,
+                              plan: dict, ga_db: float, gb_db: float,
+                              bal_a: tuple[float, float], bal_b: tuple[float, float]) -> dict:
+    """全部曲对共用的短句时序,不读取曲名/反馈。认可旧配方可在入口单独复用。"""
+    p = dict(plan)
+    at, entry, bar, fade = p['t_exit'], p['b_start'], p['b_bar'], p['fade']
+    ratio, duration = p['ratio'], fade*bar
+    ae = vocal_events(a.curves, at, at+p['a_fade_sec'], ga_db+bal_a[0])
+    be = vocal_events(b.curves, entry, entry+duration, gb_db+bal_b[0])
+    p.update(a_vocal_event=ae, b_vocal_event=be)
+    if ae['phase'] == 'unknown' or be['phase'] == 'unknown':
+        return p
+    if fade < 4:
+        # 紧落的安全入口在选型前校验;不在短窗口里凭空插入数秒延后。
+        return p
+    release = vocal_release(a.curves, at, min(a.grid.bar_period*1.5,
+                                               duration*ratio*.45))
+    onset = be['onset_sec']
+    if (vocal_present_near_exit(a.curves, at) and release is not None
+            and onset is not None and onset >= bar
+            and release/ratio+.10+bar/4. <= onset):
+        # B源片段确有纯伴奏前奏:A在B的新节拍上唱完,不静音掉B的头几个词。
+        p.update(tech='vocal_over_beat', a_vocal_end_sec=release/ratio,
+                 b_delay_sec=0., b_vocal_start_sec=max(0., onset-.1),
+                 b_vocal_pickup_sec=0., swap=.25, hybrid_low=True)
+        return p
+    if be['active'] and onset is not None and onset < .4:
+        if p['tech'] == 'blend':
+            # 宽幅混合已由素材角色选出,不因检测到B在唱就把全场都改成留白接力。
+            return p
+        space = plan_vocal_space(a, b, at, entry, bar, ratio, fade, ga_db, gb_db,
+                                  bal_a, bal_b,
+                                  lift_mix_bump(a.curves, at-4., at, bal_a),
+                                  lift_mix_bump(b.curves, entry, entry+2., bal_b),
+                                  force_space=True)
+        if release is None:
+            # 无短句空隙时明确使用人声回声退出,不回声鼓/808,不伪称自然收句。
+            space.update(a_vocal_end_sec=min(bar*.5, duration*.2), b_delay_sec=bar*2.)
+            p.update(tech='vocal_echo_out', vocal_effect='echo', echo_tail_sec=bar/2.)
+        elif space['b_delay_sec'] > 0. and vocal_present_near_exit(a.curves,at) and release>0.:
+            p['tech'] = 'vocal_handoff'
+        elif p['tech']=='echo_throw':
+            p['tech']='bass_swap'
+        delay = space['b_delay_sec']
+        if delay > 0.:
+            available = max(0., delay-(space['a_vocal_end_sec'] or 0.)-.1-bar/4.)
+            changed_entry, pickup = phrase_entry(b, entry, b_clip.start, bar, fade, available, b_clip.end)
+            if changed_entry != entry:
+                entry = changed_entry
+                # 用新入口重算临时增益;A的收尾和留白仍在原来的成品位置。
+                trim = plan_vocal_space(a,b,at,entry,bar,ratio,fade,ga_db,gb_db,
+                                        bal_a,bal_b,force_space=True)['entry_trim_db']
+                space['entry_trim_db'] = trim
+            evidence = vocal_pickup(b.curves, entry, available)
+            p.update(space, b_start=entry, b_vocal_pickup_sec=pickup,
+                     b_vocal_start_sec=delay-pickup,
+                     entry_uncertain=evidence is None)
+            p['b_vocal_event'] = vocal_events(b.curves,entry,entry+duration,gb_db+bal_b[0])
+    elif onset is not None:
+        # B本来有空拍,包络必须在起音前升满,不能再等窗口中点。
+        p['b_vocal_start_sec'] = p.get('b_delay_sec', 0.) + max(0., onset-.1)
+        if release is not None:
+            p['a_vocal_end_sec'] = release/ratio
+    return p
+
+
+def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b):
+    """首句要等到交接结束以后时，先在同一录音里找更贴近它的伴奏入口。"""
+    p = protect_entry(a, b, clip, plan)
+    entry, bar, fade = p['b_start'], p['b_bar'], p['fade']
+    delay = p.get('b_delay_sec', 0.)
+    duration = fade * bar
+    first = p['vocal_entry'].get('source_sec')
+    # 慢混的前段会挡住 B 唯一的句首。能保留 A 尾句并且留出至少一拍时，
+    # 让 B 整段晚一小节再进，仍然要求同一录音中有完整的句首与句尾。
+    if (first is None and p['tech'] == 'blend' and fade >= 4
+            and recording(b).get('starts') and not p.get('accepted_recipe_reused')):
+        space = plan_vocal_space(a, b, p['t_exit'], entry, bar, p['ratio'], fade,
+                                  ga_db, gb_db, bal_a, bal_b, force_space=True)
+        if space.get('b_delay_sec', 0.) > 0.:
+            q = protect_entry(a, b, clip, dict(p, tech='vocal_handoff', **space))
+            if q['vocal_entry'].get('source_sec') is not None:
+                return q
+    if not recording(b).get('starts') or p.get('accepted_recipe_reused'):
+        return p
+    within = first is not None and first <= entry + duration - delay
+    rhythm = b.curves.rhythm()
+    def beat_at(t):
+        idx = b.curves.take(t, 1)
+        return float(rhythm[idx[0]] + gb_db + bal_b[1]) if len(idx) else -120.
+
+    # B 的词还没开门时，入口的节奏必须能独立承接。弱拍或长等待时才
+    # 移动伴奏，仍保留同一句歌词和原来的抢拍相位。
+    def late(t):
+        return first is not None and first-t+delay > .80*duration
+
+    if within and (not late(entry) or (beat_at(entry) > -18. and not delay)):
+        return p
+    if fade < 4:
+        return p
+
+    # 没有可靠句首时，可向后查到本片段内最后一个仍有退场空间的小节。
+    # 如果已经有句首，只在邻近乐句中寻找更合适的伴奏开头。
+    latest = clip.end - (MIN_ENTRY_TAIL_BARS + fade) * bar
+    if first is not None:
+        latest = min(latest, first + delay, entry + 3 * PHRASE_BARS * bar)
+    off = phrase_offset(b.curves, clip.start, clip.end)
+    choices = []
+    for t in b.grid.bars[(b.grid.bars > entry) & (b.grid.bars <= latest + 1e-6)]:
+        t = float(t)
+        period = b.grid.bar_period_over(t, t + duration)
+        # 只允许小节网格的量化抖动。若周期略变，所有时长、速度、留白
+        # 一起按新网格更新，并重新核对两侧窗口。
+        if (abs(period-bar) > .011 or not b.grid.tempo_stable(t, t+fade*period)
+                or (p.get('echo_tail_sec') and abs(period-bar) > 1e-6)
+                or t + (MIN_ENTRY_TAIL_BARS+fade)*period > clip.end + 1e-6):
+            continue
+        bpm = b.grid.bpm_over(t, t + fade * period)
+        rate = stretch_ratio(p['bpm_from'], bpm) if 'bpm_from' in p else p['ratio']
+        a_len = fade * period * rate
+        if (abs(rate-p['ratio']) > .006 or abs(a_len-p['a_fade_sec']) > .05
+                or _ramp_bars(rate) != _ramp_bars(p['ratio'])
+                or not a.grid.tempo_stable(p.get('ramp_at', p['t_exit']), p['t_exit'] + a_len)):
+            continue
+        q = dict(p, b_start=t, b_bar=period, bpm_to=bpm, ratio=rate, a_fade_sec=a_len,
+                 b_delay_sec=delay*period/bar)
+        if p.get('a_vocal_end_sec') is not None:
+            q['a_vocal_end_sec'] = p['a_vocal_end_sec'] * p['ratio']/rate
+        q = protect_entry(a, b, clip, q)
+        onset = q['vocal_entry'].get('source_sec')
+        if (onset is None or onset > t + fade*period - q['b_delay_sec']
+                or (first is not None and onset != first)):
+            continue
+        if within and (late(t) or beat_at(t) < -28.):
+            continue
+        i = int(np.argmin(np.abs(b.curves.bars - t)))
+        # 先保留完整句，再考虑有无鼓、首字与交接点的距离和乐句位置。
+        wait = (onset-t+q['b_delay_sec'])/period
+        choices.append(((onset, beat_at(t) < -28., wait > .8*fade,
+                         i % PHRASE_BARS != off, abs(wait-.5*fade), t), q))
+    if not choices:
+        return p
+    _, q = min(choices, key=lambda choice: choice[0])
+    t, at, bar = q['b_start'], q['t_exit'], q['b_bar']
+    duration, delay = fade * bar, q['b_delay_sec']
+    q['b_vocal_event'] = vocal_events(b.curves, t, t + duration - delay, gb_db + bal_b[0])
+    _, q['b_onset_phase'] = _vocal_timing(b.curves, t, t + duration - delay, gb_db + bal_b[0])
+    w = _measure(b.curves, t, fade, bar)
+    _, q['b_pct'], q['b_db'] = _level_of(b.curves, *w, bal_b[0],
+                                        lift_mix_bump(b.curves, *w, bal_b))
+    q['entry_trim_db'] = plan_vocal_space(
+        a, b, at, t, bar, q['ratio'], fade, ga_db, gb_db, bal_a, bal_b,
+        lift_mix_bump(a.curves, at-4., at, bal_a),
+        lift_mix_bump(b.curves, t, t+2., bal_b))['entry_trim_db']
+    return q
+
+
 def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Clip,
                     ga_db: float, gb_db: float, a_floor: float = 0.0,
                     bal_a: tuple[float, float] = (0.0, 0.0),
-                    bal_b: tuple[float, float] = (0.0, 0.0)) -> dict:
+                    bal_b: tuple[float, float] = (0.0, 0.0),
+                    recent: list[str] | None = None) -> dict:
     """决定一处过渡的全部参数,都在各自的本地时间轴上。
 
     单独成函数是因为验证脚本原本复制了这段逻辑,复制品跟着漂了 —— 它漏掉了
@@ -666,6 +1137,12 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
     锚点的候选窗口大小取决于长度,而长度又要看锚点两侧的能量。这里迭代到
     稳定为止,并且**用最终长度重新验证**tempo 稳定性。
     """
+    accepted = accepted_recipe(a.name, b.name, a_clip, b_clip, a_floor,
+                               recordings=(getattr(a, 'pcm_sha256', None),
+                                           getattr(b, 'pcm_sha256', None)))
+    if accepted is not None:
+        accepted['accepted_recipe_reused'] = True
+        return protect_entry(a, b, b_clip, accepted, accepted=True)
     ratio = stretch_ratio(a.grid.bpm, b.grid.bpm)
     bars = _ramp_bars(ratio)
     ia = a.curves.bars_in(a_clip.end - 30.0, a_clip.end)
@@ -673,66 +1150,221 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
     a_pct = float(np.median(a.curves.percentile[ia])) if len(ia) else 0.5
     b_pct = float(np.median(b.curves.percentile[ib])) if len(ib) else 0.5
     fade, tech = _pick_technique(a_pct, b_pct, ratio)
-    plan = {}
 
-    # B 的进入点直接定为 B 的第一个 rap phrase —— 用户明确要「接下一首的
-    # 开头」,而不是电平最匹配的中段。进入点的电平由分段增益补偿处理。
-    b_start_fixed = _first_rap_entry(b, b_clip, fade)
+    # B 的进入点候选。旧版只取 B 的第一个 rap phrase(v50 诊断 F3 / F6),
+    # 导致 `_b_entry_role` 几乎恒真(31/34 是 vocal),`b_immediate_vocal` 也恒真,
+    # vocal_handoff 吃掉 47%。把候选扩到「人声起点前 4/8 小节的乐句头」(纯鼓
+    # 进场),`b_immediate_vocal` 和 `_b_entry_role` 才有真分叉 —— 联合网格
+    # (exit × entry) 选最优组合,约 24 × 3 = 72 个候选,很便宜。
+    entry_cands = _entry_candidates(b, b_clip, fade)
+    b_start_fixed = entry_cands[0][0]
 
-    for _ in range(4):
-        want = a_clip.end - a.grid.bar_period * (bars + TAIL_BARS)
+    # 八度折叠时 A 侧 crossfade 的源片段长度 = `fade × b_bar × ratio`,
+    # 不是 `fade × a_bar`。折掉的 2 的幂要还回长度上,否则两侧长度不一致,
+    # `min(...)` 截断会硬切 A 包络中途或剪掉 B 中间几秒。
+    # 第一次循环 b_bar / ratio 都还没有,先用 B clip 起点的本地 bar 长度估。
+    b_bar = b.grid.bar_period_over(
+        b_start_fixed, b_start_fixed + b.grid.local_bar_period(b_start_fixed) * fade)
+    a_fade_sec = fade * b_bar * ratio
+
+    source_levels = getattr(a, 'levels', None)
+    target_levels = getattr(b, 'levels', None)
+    breaks = (source_levels.quiet_runs(max(a_floor, a_clip.start), a_clip.end)
+              if source_levels else [])
+    # 空场之前连续没有节奏的几个小节也不适合当鼓桥。
+    for n, (start, stop) in enumerate(breaks):
+        before = a.curves.bars_in(max(a_floor, start-4*a.grid.bar_period), start)
+        for idx in reversed(before):
+            if a.curves.rhythm()[idx] + ga_db + bal_a[1] > -35.:
+                break
+            start = float(a.curves.bars[idx])
+        breaks[n] = (start, stop)
+    visited: set[tuple[int, int]] = set()
+    allow_phrase_drop = True
+    for iteration in range(12):
+        want = a_clip.end - a_fade_sec - a.grid.bar_period * TAIL_BARS
         bar_here = a.grid.local_bar_period(want)
         # ramp 长度不能超过片段实际放得下的:大跳变要 24 小节的 ramp,而一段
         # 100 秒的素材在扣掉进场 crossfade 和尾部余量后可能只剩十几小节。
         room = (a_clip.end - max(a_clip.start, a_floor)) / bar_here - fade - TAIL_BARS
         bars = int(np.clip(bars, 4, max(4, int(room))))
-        exits = _pick_exit(a.grid, a_clip, bars, fade, bar_here, a_floor)
-        # 进入点固定为 B 的第一个 rap phrase,只在 A 侧选退出点来匹配它
-        b_start = b_start_fixed
-        b_bar = b.grid.bar_period_over(b_start, b_start + b.grid.local_bar_period(b_start) * fade)
-        b_w0, b_w1 = _measure(b.curves, b_start, fade, b_bar)
-        bump_b = lift_mix_bump(b.curves, b_w0, b_w1, bal_b)
-        b_db, b_pct, b_mix = _level_of(b.curves, b_w0, b_w1, bal_b[0], bump_b)
-        # A 的退出点:优先 **phrase 边界**(每 4 个 downbeat)+ **A 鼓还在响**
-        # (drums_db > -30)。用户反馈「前一首还在唱,突然就切,没有鼓点衔接」——
-        # 退出点选在 breakdown(鼓停)处,B 进来时没有节拍可以接,当然生硬。
-        # phrase 边界让退出落在乐句收尾(听众在等下一段),鼓在响让节拍可以连续。
-        best = None
-        for t_exit, p, ramp_at in exits:
-            # A 侧电平量退出点**之前**的那段(fade 窗够短):那是耳朵在过渡
-            # 前听到的 A 的尾巴。量窗口拖长会把前 12 秒的正常电平混进中位数,
-            # 把「A 的尾巴在往下走」整个藏掉 —— 三处 verify 报 +7dB 的失败
-            # 里两处是 A 死尾巴:窗口 −22dB、之前 10 秒只有 −12dB。
-            a_dip0, a_dip1 = t_exit - p * fade, t_exit
-            bump_a = lift_mix_bump(a.curves, a_dip0, a_dip1, bal_a)
-            a_db, a_pct_here, a_mix = _level_of(a.curves, a_dip0, a_dip1,
-                                                bal_a[0], bump_a)
-            a_med = float(np.median(a.curves.rms_db)) + lift_mix_bump(
-                a.curves, float(a.curves.bars[0]), float(a.curves.bars[-1]), bal_a)
-            # 退出点是不是 phrase 边界(每 4 个 downbeat)
-            bar_idx = int(np.argmin(np.abs(a.curves.bars - t_exit)))
-            is_phrase = (bar_idx % 4 == 0)
-            # 退出点处 A 的鼓在不在响(用退出窗口的中位 drums_db)
-            exit_idx = a.curves.bars_in(t_exit, t_exit + p * fade)
-            drums_here = float(np.median(a.curves.drums_db[exit_idx])) if len(exit_idx) else -80
-            drums_on = drums_here > -30
-            cost = (abs(a_mix - a_med) * DIP_PENALTY
-                    + abs(a_mix - b_mix) * 0.3
-                    # phrase 边界强偏好:不在边界罚 2.0(压过电平项)
-                    + (0.0 if is_phrase else 2.0)
-                    # A 鼓在响强偏好:鼓停了罚 1.5(没有节拍可以衔接 B)
-                    + (0.0 if drums_on else 1.5)
-                    + (exits[0][0] - t_exit) * 0.01)
-            if best is None or cost < best[0]:
-                best = (cost, t_exit, p, ramp_at, a_pct_here, a_mix)
+        state = (bars, fade)
+        if state in visited:
+            # 2 小节选到 bass_swap、4 小节又选回 phrase_drop 时会震荡。
+            # 保留长窗口,重新用该窗口测素材并选手法,不混用旧 fade 与新 tech。
+            if not allow_phrase_drop:
+                raise RuntimeError(f"过渡规划未收敛: {a.name} → {b.name}, {state}")
+            allow_phrase_drop = False
+            visited.clear()
+            fade = 4
+            entry_cands = _entry_candidates(b, b_clip, fade)
+            b_start_fixed = entry_cands[0][0]
+            b_bar = b.grid.bar_period_over(
+                b_start_fixed, b_start_fixed + b.grid.local_bar_period(b_start_fixed) * fade)
+            a_fade_sec = fade * b_bar * ratio
+            continue
+        visited.add(state)
+        early = next((start - a_fade_sec - PHRASE_BARS * bar_here for start, end in breaks
+                      if start > a_floor + (bars + fade + 4) * bar_here), None)
+        exits = _pick_exit(a.grid, a_clip, bars, fade, bar_here, a_floor,
+                           a_fade_sec=a_fade_sec, early_exit=early)
+        # 进退场会实际缩短选中的片段。只保护交接前确实能放完的高能段，
+        # 不能为了它跨过长空场或挤占上一首的尾音。
+        limit = max((t for t, _, _ in exits), default=a_floor)
+        if breaks:
+            limit = min(limit, breaks[0][0])
+        hot_end = first_hot_end(a.curves, max(a_floor, a_clip.start), limit)
+        a_phrase_off = phrase_offset(a.curves, a_clip.start, a_clip.end)
+        b_off = phrase_offset(b.curves, b_clip.start, b_clip.end)
+        a_med = float(np.median(a.curves.rms_db)) + lift_mix_bump(
+            a.curves, float(a.curves.bars[0]), float(a.curves.bars[-1]), bal_a)
+        best = None  # (cost, t_exit, p, ramp_at, b_start, b_bar, b_role,
+                    #  a_pct_here, a_mix, b_mix, b_pct, b_db,
+                    #  a_tail_active, a_tail_phase, b_immediate_vocal,
+                    #  b_onset_phase, b_on_phrase, b_vocal_active, b_drum)
+        risks = {}
+        b_align_cache: dict[float, float] = {}
+        a_align_cache: dict[float, float] = {}
+        for b_start, b_role_guess in entry_cands:
+            b_bar = b.grid.bar_period_over(
+                b_start, b_start + b.grid.local_bar_period(b_start) * fade)
+            b_w0, b_w1 = _measure(b.curves, b_start, fade, b_bar)
+            bump_b = lift_mix_bump(b.curves, b_w0, b_w1, bal_b)
+            b_db, b_pct, b_mix = _level_of(b.curves, b_w0, b_w1, bal_b[0], bump_b)
+            b_vocal_active, b_onset_phase = _vocal_timing(
+                b.curves, b_start, b_start + b_bar * fade, gb_db + bal_b[0])
+            b_immediate_vocal = (b_vocal_active and b_onset_phase != "delayed")
+            b_i = int(np.argmin(np.abs(b.curves.bars - b_start)))
+            b_on_phrase = (b_i % PHRASE_BARS == b_off)
+            # 小节头可能落在半句中间。快速落下只允许有完整起音证据的入口。
+            if len(b.curves.frame_t) >= 8:
+                lead = vocal_pickup(b.curves, b_start, .2)
+                b_on_phrase = b_on_phrase and lead is not None
+            entry_ib = b.curves.bars_in(b_start, b_start + b_bar * fade)
+            b_drum = (float(np.median(b.curves.rhythm()[entry_ib]))
+                      if len(entry_ib) else -80)
+            b_role = _b_entry_role(b, b_start)
+            if b_start not in b_align_cache:
+                align_pen = 0.0
+                if b_drum + gb_db + bal_b[1] >= -24.0:
+                    al = local_beat_alignment(getattr(b, "audio", None), getattr(b, "sr", 0),
+                                              b.grid.bars, b_start, b_start + b_bar * max(fade, 4))
+                    if al is not None and al[0] < al[1] * 0.98:
+                        align_pen = 1.8
+                b_align_cache[b_start] = align_pen
+            after = []
+            if target_levels is not None:
+                start = b_start + fade * b_bar
+                for j in range(3):
+                    pair = target_levels.levels(start + 10*j, start + 10*j + 10)
+                    if pair is not None:
+                        after.append(pair)
+            for t_exit, p, ramp_at in exits:
+                # A 侧电平量退出点**之前**的那段(fade 窗够短):那是耳朵在过渡
+                # 前听到的 A 的尾巴。量窗口拖长会把前 12 秒的正常电平混进中位数,
+                # 把「A 的尾巴在往下走」整个藏掉 —— 三处 verify 报 +7dB 的失败
+                # 里两处是 A 死尾巴:窗口 −22dB、之前 10 秒只有 −12dB。
+                # 窗长用 a_fade_sec(= fade × b_bar × ratio),这是 A 侧 crossfade
+                # 的源片段长度,变速后会铺满整个 crossfade;用 p × fade 会在
+                # 半速/倍速过渡上量错窗口(长度对不上实际播放的那段)。
+                a_dip0, a_dip1 = t_exit - a_fade_sec, t_exit
+                bump_a = lift_mix_bump(a.curves, a_dip0, a_dip1, bal_a)
+                a_db, a_pct_here, a_mix = _level_of(a.curves, a_dip0, a_dip1,
+                                                    bal_a[0], bump_a)
+                # 退出点是不是 phrase 边界。A / B 都用同一个经过排列对照验证过的
+                # phrase_offset,不能 B 用实测相位、A 却硬假定 bar 0 是乐句头。
+                bar_idx = int(np.argmin(np.abs(a.curves.bars - t_exit)))
+                is_phrase = (bar_idx % PHRASE_BARS == a_phrase_off)
+                # 退出点处 A 的鼓在不在响(用退出窗口的中位 drums_db)
+                # 窗长用 a_fade_sec:A 侧 crossfade 源片段在本地时间轴上的长度。
+                exit_idx = a.curves.bars_in(t_exit, t_exit + a_fade_sec)
+                drums_here = (float(np.median(a.curves.rhythm()[exit_idx]))
+                             if len(exit_idx) else -80)
+                drums_on = drums_here + ga_db + bal_a[1] > -30
+                # A 尾是否仍在唱(真实增益):`b_immediate_vocal` 时才罚
+                a_tail_here, a_phase_here = _vocal_timing(
+                    a.curves, t_exit, t_exit + a_fade_sec, ga_db + bal_a[0])
+                # 进入点代价:vocal 候选本身不罚,instrumental 候选罚一个固定量
+                # —— 它放弃了「接 B 的开头」这个用户明确要的性质,但让手法
+                # 选型有真分叉。罚值取 0.6,小于 phrase 边界 2.0、A 鼓 1.5:
+                # 选它通常是 vocal 候选的代价过大的情形,不该被一票否决。
+                entry_cost = 0.0 if b_role_guess == "vocal" else 0.6
+                # 纯鼓进场 + A 尾仍在唱 → 这是 bass_swap / vocal_handoff 的本意,
+                # 不再因 b_immediate_vocal 触发主唱安全罚(A 的主唱让位给 B 的鼓,
+                # B 的人声稍后才起,没冲突)。
+                vocal_tail_penalty = (A_VOCAL_TAIL_PENALTY
+                                      if b_immediate_vocal and a_tail_here else 0.0)
+                release = vocal_release(a.curves, t_exit, min(p * 1.5, a_fade_sec * 0.45))
+                # 整窗中位数不能代表「词说完了」。无短句空隙的出口应让位给
+                # 相邻可保留完整尾句的出口,而不是让 bass_swap 在 10% 处硬闸。
+                release_cost = (4.0 if release is None else release * 1.0) \
+                    if b_immediate_vocal else 0.0
+                if t_exit not in risks:
+                    before = source_levels.levels(t_exit-10., t_exit) if source_levels else None
+                    risk = dynamics.exit_risk(source_levels, t_exit, a_fade_sec,
+                                              ramp_at, a_floor, p, breaks)
+                    if fade >= 4:
+                        risk += rhythm_break_cost(a.curves, t_exit, p, a_fade_sec,
+                                                  ga_db + bal_a[1])
+                        risk += backing_dropout_cost(a, t_exit, a_fade_sec)
+                    if hot_end is not None and t_exit < hot_end:
+                        risk += 1.5
+                    risks[t_exit] = (risk, before)
+                risk, before = risks[t_exit]
+                # 持续说唱的末尾只能被淡化时，优先检查附近有真实收句的乐句。
+                if not b_immediate_vocal and release is None and a_tail_here:
+                    risk += 2.6
+                if t_exit not in a_align_cache:
+                    a_al_pen = 0.0
+                    if drums_on:
+                        al = local_beat_alignment(getattr(a, "audio", None), getattr(a, "sr", 0),
+                                                  a.grid.bars, t_exit, t_exit + max(a_fade_sec, 4.0 * p))
+                        if al is not None and al[0] < al[1] * 0.98:
+                            a_al_pen = 1.5
+                    a_align_cache[t_exit] = a_al_pen
+                dd_cost = double_drop_cost(a, b, t_exit, b_start, p, b_bar,
+                                           a_fade_sec, fade, ga_db, gb_db, bal_a, bal_b)
+                gain_delta = gb_db + bump_b - (ga_db + bump_a)
+                cost = (risk + dd_cost + b_align_cache[b_start] + a_align_cache[t_exit]
+                        + dynamics.sustained_risk(after, before, gain_delta)
+                        + abs(a_mix - a_med) * DIP_PENALTY
+                        + abs((a_mix + ga_db) - (b_mix + gb_db)) * 0.3
+                        # phrase 边界强偏好:不在边界罚 2.0(压过电平项)
+                        + (0.0 if is_phrase else 2.0)
+                        # A 鼓在响强偏好:鼓停了罚 1.5(没有节拍可以衔接 B)
+                        + (0.0 if drums_on else 1.5)
+                        # 只有 B 立即起句时,才偏好 A 已收句的退出位置
+                        + vocal_tail_penalty
+                        + release_cost
+                        + entry_cost
+                        + (exits[0][0] - t_exit) * 0.025)
+                if best is None or cost < best[0]:
+                    best = (cost, t_exit, p, ramp_at, b_start, b_bar, b_role,
+                            a_pct_here, a_mix, b_mix, b_pct, b_db,
+                            a_tail_here, a_phase_here, b_immediate_vocal,
+                            b_onset_phase, b_on_phrase, b_vocal_active, b_drum)
         if best is None:
             t_exit = exits[0][0] if exits else float(a_clip.end)
             p = exits[0][1] if exits else bar_here
             ramp_at = exits[0][2] if exits else t_exit - p * bars
+            b_start = b_start_fixed
+            b_bar = b.grid.bar_period_over(
+                b_start, b_start + b.grid.local_bar_period(b_start) * fade)
             a_pct_here = a_pct
-            a_mix = b_mix
+            a_mix = b_mix = -60.0
+            a_tail_active = False
+            a_tail_phase = "unknown"
+            b_immediate_vocal = False
+            b_onset_phase = "unknown"
+            b_on_phrase = True
+            b_vocal_active = False
+            b_drum = -80.0
+            b_role = "vocal"
         else:
-            _, t_exit, p, ramp_at, a_pct_here, a_mix = best
+            (best_cost, t_exit, p, ramp_at, b_start, b_bar, b_role,
+             a_pct_here, a_mix, b_mix, b_pct, b_db,
+             a_tail_active, a_tail_phase, b_immediate_vocal,
+             b_onset_phase, b_on_phrase, b_vocal_active, b_drum) = best
         a_bar = p
         if ramp_at is None:
             ramp_at = t_exit - a_bar * bars
@@ -743,55 +1375,146 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         # 整段:ramp 拉伸的是退出点**之前**那 bars 个小节,只看退出点之后就会
         # 张冠李戴 —— 实测一处过渡的 ramp 素材在 108 BPM,而比例按退出点之后的
         # 72.9 算,于是那段被按错了将近 1.5 倍的比例拉伸。
-        bpm_from = a.grid.bpm_over(ramp_at, t_exit + a_bar * fade)
+        bpm_from = a.grid.bpm_over(ramp_at, t_exit + a_fade_sec)
         bpm_to = b.grid.bpm_over(b_start, b_start + b_bar * fade)
         ratio = stretch_ratio(bpm_from, bpm_to)
         nxt_bars = int(np.clip(_ramp_bars(ratio), 4, max(4, int(room))))
-        # 手法根据两边的实际状态选:A/B 退出进入段的鼓 + 能量匹配
-        exit_ia = a.curves.bars_in(t_exit, t_exit + a_bar * fade)
-        a_drum = float(np.median(a.curves.drums_db[exit_ia])) if len(exit_ia) else -80
-        b_drum = float(np.median(b.curves.drums_db[ib])) if len(ib) else -80
-        # B 的进入点到底有没有落在乐句头 —— `_first_rap_entry` 会尽力,但等不到
-        # 就用兜底点。手法要按**实际**的进入点来选,不能假定它总在乐句头。
-        b_off = phrase_offset(b.curves, b_clip.start, b_clip.end)
-        b_i = int(np.argmin(np.abs(b.curves.bars - b_start)))
-        b_on_phrase = (b_i % PHRASE_BARS == b_off)
+        # A 侧鼓再算一次:best 没存这个字段,但循环里已算过同样的量。
+        # 这里直接复算,代价低(一次 median)。
+        exit_ia = a.curves.bars_in(t_exit, t_exit + a_fade_sec)
+        a_drum = float(np.median(a.curves.rhythm()[exit_ia])) if len(exit_ia) else -80
         nxt_fade, tech = _pick_technique(
             a_pct_here, b_pct, ratio,
-            a_drums_db=a_drum, b_drums_db=b_drum,
-            a_mix_db=a_mix, b_mix_db=b_mix,
-            b_on_phrase=b_on_phrase, b_bar=b_bar)
+            a_drums_db=a_drum + ga_db + bal_a[1], b_drums_db=b_drum + gb_db + bal_b[1],
+            a_mix_db=a_mix + ga_db, b_mix_db=b_mix + gb_db,
+            b_on_phrase=b_on_phrase, b_bar=b_bar,
+            b_role=b_role,
+            a_tail_active=a_tail_active,
+            b_immediate_vocal=b_immediate_vocal,
+            a_tail_phase=a_tail_phase,
+            recent=recent, allow_phrase_drop=allow_phrase_drop)
 
-        plan = {"t_exit": t_exit, "a_bar": a_bar, "b_start": b_start, "b_bar": b_bar,
+        # a_fade_sec 必须和 plan 里最终存下的 b_bar / ratio / fade 自洽 ——
+        # 循环开始时用的是上一轮的估算值,存进 plan 会差出几十 ms,verify_mix
+        # 的 crossfade 长度一致性检查就会误报。存之前用最终值重算一遍。
+        prev_a_fade = a_fade_sec
+        a_fade_sec = fade * b_bar * ratio
+        if nxt_bars == bars and nxt_fade == fade:
+            if not (a.grid.tempo_stable(ramp_at, t_exit + a_fade_sec)
+                    and b.grid.tempo_stable(b_start, b_start + fade * b_bar)):
+                if a_fade_sec > prev_a_fade + 1e-4:
+                    # 最终精确倍率使窗口略微变长并越过一条小节线时，用更新后的真实
+                    # a_fade_sec 再筛一轮候选，不放宽 tempo_stable 门禁。
+                    visited.discard(state)
+                    continue
+                raise ValueError(f"过渡最终窗口速度不稳定: {a.name} → {b.name}")
+            space = (plan_vocal_space(a, b, t_exit, b_start, b_bar, ratio, fade,
+                                      ga_db, gb_db, bal_a, bal_b,
+                                      lift_mix_bump(a.curves, t_exit-4., t_exit, bal_a),
+                                      lift_mix_bump(b.curves, b_start, b_start+2., bal_b))
+                     if tech in ("bass_swap", "tight", "vocal_handoff", "echo_throw")
+                     else {})
+            if space.get("b_delay_sec", 0.0) > 0.0:
+                tech = "vocal_handoff"
+            plan = {"t_exit": t_exit, "a_bar": a_bar, "b_start": b_start, "b_bar": b_bar,
                 "ramp_at": ramp_at,
                 "bpm_from": bpm_from, "bpm_to": bpm_to, "ratio": ratio,
                 "bars": bars, "fade": fade, "tech": tech,
-                "a_pct": a_pct_here, "b_pct": b_pct, "a_db": a_mix, "b_db": b_mix}
-        if nxt_bars == bars and nxt_fade == fade:
-            break
+                "a_pct": a_pct_here, "b_pct": b_pct, "a_db": a_mix, "b_db": b_mix,
+                "a_tail_phase": a_tail_phase, "b_onset_phase": b_onset_phase,
+                "a_fade_sec": a_fade_sec, **space}
+            plan = refine_phrase_transition(a, b, b_clip, plan, ga_db, gb_db, bal_a, bal_b)
+            plan = _align_phrase_entry(a, b, b_clip, plan, ga_db, gb_db, bal_a, bal_b)
+            # 曲线预估的入口衰减来自 B 源头两秒。若这些词根本不播放，
+            # 只用合成后的真实入口复核，不让静音掉的词把鼓也压下去。
+            if (plan.get('b_vocal_start_sec') or 0.) > plan.get('b_delay_sec', 0.) + 2.:
+                plan['entry_trim_db'] = 0.
+            return phase2_plan(a, b, plan)
         bars, fade = nxt_bars, nxt_fade
         # fade 变了,进入点也要重新算(fade 影响稳定窗口和 voc 测量长度)
-        b_start_fixed = _first_rap_entry(b, b_clip, fade)
-    return plan
+        entry_cands = _entry_candidates(b, b_clip, fade)
+        b_start_fixed = entry_cands[0][0]
+        # a_fade_sec 也要重算(fade 改了)
+        b_bar = b.grid.bar_period_over(
+            b_start_fixed, b_start_fixed + b.grid.local_bar_period(b_start_fixed) * fade)
+        a_fade_sec = fade * b_bar * ratio
+    raise RuntimeError(f"过渡规划超过迭代上限: {a.name} → {b.name}")
+
+
+def phase2_plan(a: TrackAnalysis, b: TrackAnalysis, plan: dict) -> dict:
+    """分轨低频归并与局部旋律让位。显式写进plan,旧cue/认可配方保持原声。"""
+    p = dict(plan)
+    p['hybrid_low'] = p['tech'] in ('bass_swap', 'vocal_handoff', 'vocal_over_beat', 'vocal_echo_out')
+    end = p['b_start'] + p['fade']*p['b_bar'] - p.get('b_delay_sec', 0.)
+    compat = local_compatibility(a.curves, p['t_exit'], p['t_exit']+p['a_fade_sec'],
+                                 b.curves, p['b_start'], end)
+    p['harm_compat'] = compat
+    # 只在有可靠局部音高且两侧可听时缩短other重叠;不改变顺序或主唱时序。
+    melodic_mode = p['tech'] in ('blend', 'tight', 'bass_swap', 'vocal_handoff',
+                                'vocal_over_beat', 'vocal_echo_out')
+    p['melody_span'] = .30 if melodic_mode and compat is not None and compat < .55 else 1.
+    p['melody_carve_db'] = 2. if p['melody_span'] < 1. else 0.
+    return p
 
 
 def plan_all(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
              gdb: list[float],
-             bal: list[tuple[float, float]] | None = None) -> list[dict]:
+             bal: list[tuple[float, float]] | None = None, *,
+             retained: dict[tuple[int, int], dict] | None = None) -> list[dict]:
     """把整条链上每处过渡都规划一遍。不碰音频,只查网格和曲线,所以很快。"""
+    from autodj.preferences import pair_rejected
     plans = []
     bal = bal or [(0.0, 0.0)] * len(order)
     floor = clips[order[0]].start
+    recent: list[str] = []
     for k in range(1, len(order)):
         a, b = analyses[order[k - 1]], analyses[order[k]]
-        p = plan_transition(a, b, clips[order[k - 1]], clips[order[k]],
-                            gdb[k - 1], gdb[k], floor, bal[k - 1], bal[k])
+        if pair_rejected(a.name, b.name):
+            raise ValueError(f"用户已否决相邻播放: {a.name} → {b.name}")
+        # 筛过旧场次后，只沿用已核验的同向原窗口。接缝、首句和下一处余量仍重新检查。
+        p = (retained or {}).get((order[k-1], order[k]))
+        if p is None or p['ramp_at'] < floor - 1.e-6:
+            p = plan_transition(a, b, clips[order[k - 1]], clips[order[k]],
+                                gdb[k - 1], gdb[k], floor, bal[k - 1], bal[k],
+                                recent=recent)
         plans.append(p)
-        floor = p["b_start"] + p["fade"] * p["b_bar"]
-    return plans
+        recent = (recent + [p["tech"]])[-2:]   # 序列约束只看最近两处
+        floor = (p["b_start"] + p["fade"] * p["b_bar"] - p.get("b_delay_sec", 0.0)
+                 + p.get('echo_tail_sec', 0.))
+        # 刚唱出的首句可能跨过交接接缝。只在仍放得下正常退场时，为它预留原速段。
+        end = p.get('vocal_entry', {}).get('phrase_end_sec', floor)
+        if end > floor and end + MIN_ENTRY_TAIL_BARS * p['b_bar'] <= clips[order[k]].end:
+            floor = end
+    ordered, selected = [analyses[j] for j in order], [clips[j] for j in order]
+    resolved = _finalize_entries(ordered, selected, plans)
+    arranged = arrange_passages(ordered, selected, resolved, gdb, bal)
+    # 先确定真实可用的前曲鼓段，再成对选择收尾和开口。不会改变下次 ramp。
+    return [space_vocals(ordered[i], ordered[i+1], selected[i+1], p)
+            for i, p in enumerate(arranged)]
 
 
-def predict_duration(order: list[int], clips: list[Clip], plans: list[dict]) -> float:
+def _finalize_entries(ordered, clips, plans):
+    """下一首的退出点在整场规划结束后才确定，首句和退出点都用歌曲本地秒数。"""
+    resolved = []
+    for k, p in enumerate(plans, 1):
+        limit = plans[k]['ramp_at'] if k < len(plans) else clips[k].end
+        q = protect_entry(ordered[k-1], ordered[k], clips[k], p,
+                          accepted=p.get('accepted_recipe_reused', False),
+                          play_until=limit)
+        # 首句先定，再用它给上一首留尾句。外部计划也必须重新绑定录音。
+        q.pop('vocal_exit', None)
+        extension = q.pop('vocal_extension_from', None)
+        gate = select_exit(ordered[k-1], q, resolved[-1]['vocal_entry'] if resolved else None)
+        if gate:
+            q['vocal_exit'] = gate
+            if extension:
+                q = space_vocals(ordered[k-1], ordered[k], clips[k], q)
+        resolved.append(q)
+    return resolved
+
+
+def predict_duration(order: list[int], clips: list[Clip], plans: list[dict],
+                     sr: int = 44100) -> float:
     """按规划算出成品时长,精确到 ramp 的压缩量。
 
     渲染一次要几十秒,而 `--minutes` 需要反复试算才能落在目标上。这个函数和
@@ -803,14 +1526,16 @@ def predict_duration(order: list[int], clips: list[Clip], plans: list[dict]) -> 
     for p in plans:
         ramp_at = p.get("ramp_at", p["t_exit"] - p["a_bar"] * p["bars"])
         total += max(0.0, ramp_at - prev)
-        total += (p["t_exit"] - ramp_at) / p["ratio"]
+        frames = round((p["t_exit"] - ramp_at) * sr)
+        total += int(tempo.ramp_map(frames, sr, p["ratio"])[-1, 1]) / sr
         total += p["fade"] * p["b_bar"]
-        prev = p["b_start"] + p["fade"] * p["b_bar"]
+        prev = p["b_start"] + p["fade"] * p["b_bar"] - p.get("b_delay_sec", 0.0)
     return total + max(0.0, clips[order[-1]].end - prev)
 
 
-def plan_set(analyses: list[TrackAnalysis], total_sec: float,
-             tries: int = 6) -> tuple[list[Clip], list[int], list[dict], list[int]]:
+def plan_set(analyses: list[TrackAnalysis], total_sec: float | None = None,
+             tries: int = 6, *, style_filter: bool = True,
+             report: dict | None = None) -> tuple[list[Clip], list[int], list[dict], list[int]]:
     """选段 + 排序 + 规划过渡,并把总时长收敛到 total_sec 附近。
 
     片段长度和实际损耗是互相依赖的:crossfade 多长要看两侧的能量分档,而
@@ -822,27 +1547,25 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float,
     就对不上了。
     """
     from autodj.clip import MAX_SEC, MIN_SEC, plan_clips
-    from autodj.sequence import filter_incompatible
+    from autodj.style import select_tracks
 
-    # 先剔除和整个 set 都对不上速度的歌。它们放在任何位置都会毁掉一处过渡
-    # (放中间毁两处),而且是现成的「丢掉几首」路径:35 首 × MIN_SEC 的
-    # 理论最短 27 分钟,--minutes 20 根本要不到,只能少放几首。filter_incompatible
-    # 之前没接进流水线,sequence 那半边的 TSP/音色代价也被 clip.order_clips
-    # 取代,悬着的那半边在这里落地。
-    kept, dropped = filter_incompatible(analyses)
-    if dropped:
-        print(f"剔除 {len(dropped)} 首与整个 set 对不上速度的歌:", flush=True)
-        for i, r, j in dropped:
-            print(f"  · {analyses[i].name[:40]}  最近邻要变速 {r * 100:+.1f}%"
-                  f"(对 {analyses[j].name[:20]})")
-        analyses = [analyses[i] for i in kept]
+    kept = select_tracks(analyses, style_filter=style_filter, report=report)
+    analyses = [analyses[i] for i in kept]
+    if total_sec is None:
+        total_sec = max(1200., len(kept) * 80.)
 
     for i, a in enumerate(analyses):
         c = a.curves
         if c is None:
             continue
-        v = float(np.median(c.vocal_db))
-        m = float(np.median(c.rms_db))
+        # 选歌标准用「在唱小节」的人声/整混比,不是全片段中位 —— 后者把长 intro
+        # 的歌误判成「人声太轻」(Passionfruit 报 −32.3dB,在唱时其实 −9.9)。
+        # v50 诊断 F8:旧口径把 7/35 首标成「低于 −13dB」,换在唱小节只剩 3 首。
+        sing = _singing_bars(c, np.arange(len(c)))
+        if not len(sing):
+            continue
+        v = float(np.median(c.vocal_db[sing]))
+        m = float(np.median(c.rms_db[sing]))
         if v > -110.0 and v - m < -13.0:
             print(f"⚠ {a.name[:44]} 人声比整混低 {v - m:+.1f}dB"
                   f"(选歌标准:低于 -13dB 不适合进 set)", flush=True)
@@ -857,7 +1580,7 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float,
         oa, oc = [analyses[i] for i in order], [clips[i] for i in order]
         gdb = [20.0 * np.log10(g) for g in _match_gains(oa, oc)]
         plans = plan_all(analyses, order, clips, gdb, vocal_lift(oa, oc))
-        dur = predict_duration(order, clips, plans)
+        dur = predict_duration(order, clips, plans, oa[0].sr)
         if best is None or abs(dur - total_sec) < abs(best[0] - total_sec):
             best = (dur, clips, order, plans)
         if abs(dur - total_sec) < 15.0:
@@ -875,50 +1598,17 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float,
     return best[1], best[2], best[3], kept
 
 
-def find_hook(b: TrackAnalysis, clip: Clip, bars: int = TEASE_LEN_BARS) -> float:
-    """B 的 hook 起点:片段内人声最突出的那几小节。
-
-    用人声轨的电平而不是整混能量 —— 整混的最高点常常是纯器乐的 drop,
-    预告那种东西听众认不出是「另一首歌」。要露的是能被认出来的人声。
-    """
-    c = b.curves
-    idx = c.bars_in(clip.start, clip.end)
-    if len(idx) < bars + 1:
-        return float(clip.start)
-    score = np.array([c.vocal_db[idx[i:i + bars]].mean()
-                      for i in range(len(idx) - bars)])
-    return float(c.bars[idx[int(np.argmax(score))]])
-
-
-def _tease(out: np.ndarray, sr: int, at: float, hook: np.ndarray,
-           ratio: float) -> np.ndarray:
-    """在 A 还在放的时候,把 B 的 hook 低音量叠进去,然后撤掉。
-
-    hook 要先变速对齐到 A 当时的速度,否则听感是「串台」而不是「有意为之」。
-    两端各留一小段淡化,免得突然出现一个硬边。
-    """
-    seg = _stretch(hook, sr, 1.0 / ratio) if abs(ratio - 1.0) > 1e-3 else hook
-    i0 = int(round(at * sr))
-    n = min(len(seg), len(out) - i0)
-    if n <= sr // 4:
-        return out
-    w = min(int(0.25 * sr), n // 3)
-    env = np.ones(n, dtype=np.float32)
-    env[:w] = np.linspace(0.0, 1.0, w)
-    env[-w:] = np.linspace(1.0, 0.0, w)
-    out[i0:i0 + n] += seg[:n] * (env[:, None] * 10.0 ** (TEASE_DB / 20.0))
-    return out
-
-
 def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
            paths: list[Path] | None = None, target_lufs: float = -14.0,
-           tease: bool = True, plans: list[dict] | None = None,
-           stems: bool = True) -> tuple[np.ndarray, list[Transition]]:
+           tease: bool = False, plans: list[dict] | None = None,
+           stems: bool = True, *,
+           preserve_accepted: bool = True,
+           use_full_batch_levels: bool = False) -> tuple[np.ndarray, list[Transition]]:
     """按 order 把各自的片段混成一条连续音轨,返回 (音频, 过渡记录)。
 
     每首歌的主体保持**原速零失真**,只在过渡窗口内把 A 的尾巴沿 S 曲线变速
     到 B 的速度。这样即使整个 set 的 tempo 跨度很大(本例 63→98 BPM),
-    每首听起来仍是原样。
+    每首听起来仍是原样。旧调用的 tease 参数仅保留签名兼容，传入任何值都不插播。
     """
     if not order:
         return np.zeros((0, 2), dtype=np.float32), []
@@ -926,12 +1616,26 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
     sr = analyses[order[0]].sr
     ordered = [analyses[i] for i in order]
     oclips = [clips[i] for i in order]
-    gains = _match_gains(ordered, oclips)
+    # 删歌重放时沿用原批次的中位数，避免分轨配平改变其余每一首的音色。
+    if use_full_batch_levels:
+        reference = _match_gains(analyses, clips)
+        gains = [reference[i] for i in order]
+    else:
+        gains = _match_gains(ordered, oclips)
     gdb = [20.0 * np.log10(g) for g in gains]
     stems = stems and paths is not None
     # 曲内人声配平。标量增益只能同时推整首,而这批素材里有一首的人声/整混比
     # 比其余十首低 7dB —— 推整首会让它的 808 变成全场最猛。见 `vocal_lift`。
-    bal = vocal_lift(ordered, oclips) if stems else [(0.0, 0.0)] * len(ordered)
+    if stems and use_full_batch_levels:
+        balances = vocal_lift(analyses, clips)
+        bal = [balances[i] for i in order]
+    else:
+        bal = vocal_lift(ordered, oclips) if stems else [(0.0, 0.0)] * len(ordered)
+    if plans is None and stems:
+        plans = plan_all(analyses, order, clips, gdb, bal)
+    elif stems:
+        # 旧 cue、试听工具或调用者给的计划也必须重新核对录音与句界。
+        plans = _finalize_entries(ordered, oclips, plans)
 
     first, fclip = ordered[0], clips[order[0]]
     out = (_lift_span(first.audio, paths[order[0]] if stems else None, sr,
@@ -939,8 +1643,10 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
     cur_origin = -fclip.start          # 本地 0 落在成品的第几秒
     a_floor = fclip.start              # A 自己进场的 crossfade 结束的本地时刻
     transitions: list[Transition] = []
-    last_tease_at = float("-inf")     # 上一次预告的成品时刻(限流)
     prev_region_end = 0.0             # 上一处 crossfade 结束的成品时刻
+    mute_outgoing = False
+    tail_gain = None
+    tail_frame = int(fclip.start * sr)
 
     for k in range(1, len(ordered)):
         a, b = ordered[k - 1], ordered[k]
@@ -950,13 +1656,38 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         # 复用 plan_set 已经算过的规划:重算一遍不但浪费,还会因为 a_floor
         # 的传递方式稍有不同而算出和时长预测不一致的窗口。
         plan = (plans[k - 1] if plans is not None else
-                plan_transition(a, b, a_clip, b_clip, gdb[k - 1], gdb[k], a_floor))
+                plan_transition(a, b, a_clip, b_clip, gdb[k - 1], gdb[k], a_floor,
+                                bal[k - 1], bal[k],
+                                recent=[t.tech for t in transitions[-2:]]))
 
         t_exit, a_bar = plan["t_exit"], plan["a_bar"]
         b_start, b_bar = plan["b_start"], plan["b_bar"]
         ratio, bars, fade = plan["ratio"], plan["bars"], plan["fade"]
+        b_delay = plan.get("b_delay_sec", 0.0) if stems else 0.0
+        a_vocal_end = plan.get("a_vocal_end_sec") if stems else None
+        exit_gate = plan.get('vocal_exit') if stems else None
+        b_vocal_pickup = plan.get("b_vocal_pickup_sec", 0.0) if stems else 0.0
+        instrumental_handoff = plan.get("instrumental_handoff", False) if stems else False
+        hybrid_low = plan.get('hybrid_low', False) if stems else False
+        melody_span = plan.get('melody_span', 1.)
+        melody_carve_db = plan.get('melody_carve_db', 0.)
+        # 后一处 ramp 后 A 会被重新取样,不可在那里突然恢复一段未获起句的人声。
+        played_end = (plans[k]['ramp_at'] if plans is not None and k < len(plans)
+                      else b_clip.end)
+        b_vocal_start = plan.get('b_vocal_start_sec') if stems else None
+        gate = plan.get('vocal_entry') if stems else None
+        echo_tail_sec = plan.get('echo_tail_sec', b_bar/2. if plan['tech']=='echo_throw' else 0.) if stems else 0.
+        echo_carry = np.zeros((0,2),dtype=np.float32)
+        if not 0.0 <= b_vocal_pickup <= min(b_delay, b_start):
+            raise ValueError("B 人声起音必须放在已有入口留白里,且源时间不得为负")
+        entry_trim = plan.get("entry_trim_db", 0.0)
+        b_source_end = b_start + fade * b_bar - b_delay
+        body = plan.get('body_bars', fade) if stems else fade
+        if body != fade and (body != 4 or fade != 6 or plan.get('rhythm_bars') != 5
+                             or not hybrid_low or not exit_gate or plan.get('accepted_recipe_reused')):
+            raise ValueError('延留节奏需要四小节旋律、确认的尾句与六小节分轨窗口')
+        body_stop = b_start + body * b_bar - b_delay
         ramp_at = plan.get("ramp_at", t_exit - a_bar * bars)   # A 本地,钉在网格上
-        at_candidate = float(ramp_at + cur_origin - a_bar * TEASE_BARS_BEFORE)
 
         # 分段增益:把两侧「将要叠在一起的那段」的电平差补掉一半,过渡后
         # 在 SEG_GAIN_BARS 小节内平滑退回原样。逐首增益按整曲响度算,管不了
@@ -968,10 +1699,16 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         # A 侧量退出点前的尾巴,这是「A 死尾巴」类失败的窗口(见 plan_transition
         # 里同一处);B 侧量 **crossfade 之后** 的一段 —— verify 的 after 窗
         # 就是它:耳朵在混音落定后第一个持续接到的电平,补偿要对上那个。
-        a_dip0, a_dip1 = t_exit - a_bar * fade, t_exit
+        # A 侧电平窗用 a_fade_sec(A 侧 crossfade 源片段在本地时间轴上的长度),
+        # 不是 fade × a_bar —— 八度折叠时两者不相等,量错窗口会让补偿和
+        # plan_transition 里选锚点用的窗口对不上。
+        a_fade_sec = plan.get("a_fade_sec", fade * a_bar)
+        a_dip0, a_dip1 = t_exit - a_fade_sec, t_exit
         bump_a = lift_mix_bump(a.curves, a_dip0, a_dip1, bal[k - 1])
         a_mix_db = _level_of(a.curves, a_dip0, a_dip1, 0.0, bump_a)[2]
-        b_after0, b_after1 = _measure_after(b.curves, b_start, fade, b_bar)
+        # 只延留鼓时，新歌旋律和主唱仍从原来的位置进入主体。曲内配平也
+        # 绑定这个源位置，避免一处鼓长短的调整改变下一次已认可的交接。
+        b_after0, b_after1 = _measure_after(b.curves, b_start - b_delay, body, b_bar)
         bump_b = lift_mix_bump(b.curves, b_after0, b_after1, bal[k])
         b_mix_db = _level_of(b.curves, b_after0, b_after1, 0.0, bump_b)[2]
         # 补偿只处理「B 这一段相对 B 自己偏轻 / 偏响」,不去追平 A。
@@ -990,23 +1727,80 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             b.curves, float(b.curves.bars[0]), float(b.curves.bars[-1]), bal[k])
         corr_db = float(np.clip(b_med - b_mix_db, -SEG_GAIN_TRIM_DB,
                                 SEG_GAIN_TRIM_DB))
+        if not plan.get('accepted_recipe_reused'):
+            corr_db, entry_trim = dynamics.reconcile_entry(
+                getattr(b, 'levels', None), body_stop, played_end, corr_db, entry_trim)
 
         n_fade = int(round(fade * b_bar * sr))
 
         # ---- A 侧 ----
         i_ramp = int(round((ramp_at + cur_origin) * sr))
         i_fade = int(round((t_exit + cur_origin) * sr))
-        seg = _ramp(out[i_ramp:i_fade], sr, ratio)
+        ramp = out[i_ramp:i_fade]
+        if exit_gate:
+            end = exit_gate['phrase_end_sec']
+            a_vocal_end = (end - t_exit) / ratio
+            if end < t_exit:
+                # 原速整混的帧起点沿用 _lift_span 的截整，避免一帧错位导致相消不净。
+                # 只撤去已结束的人声，保留伴奏和上一处实际的曲内、分段配平。
+                begin = i_ramp - round(prev_region_end * sr)
+                src = tail_frame + begin
+                offset = max(0, int(end * sr) - src)
+                if offset < len(ramp):
+                    dry = slice_stems(a_path, a.audio, sr, (src+offset+.5)/sr,
+                                      (src+len(ramp)+.5)/sr)['vocals']
+                    gv = 1. if max(map(abs, bal[k-1])) < .05 else 10.**(bal[k-1][0]/20.)
+                    weight = 1. - exit_gain(exit_gate, (src+offset)/sr, len(dry), sr)
+                    if tail_gain is not None:
+                        weight *= tail_gain[begin+offset:begin+len(ramp)]
+                    ramp = ramp.copy()
+                    ramp[offset:] -= dry * (weight * gains[k-1] * gv)[:, None]
+        frozen = (preserve_accepted and plan.get('accepted_recipe_reused', False)
+                  and not plan.get('continuous_recipe'))
+        # 上一处给这首歌的补偿，在 A 改用分轨时仍然有效。继承接缝处的
+        # 实际倍率，避免低频在非零采样处突然跳回未补偿电平。
+        carry_gain = 1.
+        if tail_gain is not None and len(tail_gain) and not frozen:
+            idx = i_fade - round(prev_region_end * sr)
+            carry_gain = float(tail_gain[min(max(0, idx), len(tail_gain)-1)])
 
-        a_len = fade * a_bar
+        # A 侧 crossfade 源片段长度 = fade × b_bar × ratio(八度折叠后两侧等长)。
+        # 旧版用 fade × a_bar,半速/倍速过渡上两侧长度不一致 → min() 截断 →
+        # A 包络中途硬截或 B 中间被剪掉几秒(v50 诊断 F2)。
+        a_len = a_fade_sec
+
+        # 不变式:八度折叠后 A 侧变速后的长度 = B 侧长度。若不等说明两侧
+        # 取的长度不一致,`min()` 会截断 → A 包络中途硬截或 B 中间被剪掉几秒
+        # (v50 诊断 F2)。允许 1 样本容差(浮点四舍五入)。
+        _a_post = a_len / ratio if ratio > 1e-6 else a_len
+        assert abs(_a_post - fade * b_bar) <= 1.0 / sr + 1e-6, (
+            f"crossfade 两侧长度不一致:{a.name[:20]}→{b.name[:20]} "
+            f"a_len={a_len:.3f}s / ratio={ratio:.4f} = {_a_post:.3f}s, "
+            f"B 侧 {fade * b_bar:.3f}s,差 {abs(_a_post - fade * b_bar):.3f}s")
+
         gb_lin = gains[k] * 10.0 ** (corr_db / 20.0)
         tech = plan["tech"]
         # 交接点:phrase_drop 的交接点在窗口前半(A 在那淡完,B 从起点满);
         # blend/drop_cut/tight 吸到小节中点
-        swap = 0.25 if tech == "phrase_drop" else (fade // 2) / fade
-        mode = tech if tech in ("phrase_drop", "drum_bridge", "drop_cut", "tight") else "blend"
+        swap = plan.get('swap', 0.25 if tech == "phrase_drop" else (fade // 2) / fade)
+        if b_delay > 0.0:
+            # B 整段延后一条小节线时,低频也等 B 的第一小节结束再交出。
+            swap = max(swap, (b_delay + b_bar) / (fade * b_bar))
+        mode = tech if tech in ("phrase_drop", "bass_swap", "vocal_handoff",
+                                "drum_bridge", "drop_cut", "tight",
+                                "echo_throw", "vocal_over_beat", "vocal_echo_out") else "blend"
+        shift_sec = 0.
+        return_trim = 0.
+        bass_release = 0.
 
         if stems:
+            # 承接上一段实际增益，B 按入场时的分轨配平与分段修正计算。
+            # 两边的主唱和旋律始终沿用 swap。鼓的高通与低频共用 rhythm_swap。
+            swap = blend.swap_position(mode, swap)
+            rhythm_swap = rhythm_handoff(
+                a.curves, b.curves, plan, swap,
+                gdb[k-1] + bal[k-1][1] + 20. * np.log10(carry_gain),
+                gdb[k] + bal[k][1] + corr_db + entry_trim)
             # crossfade 本来就是分轨合成的,直接把两个系数乘到对应轨上,
             # 不必走 `_lift_span` 那条「整混加差额」的恒等式。
             def _g(side: tuple[float, float], name: str) -> float:
@@ -1014,69 +1808,182 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
 
             sa = slice_stems(a_path, a.audio, sr, t_exit, t_exit + a_len)
             sa = {kk: vv * gains[k - 1] * _g(bal[k - 1], kk) for kk, vv in sa.items()}
-            sb = slice_stems(b_path, b.audio, sr, b_start, b_start + fade * b_bar)
-            sb = {kk: vv * gb_lin * _g(bal[k], kk) for kk, vv in sb.items()}
+            if mute_outgoing:
+                sa['vocals'].fill(0.)
+            sb = slice_stems(b_path, b.audio, sr, b_start, b_source_end)
+            sb = {kk: vv * gb_lin * _g(bal[k], kk)
+                      * entry_gain(len(vv), sr, entry_trim, b_bar)[:, None]
+                  for kk, vv in sb.items()}
+            if body < fade:
+                rhythm_swap = blend.late_beat_center(sb, sr, plan, rhythm_swap)
+            # 用真实入场片段，不能把延后入场的补零区算成空拍。只校正原本就要变速的 A。
+            if abs(ratio - 1.) >= tempo.BYPASS and len(ramp) >= sr:
+                shift_sec = beat_shift(sa, sb, sr, plan, carry_gain)
+            return_trim = blend.returning_bass_trim(sa, sb, sr, plan, carry_gain, rhythm_swap)
+            return_at = b_delay * ratio
+            if not return_trim:
+                return_trim = blend.downbeat_bass_trim(ramp, sa, sr, plan, carry_gain)
+                return_at = 0.
+            if not return_trim:
+                bass_release = blend.bass_release(sa, sb, sr, plan, carry_gain, rhythm_swap)
+            low_swap = blend.bass_handoff(sb, sr, plan, rhythm_swap, bass_release)
+            low_swap, low_span = blend.requested_low_handoff(plan, low_swap)
+            n_delay = int(round(b_delay * sr))
+            if n_delay:
+                sb = {kk: np.pad(vv, ((n_delay, 0), (0, 0))) for kk, vv in sb.items()}
+            if b_vocal_pickup > 0.0:
+                # downbeat 前的起句只补人声,节拍位置与 b_tail 接缝不动。
+                pickup = slice_stems(b_path, b.audio, sr,
+                                     b_start - b_vocal_pickup, b_start)["vocals"]
+                n_pickup = min(len(pickup), n_delay)
+                offset = -n_pickup / sr
+                sb["vocals"][n_delay-n_pickup:n_delay] = (
+                    pickup[-n_pickup:] * gb_lin * _g(bal[k], "vocals")
+                    * entry_gain(n_pickup, sr, entry_trim, b_bar, offset=offset)[:, None])
+            if tech in ("bass_swap", "vocal_handoff", "vocal_over_beat", "vocal_echo_out") and not hybrid_low:
+                # B 的鼓只从高频 percussion 进来 —— 主 kick / 低频等交接点才开。
+                # 包络管「B 鼓多响」,这里管「B 鼓的内容到哪」,两个一起才有
+                # 「后一首的身份逐层被引进」的效果。vocal_handoff 保留这一层,
+                # 只把主唱时序拉开。
+                sb["drums"] = blend.drums_open(sb["drums"], sr, handoff=rhythm_swap)
 
             n_a = min(len(next(iter(sa.values()))), int(round(a_len * sr)))
-            env_a = blend.envelopes(n_a, swap, sr, mode=mode)
-            a_mix = blend.apply(sa, "a", env_a, n_a)
+            env_a = blend.envelopes(n_a, swap, sr, mode=mode,
+                                   rhythm_swap=rhythm_swap, body_end=body/fade, low_swap=low_swap,
+                                   low_span=low_span,
+                                   a_vocal_end=(a_vocal_end / (fade * b_bar)
+                                                if a_vocal_end is not None else None),
+                                   b_delay=b_delay / (fade * b_bar),
+                                   b_vocal_pickup=b_vocal_pickup / (fade * b_bar),
+                                   instrumental_handoff=instrumental_handoff,
+                                   melody_span=melody_span,
+                                   b_vocal_start=(b_vocal_start/(fade*b_bar)
+                                                  if b_vocal_start is not None else None))
+            extension = plan.get('vocal_extension_from')
+            if exit_gate:
+                env_a['a_vocal'] = exit_gain(extension or exit_gate, int(t_exit * sr)/sr, n_a, sr)
+            if melody_carve_db > 0. and not hybrid_low:
+                sa['other'] = blend.carve_other(sa['other'][:n_a], sr, env_a, melody_carve_db)
+            a_mix = (blend.apply_hybrid(sa, 'a', env_a, n_a, sr, rhythm_swap, melody_carve_db,
+                                        return_trim_db=return_trim, return_at=return_at,
+                                        release_db=bass_release)
+                     if hybrid_low else blend.apply(sa, "a", env_a, n_a))
+            if plan.get('vocal_effect') == 'echo' or tech=='echo_throw':
+                vocal = sa['vocals'][:n_a]*env_a['a_vocal'][:n_a,None]
+                wet = blend.vocal_echo_wet(vocal,sr,b_bar/4.*ratio,
+                                            tail_sec=echo_tail_sec*ratio)
+                a_mix = np.pad(a_mix,((0,len(wet)-len(a_mix)),(0,0)))+wet
             if tech == "filter_swap":
                 a_mix = blend.sweep_filter(a_mix, sr, "highpass", 60.0, 1200.0)
-            a_mix = _stretch(a_mix, sr, ratio)
+            seg, a_mix = _outgoing(ramp, a_mix * carry_gain, sr, ratio,
+                                   n_fade + round(echo_tail_sec * sr), frozen=frozen,
+                                   shift_sec=shift_sec)
+            if extension:
+                # 只补原来淡掉的那部分主唱。同一时间映射，原鼓和伴奏的变速分析、
+                # RMS 恢复都不受新增歌词影响。两条人声包络相加恰好等于新包络。
+                diff = exit_gain(exit_gate, int(t_exit * sr)/sr, n_a, sr) - env_a['a_vocal']
+                extra = sa['vocals'][:n_a] * (diff * carry_gain)[:, None]
+                _, voice = _outgoing(np.zeros_like(ramp), extra.astype(np.float32), sr,
+                                     ratio, n_fade, shift_sec=shift_sec)
+                a_mix += voice
+            if echo_tail_sec > 0.:
+                echo_carry = a_mix[n_fade:n_fade+int(round(echo_tail_sec*sr))].copy()
 
             n = min(len(a_mix), n_fade, len(next(iter(sb.values()))))
-            env_b = blend.envelopes(n, swap, sr, mode=mode)
-            region = a_mix[:n] + blend.apply(sb, "b", env_b, n)[:n]
+            env_b = blend.envelopes(n, swap, sr, mode=mode,
+                                   rhythm_swap=rhythm_swap, body_end=body/fade, low_swap=low_swap,
+                                   low_span=low_span,
+                                   a_vocal_end=(a_vocal_end / (fade * b_bar)
+                                                if a_vocal_end is not None else None),
+                                   b_delay=b_delay / (fade * b_bar),
+                                   b_vocal_pickup=b_vocal_pickup / (fade * b_bar),
+                                   instrumental_handoff=instrumental_handoff,
+                                   melody_span=melody_span,
+                                   b_vocal_start=(b_vocal_start/(fade*b_bar)
+                                                  if b_vocal_start is not None else None))
+            if gate:
+                env_b['b_vocal'] = vocal_gain(plan, n, sr)
+            b_mix = (blend.apply_hybrid(sb, 'b', env_b, n, sr, rhythm_swap)
+                     if hybrid_low else blend.apply(sb, "b", env_b, n))[:n]
+            extra_trim = restrain_rendered_entry(a_mix[:n], b_mix, seg, sr,
+                                                b_delay - b_vocal_pickup,
+                                                b_bar, 4.0 + entry_trim)
+            if extra_trim < -0.01:
+                # 在 B 源时间轴上施加同一条恢复曲线,接 b_tail 时连续。
+                b_mix *= entry_gain(n, sr, extra_trim, b_bar, offset=-b_delay)[:, None]
+                entry_trim += extra_trim
+            if gate and b_vocal_start is not None and b_vocal_start < 0.:
+                # 无整段延后的短落。只在已检查静音的 A 尾部补 B 的抢拍字头,
+                # 保持变速后原长,人声不经过 A 的变速器。
+                lead = slice_stems(b_path, b.audio, sr, b_start+b_vocal_start,
+                                   b_start)['vocals']
+                if not len(lead) or len(lead) > len(seg) or b_delay:
+                    raise ValueError('短落前的起句不能完整放入 ramp')
+                gain = vocal_gain(plan, len(lead), sr, -len(lead)/sr)
+                seg = seg.copy()
+                seg[-len(lead):] += lead * gain[:, None] * (gb_lin * _g(bal[k], 'vocals')
+                                                            * 10.**(entry_trim/20.))
+            region = a_mix[:n] + b_mix
         else:
             # 没有分轨可用(合成信号的验证脚本)时退化为 equal-power crossfade。
             # 走的仍是这条渲染路径,所以那些脚本量到的摆位就是真实摆位。
             i0 = int(round(t_exit * sr))
-            a_seg = _stretch(a.audio[i0:i0 + int(round(a_len * sr))].astype(np.float32)
-                             * gains[k - 1], sr, ratio)
+            tail = a.audio[i0:i0 + round(a_len * sr)].astype(np.float32)
+            seg, a_seg = _outgoing(ramp, tail * (gains[k - 1] * carry_gain), sr,
+                                   ratio, n_fade)
             j0 = int(round(b_start * sr))
             b_seg = b.audio[j0:j0 + n_fade].astype(np.float32) * gb_lin
             n = min(len(a_seg), len(b_seg), n_fade)
             fo, fi = equal_power_fade(n)
             region = a_seg[:n] * fo[:, None] + b_seg[:n] * fi[:, None]
 
-        # ---- 预告:在 A 还在独奏时露一下 B 的 hook ----
-        # 限流两条:上一处 crossfade 必须已经结束(不然正赶上两首歌交接,再插
-        # 第三首人声就是串台),且和上一次预告拉开 TEASE_MIN_SPACING(毎处过渡
-        # 都做预告,平均 54 秒一次,手法就成了背景噪声)。
+        # A 独奏段不再回写。B 只从本次正式交接进入，抢拍字头与首句连续。
         head = out[:i_ramp]
-        tease_at = 0.0
-        if tease and stems and tech != "drop_cut" \
-                and at_candidate - last_tease_at >= TEASE_MIN_SPACING:
-            hook_at = find_hook(b, b_clip)
-            hs = slice_stems(b_path, b.audio, sr, hook_at,
-                             hook_at + TEASE_LEN_BARS * b_bar)
-            # 预告放在 ramp 起点之前若干小节 —— 那一段还没被变速,吸到 A 的
-            # 小节线上就是真的落在小节线上。
-            at = float(ramp_at + cur_origin - a_bar * TEASE_BARS_BEFORE)
-            grid_out = a.grid.bars + cur_origin
-            near = grid_out[(grid_out > prev_region_end + TEASE_AFTER_CROSSFADE)
-                            & (grid_out < (i_ramp / sr))]
-            if len(near):
-                at = float(near[np.argmin(np.abs(near - at))])
-                head = _tease(head.copy(), sr, at,
-                              hs["vocals"] * gains[k], b_bar / a_bar)
-                tease_at = at
-                last_tease_at = at
-
+        mute_outgoing = bool(gate and gate['evidence'] == 'instrumental')
         b_tail = _lift_span(b.audio, b_path if stems else None, sr,
-                            b_start + fade * b_bar, b_clip.end,
-                            bal[k]) * gains[k]
+                            b_source_end, b_clip.end,
+                            bal[k])
+        if gate:
+            # 整混里已有一份人声。用相同的原曲帧和增益消掉尚未开门的部分,
+            # 过了首字后继续用未重建的整混。此处不能只处理交接窗口。
+            count = len(b_tail) if mute_outgoing else min(len(b_tail), max(0, int(np.ceil(
+                (b_vocal_start+gate['rise_sec']-n/sr)*sr))))
+            if count:
+                dry = slice_stems(b_path, b.audio, sr, b_source_end,
+                                  b_source_end+(count+1)/sr)['vocals'][:count]
+                gv = 1. if max(map(abs, bal[k])) < .05 else 10.**(bal[k][0]/20.)
+                b_tail = b_tail.copy()
+                b_tail[:count] -= dry * (gv * (1.-vocal_gain(plan, count, sr, n/sr)))[:, None]
+        b_tail = b_tail * gains[k]
+        tail_gain = entry_gain(len(b_tail), sr, entry_trim, b_bar,
+                               offset=b_source_end - b_start)
+        b_tail *= tail_gain[:, None]
         a_at = (len(head) + len(seg)) / sr
+        if gate and not mute_outgoing:
+            gate = dict(gate, mix_sec=a_at+b_delay+gate['source_sec']-b_start,
+                        mix_end_sec=a_at+b_delay+gate['phrase_end_sec']-b_start)
         if transitions and a_at <= transitions[-1].at:
             # 不单调就说明退出点排到了进场点之前。宁可炸掉也别交一个成品:
             # v18 第一版就静默产出过 2:58 之后接 2:38。
             raise AssertionError(
                 f"过渡时刻不单调:{a_at:.2f}s 不晚于上一处 {transitions[-1].at:.2f}s "
                 f"({a.name[:30]} 退出点 {t_exit:.2f}s,进场结束 {a_floor:.2f}s)")
-        out = np.concatenate([head, seg, region, b_tail * _decay(
-            len(b_tail), sr, corr_db, b_bar, SEG_GAIN_BARS)])
-        cur_origin = a_at + n / sr - (b_start + fade * b_bar)
-        a_floor = b_start + fade * b_bar
+        # B 在原旋律窗口后已经开始恢复增益。新增的两小节与后续干声
+        # 从同一个源帧起算，共用一条衰减曲线，短片段也不能分两次取长度。
+        overlap = int(b_source_end*sr) - int(body_stop*sr)
+        decay = _decay(len(b_tail) + overlap, sr, corr_db, b_bar, SEG_GAIN_BARS)
+        if overlap:
+            region[-overlap:] = (a_mix[n-overlap:n] + b_mix[-overlap:]
+                                 * (decay[:overlap] / 10.**(corr_db/20.)))
+            decay = decay[overlap:]
+        b_tail *= decay
+        tail_gain = tail_gain * decay[:, 0]
+        tail_frame = int(b_source_end * sr)
+        carry_len = min(len(b_tail),len(echo_carry))
+        b_tail[:carry_len] += echo_carry[:carry_len]
+        out = np.concatenate([head, seg, region, b_tail])
+        cur_origin = a_at + n / sr - b_source_end
+        a_floor = b_source_end+echo_tail_sec
         prev_region_end = a_at + n / sr
 
         # 锚点误差:ramp 起点与退出点对 A 真实小节线的偏离。ramp 起点在
@@ -1091,13 +1998,35 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
 
         transitions.append(Transition(
             from_track=a.name, to_track=b.name, at=a_at, bars=bars, fade=fade,
+            accepted_recipe_reused=bool(plan.get('accepted_recipe_reused')),
+            frozen_audio=bool(frozen),
             bpm_from=plan["bpm_from"], bpm_to=plan["bpm_to"], ratio=ratio,
             anchor_error=anchor_error, tech=plan["tech"], corr_db=corr_db,
-            tease_at=tease_at,
+            vocal_entry=gate, vocal_exit=exit_gate,
             a_window=(ramp_at, t_exit + a_len),
-            b_window=(b_start, b_start + fade * b_bar),
-            a_bar=a_bar, b_bar=b_bar))
+            b_window=(b_start, b_source_end),
+            a_bar=a_bar, b_bar=b_bar,
+            a_fade_sec=a_len,
+            a_tail_phase=plan.get("a_tail_phase", "unknown"),
+            b_onset_phase=plan.get("b_onset_phase", "unknown"),
+            ramp_start=i_ramp / sr,
+            crossfade_end=(len(head) + len(seg) + n) / sr,
+            body_bars=body,
+            rhythm_at=(a_at + int(rhythm_swap * n) / sr if stems else None),
+            low_at=(a_at + int(low_swap * n) / sr if stems else None),
+            a_beat_shift_sec=shift_sec,
+            a_bass_return_db=return_trim, a_bass_release_db=bass_release,
+            b_delay_sec=b_delay, a_vocal_end_sec=a_vocal_end,
+            entry_trim_db=entry_trim, b_vocal_pickup_sec=b_vocal_pickup,
+            instrumental_handoff=instrumental_handoff, hybrid_low=hybrid_low,
+            harm_compat=plan.get('harm_compat'), melody_span=melody_span,
+            melody_carve_db=melody_carve_db, b_vocal_start_sec=b_vocal_start,
+            echo_tail_sec=echo_tail_sec, a_vocal_event=plan.get('a_vocal_event'),
+            b_vocal_event=plan.get('b_vocal_event'), entry_uncertain=plan.get('entry_uncertain',False)))
 
+    if stems and transitions:
+        dynamics.balance_regions(out, sr, transitions,
+                                 [p.get('accepted_recipe_reused', False) for p in plans])
     return _normalize(_fade_out_tail(out, sr, ordered[-1]), sr, target_lufs), transitions
 
 
@@ -1118,7 +2047,9 @@ def _fade_out_tail(audio: np.ndarray, sr: int,
         return audio
     # 指数淡出:从 1.0 平滑降到 0,前半段几乎不降,最后几小节才明显淡
     u = np.linspace(0.0, 1.0, n_fade)
-    env = np.exp(-3.0 * u ** 2)   # 指数曲线,前缓后陡
+    env = np.exp(-3.0 * u ** 2)
+    # 最后一小节将指数残留的 -26dB 平滑收至数字零。
+    env *= 1. - blend._smoothstep((u - .875) / .125)
     audio[-n_fade:] *= env[:, None]
     return audio
 
@@ -1147,13 +2078,16 @@ def _decay(n: int, sr: int, corr_db: float, bar: float, bars: int) -> np.ndarray
 
 
 def _normalize(audio: np.ndarray, sr: int, target_lufs: float) -> np.ndarray:
-    """归一到目标响度,并留 headroom 防削波。"""
-    meter = pyloudnorm.Meter(sr)
-    current = meter.integrated_loudness(audio)
-    if not np.isfinite(current):
-        return audio.astype(np.float32)
-    out = audio * 10.0 ** ((target_lufs - current) / 20.0)
-    peak = float(np.abs(out).max())
-    if peak > 0.99:
-        out *= 0.99 / peak
-    return out.astype(np.float32)
+    """归一到目标响度，并用已耳测认可的透明 4× 过采样线性前瞻限幅器保护 -1.0 dBTP 真峰值。
+
+    与 v53 被否决的逐样本非线性 tanh 软限不同：55 分钟实测 99.87% 样本增益严格为 1.000，
+    仅对极少数采样间真峰值瞬态做平滑纯线性标量包络衰减（HF≥4kHz 占比差异 0.00000%），
+    彻底消除 WAV 0.99 采样峰下的 +1.19 dBTP 采样间过载。
+    """
+    from autodj.mastering import master_normalize
+
+    meter = _meter_cache.get(sr)
+    if meter is None:
+        meter = pyloudnorm.Meter(sr)
+        _meter_cache[sr] = meter
+    return master_normalize(audio, sr, target_lufs, meter)

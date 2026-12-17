@@ -4,7 +4,7 @@
 一起,边界处相位对不上,留下一个陡沿。陡沿在频域是宽带噪声,听感就是
 「咔」「毛」。这里数的就是这种突跳:一阶差分超过局部 RMS 若干倍的样点。
 
-判据是同一段音频、同一个变速幅度,只换 _ramp 的实现。素材本身的鼓点
+判据是同一段音频、同一个变速幅度,只换渐变速的实现。素材本身的鼓点
 transient 两边都有,所以差值才有意义 —— 单看绝对值说明不了什么。
 """
 
@@ -14,26 +14,25 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pyrubberband
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from autodj import io
-from autodj.render import _ramp, _stretch
+from autodj.render import _outgoing, _stretch
 
 SR = 44100
 
 
-def old_ramp(audio: np.ndarray, sr: int, rate_end: float) -> np.ndarray:
+def old_ramp(audio: np.ndarray, sr: int, rate_end: float) -> tuple[np.ndarray, int]:
     """旧实现:切片 → 逐片恒速变速 → 拼接。留作对照。"""
     if abs(rate_end - 1.0) < 1e-3 or len(audio) == 0:
-        return audio
+        return audio, 0
     seconds = len(audio) / sr
     per_sec = 4 + int(abs(rate_end - 1.0) * 80)
     steps = max(8, int(seconds * per_sec))
     chunk = len(audio) // steps
     if chunk < sr // 20:
-        return _stretch(audio, sr, rate_end)
+        return _stretch(audio, sr, rate_end), 0
     pieces = []
     for i in range(steps):
         t = (i + 0.5) / steps
@@ -41,7 +40,7 @@ def old_ramp(audio: np.ndarray, sr: int, rate_end: float) -> np.ndarray:
         lo = i * chunk
         hi = len(audio) if i == steps - 1 else lo + chunk
         pieces.append(_stretch(audio[lo:hi], sr, 1.0 + (rate_end - 1.0) * s))
-    return np.concatenate(pieces), steps
+    return np.concatenate(pieces), steps - 1
 
 
 def click_rate(audio: np.ndarray, sr: int, thresh: float = 6.0) -> float:
@@ -92,6 +91,7 @@ def main() -> int:
     p = sorted(Path("music_wav").glob("*.wav"))[2]
     audio = io.load_audio(p, SR)
     seg = audio[60 * SR:85 * SR]        # 25 秒,与实际 ramp 段长度相当
+    tail = audio[85 * SR:93 * SR]       # 与渲染器一样，让变速器连续处理尾段
 
     print(f"素材 {p.stem.replace('[DLBunny.com][bilibili]', '')[:40]}  段长 25s\n")
     base = phase_jumps(seg, SR)
@@ -101,7 +101,7 @@ def main() -> int:
     worse = 0
     for rate, label in [(1.062, "+6.2%"), (1.151, "+15.1%"), (1.172, "+17.2%")]:
         old, steps = old_ramp(seg, SR, rate)
-        new = _ramp(seg, SR, rate)
+        new, _ = _outgoing(seg, tail, SR, rate, round(len(tail) / rate))
         po, pn = phase_jumps(old, SR), phase_jumps(new, SR)
         if pn > po:
             worse += 1

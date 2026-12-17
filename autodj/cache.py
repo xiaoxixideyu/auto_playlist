@@ -17,13 +17,13 @@ import numpy as np
 CACHE_DIR = Path(".cache")
 
 
-def _key(path: Path, tag: str, version: int, salt: str) -> Path:
+def _key(path: Path, tag: str, version: int | str, salt: str) -> Path:
     st = path.stat()
     raw = f"{path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{tag}|{version}|{salt}"
     return CACHE_DIR / f"{tag}-{hashlib.sha1(raw.encode()).hexdigest()[:16]}.npz"
 
 
-def load(path: Path, tag: str, version: int,
+def load(path: Path, tag: str, version: int | str,
          salt: str = "") -> tuple[dict, dict] | None:
     """返回 (数组, 标量),没有缓存或读不出来时返回 None。"""
     f = _key(path, tag, version, salt)
@@ -38,7 +38,7 @@ def load(path: Path, tag: str, version: int,
     return arrays, scalars
 
 
-def save(path: Path, tag: str, version: int, arrays: dict,
+def save(path: Path, tag: str, version: int | str, arrays: dict,
          scalars: dict | None = None, salt: str = "") -> None:
     CACHE_DIR.mkdir(exist_ok=True)
     np.savez(

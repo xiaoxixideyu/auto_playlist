@@ -7,6 +7,10 @@
 
 ## 跑起来
 
+v70 默认在排序前筛查本批律动和伴奏。只查清单可用
+`.venv/bin/python -m autodj.cli music_sum_wav --select-only -o out/check.wav`。
+按旧选段重放时用 `tools/replay_mix.py --curate`，完整命令见 [v70](docs/v70-mix.md)。
+
 ```bash
 .venv/bin/python -m autodj.cli music_wav -o out/playlist_v20.wav --minutes 20
 ```
@@ -19,7 +23,8 @@
 analyze/beats.py    节拍网格(beat_this)。已验证:11 首对齐度 1.74~3.16,错位对照 0.93~2.70
 analyze/stems.py    Demucs 分离 + FLAC 缓存。只存 vocals/bass/drums,other 用减法还原
 analyze/curves.py   逐小节曲线:vocal / energy / percentile / rms_db / vocal_db / bass_db / drums_db
-pipeline.py         串起分析并缓存。改了算法要 +TRACK_VERSION
+pipeline.py         串起分析并缓存，算法源码参与版本计算
+style.py            在候选片段上比较鼓型和伴奏，再检查筛后曲库的速度邻居
 clip.py             选段 + 排序 + 情绪曲线
 blend.py            分轨过渡的包络与效果
 render.py           渲染。plan_set → plan_all → render
@@ -53,6 +58,19 @@ In My Feelings 的整混变成全场最响(−8.1 dB)而人声仍是全场最轻
 推人声把它的 808 一起推上去了,一处整混跳 +10.4 dB。扫参数时把「整混极差」和
 「人声极差」当成同等重要取最小值是错的:某首人声轻 3 dB 只是不够突出,
 过渡处整混跳 10 dB 是明显的切歌,代价不对称。
+
+**7. 「鼓先接」的行不直接「B 的鼓满功率压进来」。** v45 的 drum_bridge 让 B 的
+整套 kick/snare/hat 从 crossfade 第 0 秒就满功率参与,和 A 的两套鼓长期叠,
+连起来就是「更平滑一点的切歌」,后段 7 连 drum_bridge 被用户否掉。换成
+`bass_swap`:B 的鼓在窗口前半只经过时变高通(只剩高频 percussion),主 kick /
+bass 到交接点才入场 —— 一次只让一套「低频主体」在响。别再回到「B 鼓全程
+满增益」的写法,也别因为 bass_swap 加了滤波就把别处也该做滤波的逻辑一起铺
+上去。只在确实需要的交接层加效果器。
+
+**8. 手法选型不能只看「能否接」。** 「两边鼓都在响、电平匹配、在乐句头」这些
+判据几乎恒真,只会把一切过渡都送进同一个兜底分支。要看的是 B 这个 phrase 头
+里**有什么**(人声起音 / 纯鼓 / 空拍),以及 A 的鼓这时**在不在响**。在响就得
+分层让 B 进来,不在响才能让 B 干脆落地。
 
 ## 1:28 的毛躁是源素材,不是渲染
 
@@ -102,9 +120,10 @@ crossfade 里 A 还在响,量化进去反而看不见安静段。
 片段最后 —— 离 clip.end 只剩 3 秒。**量单个起始小节用 `take(t, 1)`,不是
 `bars_in(t, t+p)`;** 且进入点之后必须剩 `MIN_ENTRY_TAIL_BARS` 小节给退场。
 
-**预告必须限流。** 每处过渡都做预告、平均 54 秒一次,手法就变成了背景噪声;
-上一处 crossfade 还没结束就插第三首人声是串台。`TEASE_MIN_SPACING` +
-`TEASE_AFTER_CROSSFADE`,34 处→13 处(本批)。
+**2026 年 12 月 15 日用户明确取消预告。** 后一首只在正式衔接时连续进入。
+旧参数 `tease` 与历史 cue 的预告字段仅为兼容保留。不能为了取消插播而删掉
+`b_vocal_pickup_sec`，它补的是紧接正文的抢拍字头。按录音指纹与真实播放窗口
+检查首句，见 `tools/check_vocal_phrases.py`。历史版本记录中的预告方案均已停用。
 
 **低频交接时在响的那一侧给满增益。** 两侧各自 equal-power 淡化会让交接点的低频
 总和掉到 0.707,听感是「过渡时低音陷了一下」。
@@ -154,19 +173,44 @@ v18 一处差 39 秒,量到的「之后」其实还在 crossfade 中间)。
 
 ```bash
 .venv/bin/python tools/verify_mix.py out/playlist_vN.wav      # 单调/削波/断层/锚点/电平跳变
+.venv/bin/python tools/verify_mix.py out/playlist_vN.wav --score  # 同上 + 量化分数段(电平跳变 max/mean/p90、手法熵、预告间隔、变速分布)
 .venv/bin/python tools/grid_audio_check.py                     # 网格对齐度 vs 错位对照
 .venv/bin/python tools/synth_check.py                          # 合成信号上的摆位,带错位对照
 .venv/bin/python tools/check_anchors.py out/playlist_vN.cue.json
+.venv/bin/python tools/calibrate_from_choices.py               # 用 out/audition/choices.json 校验手法规则,改了 _pick_technique 必跑
+.venv/bin/python -m unittest discover -s tests                 # 不变式回归 + music_test_wav 端到端 smoke test
 ```
+
+`verify_mix --score` 在 pass/fail 之外追加量化分数段:电平跳变 max/mean/p90、
+手法多样性熵、预告间隔、变速幅度。改常量时跑两版对比分数,看趋势而不是
+只看通过/不通过(一次 pass/fail 看不出"好一点还是差一点")。
+
+`calibrate_from_choices.py` 读 `audition_transition.py --choose` 记下的偏好,
+对每对 A→B 复跑 `plan_transition`(渲染真正用的入口,不复制 `_pick_technique`
+逻辑),对比用户选的手法 vs 渲染选的。**目前只有 1 个标注点,改手法规则前
+先跑它确认没翻车,等标注多了再当回归基线。**
 
 诊断工具:`level_audit.py`(整场电平/人声摊开)、`anchor_trace.py`(某处过渡的候选表)、
 `level_window_check.py`(两处测量对齐)、`metric_search.py`(候选指标筛选)、
-`source_vs_mix.py`(成品 vs 源素材)。
+`source_vs_mix.py`(成品 vs 源素材)、`audition_transition.py`(给一对素材渲染
+全部手法候选供试听)。
 
 **检查器不要复制被测逻辑。** `check_anchors.py` 曾自己算了一遍锚点、漏掉能量匹配,
 于是报出渲染从未用过的窗口。一个和被测对象说不上话的检查器,给出的结论没有意义。
+`calibrate_from_choices.py` 直接调 `plan_transition`,`verify_mix` 读 cue 里的
+`a_window`/`b_window` 而非重算 —— 同一原则。
 
 **每个指标都要有对照组。** 合成 click track 上任何指标都好看,那说明不了什么。
+
+## 缓存自动失效
+
+`pipeline.py` 把算法函数的源码 hash 进版本号(`_algo_version`)。改了
+`compute_curves` / `analyze_beats_file` 等函数的实现,源码 hash 变 → 版本号变
+→ 旧 `.cache/` 自动失效,**不必再手工 +GRID_VERSION / +TRACK_VERSION**。
+`GRID_VERSION` / `TRACK_VERSION` 仍作 base(语义版本),hash 叠加在上面。
+
+例外:`inspect.getsource` 在 REPL / 编译环境里可能失败,这时退回纯 base
+版本号 —— 宁可不自动失效,也不要把渲染堵死。
 
 ## 用户反馈记录(唯一的 ground truth)
 
@@ -184,23 +228,231 @@ v18 一处差 39 秒,量到的「之后」其实还在 crossfade 中间)。
 11 分前后差得大且持续时间长能听出切歌;15 分后面那首人声太小;
 17 分前一首太小显得后一首大;最后一首对比其他歌又挺大。
 
-## 当前状态(2026-02)
+## v51 诊断发现(2026-08)
 
-- **v43 是当前版本,四项全过。** `out/playlist_v43.wav`(35 首 31m05s)。
-  电平跳变最大 +3.3 dB。
-- **v43 修复了情绪曲线的顺序/选段失配。** `plan_clips` 改成
+`tools/level_jump_trace.py` 诊断 verify_mix 报的两处 +6dB 跳变(#8 God's Plan→Bank Account、#21 Cardi B→Joey Bada$$),定位到两层问题:
+
+**1. verify_mix 的 after 窗曾被错误修正(2026-12 Phase 1 已纠正)。**
+`Transition.at` 实际是 crossfade 起点:`a_at = (len(head)+len(seg))/sr`,
+此时 ramp 已结束。after 应为 `at + (b_window[1]-b_window[0])`,不是再加一遍
+`bars×a_bar/ratio`。后者会把观测推后约 25~31 秒。v58 正确口径 max 7.63dB,
+#8 7.63dB、#21 6.42dB,不是此前报告的 6.35/6.52。新 cue 直接记录
+`ramp_start` / `crossfade_end`,检查器读实际样本位置,不得重新猜成品时间轴。
+
+**2. `b_tail` 段在成品里比预期轻 3-10dB(已修)。** 逐 10s 对比素材与成品:
+  - #5 Tyler: 差 -4.84dB / #10 HUMBLE: -6.62 / #15 SZA: -3.42
+  - #20 Cardi B: -9.62 / #25 Anderson .Paak: -3.83 / #30 Luh Kel: -5.24
+普遍现象,不是单首歌问题。**根因**:`_normalize` 的全局 peak 限制。Redbone
+的 peak=1.68 让整体被乘 0.99/1.68=0.59(−4.6dB),所有歌都被压了这么多,
+响的歌被压得尤其明显。`_normalize` 先整体推到 target_lufs(−3.07dB)再
+全局 peak 限制(−1.55dB),净 −4.62dB。
+
+**修复**:`_normalize` 不再整体推 LUFS(`_match_gains` 已对齐每首),只对
+|x|>0.9 的样本做 tanh 形软限,高峰段局部压,其余段保留原电平。v52 实测:
+整体 LUFS 从 −15.85 升到 −13.88(接近目标 −14),max jump 从 7.74 降到 6.46。
+
+**但软限被用户否掉(v53 音质全损)。** tanh 软限在 peak=1.68 的高峰段强压到
+0.99,波形被扭曲,引入谐波失真,听感是「音质全损」。v53 削波样本 11052 个
+(v51 是 0),高频能量占比 35.8% vs 28.6%。**拼接 set 上软限行不通** ——
+peak=1.68 的样本被强压必然污染波形,该在选段时避开高 peak 段,而不是事后硬压。
+
+**最终方案(v54)**:`_normalize` 回到全局乘 0.99/peak(无软限失真),但
+`_match_gains` 改用 **clip 段真 LUFS**(`_clip_lufs`)而非整曲 LUFS。God's Plan
+clip 段比整曲静 3.5dB,按整曲对齐后 clip 段仍差 3.5dB。v54 实测:每首在成品
+里的中段电平比 v51 升 5dB(全局 peak 压制没了),max jump 6.52,超 6dB 从 3
+处降到 2 处(#8 God's Plan→Bank Account、#21 Cardi B→Joey Bada$$),
+peak=0.99/0 削波(音质保真)。这两处是**曲间电平差 4dB** —— clip 选段落在
+不同动态段(Cardi B verse 静、Joey Bada$$ 那段响),不是 gain staging 能修的,
+该交给用户听感判断。
+
+## v55 手法修正(2026-08)
+
+用户反馈 #25(40:51 Young Thug《Hot》→ Anderson .Paak《TINTS》)「很不搭」。
+诊断:手法 echo_throw 不适合此结构。echo_throw 的隐含前提是「A 散掉时 B 只
+铺底(B 鼓轻)」,但 #25 是 B 鼓重(-17dB)+ B 立即起句,A 的回声叠在 B 完整
+beat + B 主唱上,三层打架。
+
+**修法**:`_pick_technique` 的 sustained 分支加条件 —— B 鼓重(b_drums>
+-18)+ A 鼓在响 + A 鼓明显比 B 轻(a_drums < b_drums - 3,A 弱 beat 没法主导
+交接)时,改走 bass_swap(B 鼓分层进、主 kick 延后,A 弱鼓自然退)。A 鼓已停
+(< -30)时保持 echo_throw(A 没 beat 要交,B 鼓进得干净);A 鼓不弱(≥ B 鼓)
+时也保持(A 能主导)。v55 改了 5 处原 echo_throw → bass_swap/blend,保留
+#18(B 鼓轻)、#29(A 鼓不弱)的 echo_throw。
+
+**这是逻辑修正,不是审美拟合**:echo_throw 的回声叠在 B 重 beat 上是设计
+未预料的结构,有结构分析依据(A 鼓弱无法主导交接)。但仍需用户试听 #25 的
+bass_swap 候选确认 —— `audition_transition.py` 已生成 6 个候选在
+out/audition/ 下,若 bass_swap 确实更好,这条改动有据;若不如,需重新
+审视条件。
+
+## 当前状态(2026-12-16)
+
+- 已清理 27 项旧产物、13.24 GiB，系统可用空间增加 11.86 GiB。历史完整 WAV
+  合并为同名 FLAC，逐块验证样本相同；旧编码有舍入差时先按 WAV 重新无损编码。
+  v69–v71、59:54 原版、全部标注及仍在用的分轨缓存保留。重放和 A/B 工具通过
+  `io.mix_audio_path` 读取 WAV 或 FLAC。清理脚本仅处理列明的旧产物，见
+  [清理记录](docs/storage-cleanup.md)。
+- v72 只有第 6 处提前一小节交出低频，换鼓与首句不动。原有 A 低频 −6 dB、
+  B 入口 −4 dB 保持原样，80 毫秒包络使入口上冲约 +3.24→+2.74 dB。
+  其余 31 处及 12 处认可窗口逐样本相同。此候选待听者确认，未扩大到全场。
+  显式 `--low-handoff 6 1 0.08` 可重跑，认可配方禁止覆盖，见 [v72](docs/v72-mix.md)。
+- 局部对照的增益和分轨配平必须按当前完整批次重算。旧 `baseline.json` 的配平
+  不能直接搬到新代码。局部基线先与实际成品核对，再与整场正式重放交叉验证。
+
+## 历史状态(2026-12-15)
+
+- v71 第 21 处听者认可的是背景。快说唱接慢唱的问题，先定换鼓，再成对选完整的
+  尾句和首句。直接放长 A 的主唱会影响连续变速器对背景的处理。用原时间映射单独变速
+  新旧包络差值乘 A 主唱，只加一次，保留原交接。此方案只应用于有明确局部反馈的同向
+  录音和窗口。关闭反馈应恢复旧句界。见 [v71](docs/v71-mix.md)。
+- v70 为 33 首 55:10.90。v67 第 25 处《Passionfruit》→《TINTS》被听者撤销认可。
+  《Fade》有单曲级本场反馈，《TINTS》只被否决搭配，原片段的自动筛选也把它移出了本场。
+  其余 12 处认可窗口与 59:54 原版逐样本相同。所有新渲染都禁用预告。
+  旧版重放若遇到后续否决会拒绝，按新偏好重排用 `--curate`。
+- 筛选只缓存素材窗口特征，不能缓存整批决策。读写键都要带小节与逐曲增益的指纹。
+  换一批歌或片段后，近邻、中心和阈值会变。v70 关闭历史反馈对照中，五套选段
+  分别有四套筛掉 Fade、三套筛掉 TINTS，单一的短片段还筛掉了 Starboy。
+  先查 `.selection.json` 的 sample_clip、votes、neighbors，不能把离群分当审美结论。
+- 普通规划的 kept 是原下标，order 是压紧后的下标。重放旧场时保留全批配平，
+  order 仍是原下标。校验认可窗口必须按原曲对的实际 ramp 样本位置对齐，
+  只有连续且偏移相同的两处才可连读。见 [v70 验证与例外](docs/v70-mix.md)。
+- 用户确认十个自然 Mix 的时间点来自 `out/v66_review/same_timeline`（59:54）。
+  v67 复用该版实际时间轴。仅用 `--cue` 会重新选锚点，需同时指定 `--keep-timeline`
+  和 `--continuous-accepted` 来复现本版，见 `docs/v67-mix.md`。
+- 新认可配方核对两侧解码指纹、选段和退出余量。主唱晚于伴奏或在短落前开口时，
+  仅凭 pickup 无法还原开门时刻。沿用连续变速和真实开门时刻，重新核对完整句界。
+- 第 28、32 处首句结束和下一小节线相差 0.14、0.08 秒。节奏交接可多等一小节，
+  但要保留伴奏先行、明显新重拍和已认可的安排。未提及的交接没有负面标签。
+  第 6 处需单独控制 A 停一小节后回归的低音，压 B 人声不能解决。
+- v66 的两版均无预告，试听和验证见 `docs/v66-continuity.md`。
+- `rhythm_at` 记录实际节奏交接点。移动鼓和低频时保持主唱、旋律各自的包络，
+  按 B 的入场延迟及 A 的实际源小节数检查两侧，不在已认可配方上重新排拍。
+- 连续变速时，对多拍起音一致的偏移可用 `a_beat_shift_sec` 在同一映射中微调。
+  不移动 B，不改总帧数。必须复查成品和未校正的对照，单条网格分数不足以校正。
+
+## 历史状态(2026-12-11)
+
+- 用户确认v61的#17与Passionfruit→TINTS「两处都满意」。连同#22与
+  Hot→Passionfruit,四处都已保存精确plan/片段边界作为认可配方。
+  最新issues变空不能把起句修复一起撤掉:`accepted_recipe`仅在同片段、同方向、
+  ramp仍放得下时复用旧plan;后续负面反馈撤销认可,不同片段照常重算。
+- Phase 2实现:所有非人声分轨的<180Hz低频统一换边,不依赖Demucs的bass标签。
+  Save Yours的低频几乎全在drums,God's Plan也有同类情况;只换bass轨会漏掉。
+  `apply_hybrid`统一低频包络,上部鼓仍分层进入,人声时序不改。
+- **因果LR4频响平坦不等于能还原干声。** 同一测试波形上因果LP+HP虽幅度平坦,
+  与干声残差仍约-1.42dBr(全通相移)。离线用二阶Butterworth前后向得到LR4
+  幅度响应,high=dry-low互补,等增益时逐样本重构,接缝回到干声。
+- `beat_db`以原drums为基线,只把bass轨中有幅度起音证据的节奏补进来。
+  40ms功率平滑/10ms采样先压掉持续55Hz波形的假起伏;持续贝斯对照不能被
+  当满鼓。所有鼓存在/phrase_offset/入口候选共同读`curves.rhythm()`。
+- 局部chroma只决定other层的交接宽度/最多2dB的中频让位,不排序、不否决曲对,
+  也不当作听感质量分。必须除掉每个pitch class投影的带宽:否则白噪声也会
+  因线性频率bin数量不均被投成固定和弦。宽带噪声无音高对照应返回零向量。
+  不对所有循环移调取最大相容度,否则半音冲突会被变成满分;只在相邻音高类
+  间插值容忍轻微detune。两侧旋律不可听时不触发雕刻。
+- 四处已认可配方保持原DSP;全场其他过渡改变峰值可能改变统一master增益。
+  A/B试听使用所有新版共享的同一个master补偿,不得逐条归一掩盖电平问题;
+  认可样本须在消除这一统一增益后保持量化精度内一致。
+- v62 Phase 2已渲染(35首59:22.8),95项测试和34处锚点/接缝通过;
+  电平超6dB从2→1处,max 7.27→6.42dB。God's Plan→Bank Account与既有
+  Cardi B→Migos手法标注仍未通过,没有改门槛/偏好。试听索引
+  `out/phase2_review/试听.md`,验证 `docs/phase2-validation.md`。
+  待本阶段8组耳测再进Phase 3;整体master约+0.70dB,试听已统一对齐。
+- v60 试听的新增 ground truth:#22 Devastated→Yes Indeed「完美」,
+  Hot→Passionfruit「挺不错」,必须保留作为正面对照;#17 留白已有但主唱仍硬,
+  Passionfruit→TINTS「乱糟糟、烦」。均原文保存到 `data/listening-feedback.json`。
+- **小节头不等于词句头。** #17 goosebumps 在 44.56s 入场,但人声约从42.90s
+  就已起音,只让B整段后移仍会在半句硬开门。`vocal_pickup` 从持续空隙里补回
+  起音前100ms及后续人声,放进已有的留白,鼓/低频/旋律仍按原小节线进入。
+  不用长淡入把第一句再次压没;cue 单独记 `b_vocal_pickup_sec`,它不改变
+  b_window 的节拍窗口、crossfade_end 或 b_tail 起点。
+- 拥挤反馈不直接判为配对否决。Passionfruit→TINTS 先试 `instrumental_handoff`:
+  A旋律半小节收掉,鼓承接,B旋律再入,避免两首other全窗cos/sin叠8.8s。
+  同时只在前四小节里找有停顿且同速稳定的起句入口,不是全场调和声评分。
+  `refine_reported_transition` 只针对最近明确反馈的方向,认可记录覆盖旧问题;
+  新版是否更顺仍须试听,不能把消除旋律叠加当作已证明好听。
+- v61 已渲染(58:29.695),81项测试、34处锚点与接缝通过。#22/#24摘录与v60
+  逐样本相同。原有2处电平门禁、1处手法偏好不匹配仍在,不是全项通过;
+  报告 `docs/v60-feedback-validation.md`,试听 `out/feedback_v60/试听.md`。
+- Phase 1 试听尚未通过。用户对 v59 的反馈已保存到
+  `data/listening-feedback.json`:#10 入口忽然变大、#17 半句被截、#22 主唱太急
+  缺少鼓点留白、#25 Hot→TINTS 两版都不搭。不能因为客观检查过了就视为认可。
+- 帧级出口不能只看「前 0.8 秒/后面」的中位数。#22 出口前半秒仍在唱,
+  后面马上转静音,旧 `_vocal_timing` 报 absent,把未收完的短尾漏掉了。
+  新 `handoff.vocal_release` 寻找至少 0.35 秒空隙;能保留的尾句先保留,
+  主唱之间留一拍以上空间,B **整段**从后续小节线进入,不把 B 的头几秒词静音。
+- 延后 B 后,它实际播放的源片段长度是 `fade*b_bar-b_delay_sec`。plan_all 的
+  floor、predict_duration、b_tail 源起点和 cur_origin 必须一起更新;两侧完整
+  crossfade 仍等长。cue 记录 b_delay_sec / a_vocal_end_sec 供复核。
+- Hot/TINTS 的不搭是用户的配对否决,不再试图用换包络挽救。排序在
+  `preferences.pair_rejected` 约束下避开这对;复用旧 cue 可用
+  `repair_rejected_adjacencies` 做最少单曲重插,不丢歌。新搭配仍须试听。
+- 反馈修订 v60 已渲染(35 首 58:23),试听索引 `out/feedback_v59/试听.md`,
+  验证记录 `docs/v59-feedback-validation.md`。#10 入口400ms峰值上升
+  +2.24→+0.32dB;#17 退出点 99.58→103.14s,上升 +3.98→+1.33dB;
+  #22 保留约0.385s尾音后 B 整段后移4s。短句检测不理解歌词,仍须人耳确认。
+- 入口还需测真实 A/B 合成:上处的分段增益、分轨相消会让素材预测失准。
+  新入口衰减总量最多4dB,8小节平滑退回;A 自己的起伏不能靠不断压 B 解决。
+  v60 77 项测试、34处锚点和接缝通过,原有两处电平超标/一处偏好不匹配仍在;
+  全局 peak 缩放使整体 -17.5LUFS,响度和手法多样性仍未达到计划目标。
+- 按 `PLAN.md` 的六阶段优化计划执行 Phase 1。先修包络/正拍交接/规划震荡/
+  预告变速/测量窗口,再冻结 v58 曲序与片段渲染对照版;后续阶段须先听反馈。
+- bass_swap / tight / vocal_handoff 的主唱包络独立于 other 包络。B 在既定
+  入口上升到 1.0 后不能再乘 sin 包络,否则第一个词仍被压低约 12.6dB。
+- bass_swap / vocal_handoff 的低频与鼓交接共同使用调用方传入的 swap;
+  drums_open 使用同一 handoff,不能再用 0.55 覆盖小节线中点 0.50。
+- plan_transition 检测 (bars,fade) 震荡后用 4 小节窗口重测并禁用本处
+  phrase_drop,只有手法/窗口自洽且最终 tempo 稳定才返回;迭代用尽明确失败。
+- `_tease` 的 ratio 是 B hook → 正在播放的 A 的实际速度倍率,用
+  `stretch_ratio(bpm_to,bpm_from)` 折叠八度,内部不得再取倒数。
+- `out/audition/choices.json` 是不可重建的人耳标注,已从忽略规则中豁免。
+  唯一标注 bass_swap vs 当前规划 blend 的不一致是已知基线,不得覆盖偏好。
+- `tools/audition_transition.py --compare-cue 旧cue --from-cue 新cue --only ...`
+  直接截取两版成品,不重选段或另行归一;manifest 保存真实窗口。
+- 新接缝检查在 v58 #17 发现约 0.36 的波形台阶,源素材对照只有约 0.035。
+  根因是 drums_open 结束时仍为 70Hz 高通的相移波形,下一样本却换到干声。
+  交接点之后平滑旁路至原声,末样本精确回到原声;不能为此删掉前半的鼓滤波。
+
+## 历史状态(v46,2026-02)
+
+- **v46 是当前版本(未渲染),四项检查在 smoke set 上全过。** 核心改动是把
+  后段退化成一种手法的系统性问题拆开(见下)。
+- **手法不再只有 phrase_drop 和 drum_bridge 两种。** v45 后段 7 连
+  drum_bridge 的根因是 `_pick_technique` 的兜底分支把一切不满足 phrase_drop
+  的过渡全送进 drum_bridge,而 drum_bridge 让 B 的鼓从第 0 秒满功率整套压进
+  (和 A 的两套 kick/snare 长期叠)。改成了三层:
+  1. **手法按 B 的进入角色选**(`_b_entry_role`):vocal 起音 / 纯鼓 intro /
+     空拍。再按 A 的鼓在不在响走 bass_swap(分层鼓桥)或 tight(紧切)。
+  2. **bass_swap 变换出「鼓桥」本来的样子**:B 的鼓从窗口前半只留高频
+     percussion(render 侧 `blend.drums_open` 做时变高通包络),主 kick /
+     bass 延后到交接点,交接点前 A 的鼓和低频保持完整增益 —— 不再有两套完整
+     鼓同时满功率存在。produce 的正是用户说的「后一首的身份逐层被引进」。
+  3. **序列约束**:同一种手法最多连续 2 次(`_pick_technique` 收 `recent`,
+     `plan_all` 传历史)。35 首上 max run 从 7 连 drum_bridge 压到 2。
+- **35 首上手法分布**(v46 规划):phrase_drop 7 / bass_swap 15 / blend 8 /
+  tight 4,零 drum_bridge。
+- **`tight` 的人声入口修了**:老 tight 的人声要等窗口过半才起来,但进入点本
+  来就钉在 B 的 phrase 头 —— 那等于把 B 的开头整句吃掉。现在 tight 和 bass_swap
+  一样,B 人声在 phrase 头立刻起来,A 的短尾在 0.1 内让位(见
+  `BASS_SWAP_A_VOCAL_OUT`)。
+- **试听候选工具**:`tools/audition_transition.py` 对同一对 A→B 渲染全部四种
+  手法(bass_swap / phrase_drop / tight / blend)成 out/audition/ 下的短片段,
+  用 `--choose 手法` 记录偏好到 choices.json —— 手法选型交给人的耳朵,自动化
+  只缩小候选集。**注意**:候选渲染绕过 plan_all 的序列约束,是设计如此。
+- v43 基线:`out/playlist_v43.wav`(35 首 31m05s),电平跳变最大 +3.3 dB。
+- v43 修复了情绪曲线的顺序/选段失配。`plan_clips` 改成
   选段→排序→带目标重选段→重排,**迭代到顺序不再变化**。旧版只做一轮:
   「选段→排序→重选段」,第二轮片段改了,排序用的却还是旧片段能量 ——
   HUMBLE(高能)被排进 build、低能歌进了 peak,17/35 处偏差 >0.15。
   改后偏差 >0.15 的从 17 处降到 3 处(都是启发式的固有极限,HUMBLE 仍
-  在第五位,但偏差本身从 0.355 变 0.474 换到了低能歌)?? —— 见下注。
+  在第五位,但偏差本身从 0.355 变 0.474 换到了低能歌)。
 - 注:启发式(贪心+2-opt)在 35 首上有个别位置仍是局部最优,不超过 3 处
   偏差 >0.15 是可接受的下限,别再为了压掉它们牺牲舒适区变速。
 - v42/v41 可删。v40 留着当基线。
 - 预告 13/34,间隔 108~161s,零处挤在上一处 crossfade 里。
 - `VOCAL_WEIGHT = 0.4`、`VOCAL_BALANCE_MAX_DB = 8.0`、`BALANCE_CUT_SHARE = 0.4`、
   `MIX_SPREAD_DB = 1.5`、`SEG_GAIN_TRIM_DB = 2.0`、`SWAP_SPAN = 0.30`
-- 回归:`tests/test_invariants.py` 22 项,`python -m unittest discover -s tests`
+- 回归:`tests/test_invariants.py` 33 项,`python -m unittest discover -s tests`
 - 待用户试听反馈。若仍报某首偏大偏小,**先问清是整首偏还是只在过渡附近偏** ——
   前者是 gain staging,后者是曲内起伏,病因不同
 

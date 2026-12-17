@@ -1,0 +1,15 @@
+[package]
+name = "autodj-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time zero-GC CoreAudio/cpal audio engine with 5ms lookahead true-peak limiter for Auto-DJ"
+
+[dependencies]
+cpal = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

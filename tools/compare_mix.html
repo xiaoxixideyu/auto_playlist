@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mix · 对照试听</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#efeee9,#151817);--card:light-dark(#fffefb,#202322);--ink:light-dark(#182d29,#ecf5ed);--sub:light-dark(#58655e,#b1beb8);--line:light-dark(#dedfd9,#414944);--active:light-dark(#155f50,#a4e8cd);--quiet:light-dark(#e9f3ee,#283e38);--mark:light-dark(#a14421,#ffb185)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}main{max-width:760px;margin:clamp(18px,8vh,100px) auto;padding:0 16px}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header{margin:0 0 14px}b{letter-spacing:.18em;font-size:13px}section{background:var(--card);padding:clamp(16px,4vw,32px);border-radius:20px;box-shadow:0 8px 40px #152a2510}h1{font-size:clamp(22px,4vw,31px);line-height:1.25;margin:0 0 10px;letter-spacing:-.02em}p{margin:0 0 22px;color:var(--sub);font-size:14px}button,select{font:inherit;color:inherit;background:transparent;border-radius:12px;border:1px solid var(--line);padding:9px 14px;max-width:100%;min-height:44px;cursor:pointer}select{font-size:14px;background:var(--card)}button:hover{border-color:var(--active)}button[aria-pressed=true]{border-color:var(--active);background:var(--quiet);color:var(--active)}#play{background:var(--active);color:var(--card);border:none;min-width:92px;font-weight:650}button:disabled{opacity:.55}#choices{display:grid;grid-template-columns:1fr 1fr;gap:10px}#choices button{text-align:left;overflow-wrap:anywhere}small{display:block;font-size:13px;color:var(--sub);margin-bottom:4px}canvas{width:100%;height:85px;display:block;margin-top:28px}input{margin:6px 0;width:100%;accent-color:var(--active)}output,time,.num{font-variant-numeric:tabular-nums}#position{color:var(--sub);font-size:13px;margin-bottom:23px}#jump{display:flex;gap:6px;flex-wrap:wrap}#jump button{font-size:14px;padding:8px 10px}footer{margin:14px 3px;color:var(--sub);font-size:13px}#error{color:var(--mark)}@media(max-width:500px){#choices{grid-template-columns:1fr}#jump{width:100%;margin-top:6px}#jump button{flex:1}select{width:100%}#choices button{display:flex;align-items:center;gap:12px;font-size:14px}small{margin:0;white-space:nowrap}}
+</style>
+<main>
+<header><b>MIX　/　对照试听</b><select id="pair" aria-label="选择交接"></select></header>
+<section>
+<h1 id="name"></h1><p id="note"></p>
+<div id="choices"><button type="button" id="a"></button><button type="button" id="b"></button></div>
+<canvas id="wave" aria-label="当前录音的波形与交接起点" role="img"></canvas>
+<input type="range" id="seek" min="0" step="0.01" value="0" aria-label="试听进度">
+<div class="row" id="position"><time id="clock"></time><output id="absolute"></output></div>
+<div class="row"><button id="play" type="button">播放</button><div id="jump"><button id="at">交接前</button><button id="rhythm">换鼓前</button><button id="voice">开口前</button></div></div>
+<div role="alert" id="error"></div>
+</section>
+<footer><span>空格 播放或暂停　·　A / B 切换版本</span><span>原始 WAV 摘录　·　保留整场音量</span></footer>
+</main>
+<script type="application/json" id="data"><!--COMPARISONS--></script>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), items=JSON.parse(el('data').textContent);
+const wave=el('wave'), seek=el('seek'), play=el('play'), versions=[el('a'),el('b')];
+const fmt=t=>{const x=Math.round(t*10);return String(Math.floor(x/600)).padStart(2,'0')+':'+((x%600)/10).toFixed(1).padStart(4,'0')};
+const palette={};
+function resolveColors(){
+  for(const name of ['active','sub','mark','ink']){
+    wave.style.color='var(--'+name+')';palette[name]=getComputedStyle(wave).color;
+  }
+}
+let group=0, side=1, context, sources=[], origin=0, position=0, frame=0, pending=false, serial=0;
+const parts=()=>items[group].parts, current=()=>parts()[side], duration=()=>current().duration;
+const now=()=>sources.length ? Math.min(duration(),Math.max(position, context.currentTime-origin)) : position;
+function paint(){
+  const t=now(), p=current(), w=wave.width, h=wave.height, g=wave.getContext('2d');
+  const color=k=>palette[k];
+  g.clearRect(0,0,w,h);
+  p.peaks.forEach((peak,i)=>{
+    const d=w/p.peaks.length, height=Math.max(2,peak*(h-8));
+    g.fillStyle=i*d<w*t/duration()?color('active'):color('sub');g.globalAlpha=i*d<w*t/duration()?1:.56;
+    g.fillRect(i*d,(h-height)/2,Math.max(1,.68*d),height);
+  });
+  g.globalAlpha=1;g.fillStyle=color('mark');g.fillRect(p.at/duration()*w,0,2*devicePixelRatio,h);
+  g.fillStyle=color('ink');g.fillRect(t/duration()*w,0,devicePixelRatio,h);
+  seek.value=t;el('clock').textContent=fmt(t)+' / '+fmt(duration());
+  el('absolute').textContent='v'+p.version+'　'+fmt(p.start+t);
+}
+function tick(){
+  if(!sources.length)return;
+  if(now()>=duration()){pause(); position=0; paint();return}
+  paint();frame=requestAnimationFrame(tick);
+}
+function pause(){
+  ++serial;position=now();cancelAnimationFrame(frame);pending=false;
+  if(sources.length){
+    const t=context.currentTime;
+    for(const {src,gain} of sources){
+      const g=gain.gain; g.cancelScheduledValues(t);g.setValueAtTime(g.value,t);g.linearRampToValueAtTime(0,t+.012);src.stop(t+.013);
+    }
+  }
+  sources=[];play.textContent='播放';paint();
+}
+function wavBytes(data){
+  if(Uint8Array.fromBase64)return Uint8Array.fromBase64(data).buffer;
+  const raw=atob(data), bytes=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+  return bytes.buffer;
+}
+async function start(){
+  if(sources.length||pending)return;
+  pending=true;const token=++serial;play.textContent='加载中';el('error').textContent='';
+  try{
+    context??=new AudioContext({sampleRate:44100});await context.resume();
+    if(token!==serial)return;
+    const buffers=await Promise.all(parts().map(async p=>{
+      if(!p.buffer)p.buffer=await context.decodeAudioData(wavBytes(p.audio));
+      return p.buffer;
+    }));
+    if(token!==serial)return;
+    if(position>=duration()-.01)position=0;
+    const t=context.currentTime+.02;origin=t-position;
+    sources=buffers.map((buffer,i)=>{
+      const src=context.createBufferSource(),gain=context.createGain();src.buffer=buffer;
+      src.connect(gain).connect(context.destination);gain.gain.setValueAtTime(0,t);
+      gain.gain.linearRampToValueAtTime(Number(side===i),t+.012);src.start(t,position);
+      return {src,gain};
+    });
+    pending=false;play.textContent='暂停';tick();
+  }catch(err){if(token===serial){pause();el('error').textContent='无法播放，浏览器需要支持 Web Audio。'}}
+}
+function choose(i){
+  side=i;versions.forEach((button,j)=>button.setAttribute('aria-pressed',String(i===j)));
+  sources.forEach(({gain},j)=>{
+    const t=context.currentTime,g=gain.gain, v=g.value;
+    g.cancelScheduledValues(t);g.setValueAtTime(v,t);g.linearRampToValueAtTime(Number(i===j),t+.035);
+  });paint();
+}
+function loadPair(i){
+  pause();group=i;position=0;const item=items[i];seek.max=duration();
+  el('name').textContent=item.title;el('note').textContent=item.note;
+  versions.forEach((button,j)=>{
+    const part=parts()[j], tag=document.createElement('small');tag.textContent=(j?'B':'A')+'　v'+part.version;
+    const text=parts()[0].label===parts()[1].label?'换鼓 '+fmt(part.start+part.rhythm):part.label;
+    button.replaceChildren(tag,document.createTextNode(text));
+  });choose(1);
+}
+function go(t){const playing=sources.length||pending;pause();position=Math.max(0,Math.min(duration(),t));paint();if(playing)start()}
+items.forEach((item,i)=>{const p=item.parts[1];el('pair').add(new Option(fmt(p.start+p.at)+'　'+item.title,i))});
+el('pair').onchange=e=>loadPair(+e.target.value);versions.forEach((b,i)=>b.onclick=()=>choose(i));
+play.onclick=()=>sources.length||pending?pause():start();seek.oninput=e=>go(+e.target.value);
+for(const key of ['at','rhythm','voice'])el(key).onclick=()=>go(current()[key]-(key==='at'?4:1.5));
+document.addEventListener('keydown',e=>{
+  if(e.altKey||e.ctrlKey||e.metaKey||e.repeat||e.target.tagName==='SELECT')return;
+  if(e.code==='Space'){e.preventDefault();play.click()}
+  if(e.code==='KeyA'||e.code==='KeyB')choose(Number(e.code==='KeyB'));
+});
+resolveColors();loadPair(0);
+new ResizeObserver(()=>{wave.width=wave.clientWidth*devicePixelRatio;wave.height=wave.clientHeight*devicePixelRatio;paint()}).observe(wave);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{resolveColors();paint()});
+</script>
+</html>

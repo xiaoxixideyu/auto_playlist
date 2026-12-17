@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +26,17 @@ _MAGIC = [
 ]
 
 AUDIO_SUFFIXES = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".aiff", ".aif"}
+
+
+def mix_audio_path(cue: Path, output: str | None = None) -> Path:
+    """旧成品可只保留 FLAC；重放和 A/B 始终读取无损母带。"""
+    base = cue.with_suffix("").with_suffix(".wav")
+    candidates = [Path(output)] if output else []
+    candidates.extend((base, base.with_suffix(".flac")))
+    for path in candidates:
+        if path.suffix.lower() in (".wav", ".flac") and path.is_file():
+            return path
+    raise FileNotFoundError(f"找不到 cue 对应的 WAV 或 FLAC: {cue}")
 
 
 def _ffmpeg() -> str:
@@ -138,7 +150,61 @@ def _to_stereo(data: np.ndarray) -> np.ndarray:
     return data[:, :2]
 
 
+def _pcm16(audio: np.ndarray) -> np.ndarray:
+    """沿用 WAV 的向下取整。直接给 FLAC 浮点数会对同一采样四舍五入。"""
+    samples = np.asarray(audio) * 32768.
+    np.floor(samples, out=samples)
+    np.clip(samples, -32768., 32767., out=samples)
+    return samples.astype('<i2')
+
+
 def write_audio(path: Path, audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
     """写 16-bit WAV。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(path, np.clip(audio, -1.0, 1.0), sample_rate, subtype="PCM_16")
+    sf.write(path, _pcm16(audio), sample_rate, subtype="PCM_16")
+
+
+def write_compressed(path: Path, audio: np.ndarray,
+                     sample_rate: int = SAMPLE_RATE) -> list[Path]:
+    """和 WAV 同名的压缩版(FLAC + MP3),只给试听,不走检查器。
+
+    WAV 留给 verify_mix / source_vs_mix 逐样本比对 —— 压缩格式会干扰。
+    这里输出两份:
+      FLAC —— 无损、约 1/4 体积,想保留全部细节时听这个
+      MP3  —— 有损、约 1/6 体积,手机/网盘默认播放器就是这个
+    返回写出的文件列表。
+    """
+    out = []
+    pcm16 = _pcm16(audio)
+
+    flac = path.with_suffix(".flac")
+    sf.write(flac, pcm16, sample_rate, subtype="PCM_16")
+    out.append(flac)
+
+    mp3 = path.with_suffix(".mp3")
+    # 从同一份无损 PCM 编码到可寻址文件，写入 Xing/Info 帧和编码延迟。
+    # 长混音省略它时，一些播放器会估错总时长，拖动到后半场也可能偏移。
+    if shutil.which('ffmpeg'):
+        with tempfile.TemporaryDirectory(dir=mp3.parent) as tmp:
+            dest = Path(tmp) / 'mix.mp3'
+            proc = subprocess.run([_ffmpeg(), '-v', 'error', '-nostdin', '-i', str(flac),
+                                   '-c:a', 'libmp3lame', '-b:a', '192k', '-write_xing', '1',
+                                   str(dest)], stderr=subprocess.PIPE, text=True)
+            if proc.returncode == 0:
+                dest.replace(mp3)
+                return [flac, mp3]
+            print(f'  FFmpeg MP3 编码失败，尝试 lameenc。{proc.stderr.strip()}', flush=True)
+    try:
+        import lameenc
+    except ImportError:
+        print(f"  (跳过 MP3:{mp3.name} 缺 lameenc)", flush=True)
+        return out
+    enc = lameenc.Encoder()
+    enc.set_bit_rate(192)
+    enc.set_in_sample_rate(sample_rate)
+    enc.set_channels(2)
+    enc.set_quality(2)
+    data = enc.encode(pcm16.tobytes()) + enc.flush()
+    mp3.write_bytes(data)
+    out.append(mp3)
+    return out

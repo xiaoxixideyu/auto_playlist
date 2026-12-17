@@ -1,0 +1,511 @@
+"""增量逐段渲染器（Segment-by-Segment Streaming Renderer）。
+
+将 `autodj/render.py` 原本一次性拼接整场 WAV 的渲染管线拆分为可逐首增量执行的
+Deck A → Deck B 交接渲染器，**100% 复用既有验证通过的 DSP 模块**（`_lift_span`、
+`blend.envelopes`、`blend.apply_hybrid`、`_outgoing`、`restrain_rendered_entry`、
+`_decay`、`rhythm_handoff`、`beat_shift`），绝不另写一套走偏的 DSP。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from autodj import blend, dynamics, tempo
+from autodj.analyze.rhythm import beat_shift
+from autodj.analyze.stems import slice_stems
+from autodj.clip import Clip
+from autodj.handoff import entry_gain, restrain_rendered_entry, rhythm_handoff
+from autodj.phrases import exit_gain, protect_entry, select_exit, vocal_gain
+from autodj.render import (
+    SEG_GAIN_BARS,
+    SEG_GAIN_TRIM_DB,
+    _decay,
+    _level_of,
+    _lift_span,
+    _measure_after,
+    _outgoing,
+    lift_mix_bump,
+)
+from autodj.types import TrackAnalysis, Transition
+
+
+@dataclass
+class DeckRenderState:
+    """当前正在 Deck A 播放（或即将退场）的曲目精确渲染状态。"""
+
+    track: TrackAnalysis
+    path: Path
+    clip: Clip
+    gain: float
+    gain_db: float
+    balance: tuple[float, float]
+    audio: np.ndarray              # 当前 Deck 从 body_start_sec 起已施加增益/配平的音频
+    body_start_sec: float          # `audio[0]` 对应的原曲本地时刻（首曲为 clip.start，后续为 b_source_end）
+    body_start_frame: int          # 原曲帧号 int(body_start_sec * sr)
+    mix_body_start_sec: float      # `audio[0]` 落在全局混音流中的起始秒数
+    a_floor: float                 # 允许下一次 ramp_at 落点的最早原曲本地时刻
+    tail_gain: np.ndarray | None   # 与 `audio` 等长的历史平滑增益曲线（entry_gain × decay）
+    mute_outgoing: bool = False    # 若本曲仅伴奏，退场时不得恢复人声
+    vocal_entry: dict | None = None
+
+
+@dataclass
+class HandoffChunk:
+    """一次 A → B 交接渲染产出的精确音频切片与新 Deck 状态。"""
+
+    replace_from_mix_sec: float    # 从全局混音时间轴的此秒数开始替换 Deck A 尾巴（即 ramp_start）
+    replace_from_deck_frame: int   # 对应 Deck A `audio` 中的起始帧（i_ramp）
+    ramp_pcm: np.ndarray           # 渐变速段音频（浮点，未过总线限幅）
+    crossfade_pcm: np.ndarray      # 双轨分轨交接段音频
+    b_body_pcm: np.ndarray         # B 交接结束后的原速主体音频（已带 entry_gain × decay × echo_carry）
+    transition: Transition         # 完整元数据（兼容 verify_mix / check_anchors / check_vocal_phrases）
+    next_state: DeckRenderState    # B 成为新 Deck A 后的状态，供下一次 B → C 使用
+
+
+def render_first_deck(track: TrackAnalysis, path: Path, clip: Clip,
+                      gain: float, balance: tuple[float, float]) -> DeckRenderState:
+    """渲染第一首歌（Deck A 开场），2 秒内即可推入实时声卡开始播放。"""
+    sr = track.sr
+    audio = (_lift_span(track.audio, path, sr, clip.start, clip.end, balance) * gain).astype(np.float32)
+    return DeckRenderState(
+        track=track,
+        path=path,
+        clip=clip,
+        gain=gain,
+        gain_db=float(20.0 * np.log10(max(gain, 1e-12))),
+        balance=balance,
+        audio=audio,
+        body_start_sec=float(clip.start),
+        body_start_frame=int(clip.start * sr),
+        mix_body_start_sec=0.0,
+        a_floor=float(clip.start),
+        tail_gain=None,
+        mute_outgoing=False,
+        vocal_entry=None,
+    )
+
+
+def render_handoff_segment(
+    a_state: DeckRenderState,
+    b_track: TrackAnalysis,
+    b_path: Path,
+    b_clip: Clip,
+    b_gain: float,
+    b_balance: tuple[float, float],
+    plan: dict,
+    *,
+    preserve_accepted: bool = False,
+) -> HandoffChunk:
+    """增量渲染单次 A → B 交接（ramp + crossfade + B 主体），逐项保持与 render.py 同一口径。"""
+    a, b = a_state.track, b_track
+    sr = a.sr
+    b_gain_db = float(20.0 * np.log10(max(b_gain, 1e-12)))
+
+    # 统一做句首与尾句最终绑定（外部或即时规划的 plan 都走同一口径）
+    p = protect_entry(a, b, b_clip, dict(plan),
+                      accepted=plan.get("accepted_recipe_reused", False),
+                      play_until=b_clip.end)
+    p.pop("vocal_exit", None)
+    gate_exit = select_exit(a, p, a_state.vocal_entry)
+    if gate_exit:
+        p["vocal_exit"] = gate_exit
+
+    t_exit, a_bar = p["t_exit"], p["a_bar"]
+    b_start, b_bar = p["b_start"], p["b_bar"]
+    ratio, bars, fade = p["ratio"], p["bars"], p["fade"]
+    b_delay = p.get("b_delay_sec", 0.0)
+    a_vocal_end = p.get("a_vocal_end_sec")
+    exit_gate = p.get("vocal_exit")
+    b_vocal_pickup = p.get("b_vocal_pickup_sec", 0.0)
+    instrumental_handoff = p.get("instrumental_handoff", False)
+    hybrid_low = p.get("hybrid_low", False)
+    melody_span = p.get("melody_span", 1.0)
+    melody_carve_db = p.get("melody_carve_db", 0.0)
+    b_vocal_start = p.get("b_vocal_start_sec")
+    gate = p.get("vocal_entry")
+    echo_tail_sec = p.get("echo_tail_sec", b_bar / 2.0 if p["tech"] == "echo_throw" else 0.0)
+    echo_carry = np.zeros((0, 2), dtype=np.float32)
+    if not 0.0 <= b_vocal_pickup <= min(b_delay, b_start):
+        raise ValueError("B 人声起音必须放在已有入口留白里,且源时间不得为负")
+
+    entry_trim = p.get("entry_trim_db", 0.0)
+    b_source_end = b_start + fade * b_bar - b_delay
+    body = p.get("body_bars", fade)
+    body_stop = b_start + body * b_bar - b_delay
+    ramp_at = p.get("ramp_at", t_exit - a_bar * bars)
+    a_fade_sec = p.get("a_fade_sec", fade * a_bar)
+
+    # B 侧分段曲内补偿（与 render.py 同一口径）
+    b_after0, b_after1 = _measure_after(b.curves, b_start - b_delay, body, b_bar)
+    bump_b = lift_mix_bump(b.curves, b_after0, b_after1, b_balance)
+    b_mix_db = _level_of(b.curves, b_after0, b_after1, 0.0, bump_b)[2]
+    b_med = float(np.median(b.curves.rms_db)) + lift_mix_bump(
+        b.curves, float(b.curves.bars[0]), float(b.curves.bars[-1]), b_balance
+    )
+    corr_db = float(np.clip(b_med - b_mix_db, -SEG_GAIN_TRIM_DB, SEG_GAIN_TRIM_DB))
+    if not p.get("accepted_recipe_reused"):
+        corr_db, entry_trim = dynamics.reconcile_entry(
+            getattr(b, "levels", None), body_stop, b_clip.end, corr_db, entry_trim
+        )
+
+    n_fade = int(round(fade * b_bar * sr))
+
+    # ---- 从 Deck A 本地 body audio 中切出 ramp 段 ----
+    i_ramp = max(0, int(round((ramp_at - a_state.body_start_sec) * sr)))
+    i_fade = max(i_ramp, int(round((t_exit - a_state.body_start_sec) * sr)))
+    if i_fade > len(a_state.audio):
+        i_fade = len(a_state.audio)
+    ramp = a_state.audio[i_ramp:i_fade]
+
+    if exit_gate:
+        end = exit_gate["phrase_end_sec"]
+        a_vocal_end = (end - t_exit) / ratio
+        if end < t_exit:
+            src = a_state.body_start_frame + i_ramp
+            offset = max(0, int(end * sr) - src)
+            if offset < len(ramp):
+                dry = slice_stems(a_state.path, a.audio, sr, (src + offset + 0.5) / sr,
+                                  (src + len(ramp) + 0.5) / sr)["vocals"]
+                gv = 1.0 if max(map(abs, a_state.balance)) < 0.05 else 10.0 ** (a_state.balance[0] / 20.0)
+                weight = 1.0 - exit_gain(exit_gate, (src + offset) / sr, len(dry), sr)
+                if a_state.tail_gain is not None:
+                    tg_slice = a_state.tail_gain[i_ramp + offset:i_ramp + len(ramp)]
+                    if len(tg_slice) == len(weight):
+                        weight *= tg_slice
+                ramp = ramp.copy()
+                ramp[offset:offset + len(dry)] -= dry * (weight * a_state.gain * gv)[:, None]
+
+    frozen = (preserve_accepted and p.get("accepted_recipe_reused", False)
+              and not p.get("continuous_recipe"))
+    carry_gain = 1.0
+    if a_state.tail_gain is not None and len(a_state.tail_gain) and not frozen:
+        carry_gain = float(a_state.tail_gain[min(max(0, i_fade), len(a_state.tail_gain) - 1)])
+
+    a_len = a_fade_sec
+    gb_lin = b_gain * 10.0 ** (corr_db / 20.0)
+    tech = p["tech"]
+    swap = p.get("swap", 0.25 if tech == "phrase_drop" else (fade // 2) / fade)
+    if b_delay > 0.0:
+        swap = max(swap, (b_delay + b_bar) / (fade * b_bar))
+    mode = tech if tech in ("phrase_drop", "bass_swap", "vocal_handoff",
+                            "drum_bridge", "drop_cut", "tight",
+                            "echo_throw", "vocal_over_beat", "vocal_echo_out") else "blend"
+
+    def _g(side: tuple[float, float], name: str) -> float:
+        return 10.0 ** ((side[0] if name == "vocals" else side[1]) / 20.0)
+
+    swap = blend.swap_position(mode, swap)
+    rhythm_swap = rhythm_handoff(
+        a.curves, b.curves, p, swap,
+        a_state.gain_db + a_state.balance[1] + 20.0 * np.log10(max(carry_gain, 1e-12)),
+        b_gain_db + b_balance[1] + corr_db + entry_trim,
+    )
+
+    sa = slice_stems(a_state.path, a.audio, sr, t_exit, t_exit + a_len)
+    sa = {kk: vv * a_state.gain * _g(a_state.balance, kk) for kk, vv in sa.items()}
+    if a_state.mute_outgoing:
+        sa["vocals"].fill(0.0)
+    sb = slice_stems(b_path, b.audio, sr, b_start, b_source_end)
+    sb = {kk: vv * gb_lin * _g(b_balance, kk)
+              * entry_gain(len(vv), sr, entry_trim, b_bar)[:, None]
+          for kk, vv in sb.items()}
+    if body < fade:
+        rhythm_swap = blend.late_beat_center(sb, sr, p, rhythm_swap)
+
+    shift_sec = 0.0
+    if abs(ratio - 1.0) >= tempo.BYPASS and len(ramp) >= sr:
+        shift_sec = beat_shift(sa, sb, sr, p, carry_gain)
+    return_trim = blend.returning_bass_trim(sa, sb, sr, p, carry_gain, rhythm_swap)
+    return_at = b_delay * ratio
+    if not return_trim:
+        return_trim = blend.downbeat_bass_trim(ramp, sa, sr, p, carry_gain)
+        return_at = 0.0
+    bass_release = 0.0
+    if not return_trim:
+        bass_release = blend.bass_release(sa, sb, sr, p, carry_gain, rhythm_swap)
+    low_swap = blend.bass_handoff(sb, sr, p, rhythm_swap, bass_release)
+    low_swap, low_span = blend.requested_low_handoff(p, low_swap)
+
+    n_delay = int(round(b_delay * sr))
+    if n_delay:
+        sb = {kk: np.pad(vv, ((n_delay, 0), (0, 0))) for kk, vv in sb.items()}
+    if b_vocal_pickup > 0.0:
+        pickup = slice_stems(b_path, b.audio, sr, b_start - b_vocal_pickup, b_start)["vocals"]
+        n_pickup = min(len(pickup), n_delay)
+        offset = -n_pickup / sr
+        sb["vocals"][n_delay - n_pickup:n_delay] = (
+            pickup[-n_pickup:] * gb_lin * _g(b_balance, "vocals")
+            * entry_gain(n_pickup, sr, entry_trim, b_bar, offset=offset)[:, None]
+        )
+    if tech in ("bass_swap", "vocal_handoff", "vocal_over_beat", "vocal_echo_out") and not hybrid_low:
+        sb["drums"] = blend.drums_open(sb["drums"], sr, handoff=rhythm_swap)
+
+    n_a = min(len(next(iter(sa.values()))), int(round(a_len * sr)))
+    env_a = blend.envelopes(
+        n_a, swap, sr, mode=mode,
+        rhythm_swap=rhythm_swap, body_end=body / fade, low_swap=low_swap, low_span=low_span,
+        a_vocal_end=(a_vocal_end / (fade * b_bar) if a_vocal_end is not None else None),
+        b_delay=b_delay / (fade * b_bar),
+        b_vocal_pickup=b_vocal_pickup / (fade * b_bar),
+        instrumental_handoff=instrumental_handoff,
+        melody_span=melody_span,
+        b_vocal_start=(b_vocal_start / (fade * b_bar) if b_vocal_start is not None else None),
+    )
+    extension = p.get("vocal_extension_from")
+    if exit_gate:
+        env_a["a_vocal"] = exit_gain(extension or exit_gate, int(t_exit * sr) / sr, n_a, sr)
+    if melody_carve_db > 0.0 and not hybrid_low:
+        sa["other"] = blend.carve_other(sa["other"][:n_a], sr, env_a, melody_carve_db)
+    a_mix = (
+        blend.apply_hybrid(sa, "a", env_a, n_a, sr, rhythm_swap, melody_carve_db,
+                           return_trim_db=return_trim, return_at=return_at, release_db=bass_release)
+        if hybrid_low else blend.apply(sa, "a", env_a, n_a)
+    )
+    if p.get("vocal_effect") == "echo" or tech == "echo_throw":
+        vocal = sa["vocals"][:n_a] * env_a["a_vocal"][:n_a, None]
+        wet = blend.vocal_echo_wet(vocal, sr, b_bar / 4.0 * ratio, tail_sec=echo_tail_sec * ratio)
+        a_mix = np.pad(a_mix, ((0, len(wet) - len(a_mix)), (0, 0))) + wet
+    if tech == "filter_swap":
+        a_mix = blend.sweep_filter(a_mix, sr, "highpass", 60.0, 1200.0)
+
+    seg, a_mix = _outgoing(ramp, a_mix * carry_gain, sr, ratio,
+                           n_fade + round(echo_tail_sec * sr), frozen=frozen, shift_sec=shift_sec)
+    if extension:
+        diff = exit_gain(exit_gate, int(t_exit * sr) / sr, n_a, sr) - env_a["a_vocal"]
+        extra = sa["vocals"][:n_a] * (diff * carry_gain)[:, None]
+        _, voice = _outgoing(np.zeros_like(ramp), extra.astype(np.float32), sr,
+                             ratio, n_fade, shift_sec=shift_sec)
+        a_mix += voice
+    if echo_tail_sec > 0.0:
+        echo_carry = a_mix[n_fade:n_fade + int(round(echo_tail_sec * sr))].copy()
+
+    n = min(len(a_mix), n_fade, len(next(iter(sb.values()))))
+    env_b = blend.envelopes(
+        n, swap, sr, mode=mode,
+        rhythm_swap=rhythm_swap, body_end=body / fade, low_swap=low_swap, low_span=low_span,
+        a_vocal_end=(a_vocal_end / (fade * b_bar) if a_vocal_end is not None else None),
+        b_delay=b_delay / (fade * b_bar),
+        b_vocal_pickup=b_vocal_pickup / (fade * b_bar),
+        instrumental_handoff=instrumental_handoff,
+        melody_span=melody_span,
+        b_vocal_start=(b_vocal_start / (fade * b_bar) if b_vocal_start is not None else None),
+    )
+    if gate:
+        env_b["b_vocal"] = vocal_gain(p, n, sr)
+    b_mix = (
+        blend.apply_hybrid(sb, "b", env_b, n, sr, rhythm_swap)
+        if hybrid_low else blend.apply(sb, "b", env_b, n)
+    )[:n]
+    extra_trim = restrain_rendered_entry(a_mix[:n], b_mix, seg, sr,
+                                         b_delay - b_vocal_pickup, b_bar, 4.0 + entry_trim)
+    if extra_trim < -0.01:
+        b_mix *= entry_gain(n, sr, extra_trim, b_bar, offset=-b_delay)[:, None]
+        entry_trim += extra_trim
+    if gate and b_vocal_start is not None and b_vocal_start < 0.0:
+        lead = slice_stems(b_path, b.audio, sr, b_start + b_vocal_start, b_start)["vocals"]
+        if len(lead) and len(lead) <= len(seg) and not b_delay:
+            g_lead = vocal_gain(p, len(lead), sr, -len(lead) / sr)
+            seg = seg.copy()
+            seg[-len(lead):] += lead * g_lead[:, None] * (
+                gb_lin * _g(b_balance, "vocals") * 10.0 ** (entry_trim / 20.0)
+            )
+    region = (a_mix[:n] + b_mix).astype(np.float32)
+
+    # ---- B 侧主体 b_tail ----
+    mute_next = bool(gate and gate["evidence"] == "instrumental")
+    b_tail = _lift_span(b.audio, b_path, sr, b_source_end, b_clip.end, b_balance)
+    if gate:
+        count = len(b_tail) if mute_next else min(
+            len(b_tail), max(0, int(np.ceil((b_vocal_start + gate["rise_sec"] - n / sr) * sr)))
+        )
+        if count:
+            dry = slice_stems(b_path, b.audio, sr, b_source_end,
+                              b_source_end + (count + 1) / sr)["vocals"][:count]
+            gv = 1.0 if max(map(abs, b_balance)) < 0.05 else 10.0 ** (b_balance[0] / 20.0)
+            b_tail = b_tail.copy()
+            b_tail[:count] -= dry * (gv * (1.0 - vocal_gain(p, count, sr, n / sr)))[:, None]
+    b_tail = (b_tail * b_gain).astype(np.float32)
+    tail_gain = entry_gain(len(b_tail), sr, entry_trim, b_bar, offset=b_source_end - b_start)
+    b_tail *= tail_gain[:, None]
+
+    overlap = int(b_source_end * sr) - int(body_stop * sr)
+    decay = _decay(len(b_tail) + overlap, sr, corr_db, b_bar, SEG_GAIN_BARS)
+    if overlap:
+        region[-overlap:] = (
+            a_mix[n - overlap:n] + b_mix[-overlap:] * (decay[:overlap] / 10.0 ** (corr_db / 20.0))
+        )
+        decay = decay[overlap:]
+    b_tail *= decay
+    tail_gain = tail_gain * decay[:, 0]
+    carry_len = min(len(b_tail), len(echo_carry))
+    if carry_len:
+        b_tail[:carry_len] += echo_carry[:carry_len]
+
+    # ---- 全局混音时间轴坐标 ----
+    replace_from_mix_sec = a_state.mix_body_start_sec + i_ramp / sr
+    a_at = replace_from_mix_sec + len(seg) / sr
+    crossfade_end = a_at + n / sr
+    if gate and not mute_next:
+        gate = dict(gate, mix_sec=a_at + b_delay + gate["source_sec"] - b_start,
+                    mix_end_sec=a_at + b_delay + gate["phrase_end_sec"] - b_start)
+
+    ga = a.grid
+    ne = float(ga.bars[np.argmin(np.abs(ga.bars - ramp_at))])
+    ae1 = 100.0 * abs(ramp_at - ne) / max(a_bar, 1e-9)
+    nt = float(ga.bars[np.argmin(np.abs(ga.bars - t_exit))])
+    ae2 = 100.0 * abs(t_exit - nt) / max(a_bar, 1e-9)
+    anchor_error = float(max(ae1, ae2))
+
+    tr = Transition(
+        from_track=a.name, to_track=b.name, at=a_at, bars=bars, fade=fade,
+        accepted_recipe_reused=bool(p.get("accepted_recipe_reused")),
+        frozen_audio=bool(frozen),
+        bpm_from=p["bpm_from"], bpm_to=p["bpm_to"], ratio=ratio,
+        anchor_error=anchor_error, tech=p["tech"], corr_db=corr_db,
+        vocal_entry=gate, vocal_exit=exit_gate,
+        a_window=(ramp_at, t_exit + a_len),
+        b_window=(b_start, b_source_end),
+        a_bar=a_bar, b_bar=b_bar, a_fade_sec=a_len,
+        a_tail_phase=p.get("a_tail_phase", "unknown"),
+        b_onset_phase=p.get("b_onset_phase", "unknown"),
+        ramp_start=replace_from_mix_sec,
+        crossfade_end=crossfade_end,
+        body_bars=body,
+        rhythm_at=a_at + int(rhythm_swap * n) / sr,
+        low_at=a_at + int(low_swap * n) / sr,
+        a_beat_shift_sec=shift_sec,
+        a_bass_return_db=return_trim, a_bass_release_db=bass_release,
+        b_delay_sec=b_delay, a_vocal_end_sec=a_vocal_end,
+        entry_trim_db=entry_trim, b_vocal_pickup_sec=b_vocal_pickup,
+        instrumental_handoff=instrumental_handoff, hybrid_low=hybrid_low,
+        harm_compat=p.get("harm_compat"), melody_span=melody_span,
+        melody_carve_db=melody_carve_db, b_vocal_start_sec=b_vocal_start,
+        echo_tail_sec=echo_tail_sec, a_vocal_event=p.get("a_vocal_event"),
+        b_vocal_event=p.get("b_vocal_event"), entry_uncertain=p.get("entry_uncertain", False),
+    )
+
+    next_state = DeckRenderState(
+        track=b, path=b_path, clip=b_clip,
+        gain=b_gain, gain_db=b_gain_db, balance=b_balance,
+        audio=b_tail,
+        body_start_sec=b_source_end,
+        body_start_frame=int(b_source_end * sr),
+        mix_body_start_sec=crossfade_end,
+        a_floor=b_source_end + echo_tail_sec,
+        tail_gain=tail_gain,
+        mute_outgoing=mute_next,
+        vocal_entry=gate,
+    )
+    return HandoffChunk(
+        replace_from_mix_sec=replace_from_mix_sec,
+        replace_from_deck_frame=i_ramp,
+        ramp_pcm=seg.astype(np.float32),
+        crossfade_pcm=region,
+        b_body_pcm=b_tail,
+        transition=tr,
+        next_state=next_state,
+    )
+
+
+def render_short_handoff(
+    a_state: DeckRenderState,
+    b_track: TrackAnalysis,
+    b_path: Path,
+    b_clip: Clip,
+    b_gain: float,
+    b_balance: tuple[float, float],
+    playhead_sec: float,
+) -> HandoffChunk:
+    """当 Deck A 剩余时长不足以放下完整 ramp+crossfade（或已播完）时的平滑尾段交接 / 无缝续播。
+
+    - 若 Deck A 还有 >= 1.5s 余量：在尾段做 1~4 秒等功率平滑 crossfade；
+    - 若 Deck A 剩余 < 1.5s 或已播完：在当前位置 / 尾端施加 40ms 防爆音淡入直接无缝续播 B。
+    产出的 `next_state` 与正常渲染口径完全一致，下一首 B → C 自动恢复完整分轨交接。
+    """
+    a, b = a_state.track, b_track
+    sr = a.sr
+    b_gain_db = float(20.0 * np.log10(max(b_gain, 1e-12)))
+    deck_a_end_mix = a_state.mix_body_start_sec + len(a_state.audio) / sr
+    remaining = deck_a_end_mix - playhead_sec
+
+    b_full = (_lift_span(b.audio, b_path, sr, b_clip.start, b_clip.end, b_balance) * b_gain).astype(np.float32)
+
+    if remaining >= 1.5 and len(a_state.audio) > 0 and len(b_full) > 0:
+        fade_sec = min(4.0, max(1.0, remaining - 0.5))
+        fade_start_mix = max(a_state.mix_body_start_sec, deck_a_end_mix - fade_sec)
+        i_start = max(0, min(len(a_state.audio), int(round((fade_start_mix - a_state.mix_body_start_sec) * sr))))
+        a_seg = a_state.audio[i_start:]
+        n_fade = min(len(a_seg), len(b_full))
+        t = np.linspace(0.0, np.pi / 2.0, n_fade, dtype=np.float32)[:, None]
+        crossfade_pcm = (a_seg[:n_fade] * np.cos(t) + b_full[:n_fade] * np.sin(t)).astype(np.float32)
+        b_body_pcm = b_full[n_fade:]
+        replace_from_mix_sec = a_state.mix_body_start_sec + i_start / sr
+        a_at = replace_from_mix_sec
+        crossfade_end = a_at + n_fade / sr
+        b_source_end = float(b_clip.start) + n_fade / sr
+        tech = "tail_crossfade"
+        fade_bars = max(1, int(round((n_fade / sr) / max(b.grid.bar_period, 0.5))))
+    else:
+        n_in = min(len(b_full), int(round(0.04 * sr)))
+        if n_in > 0:
+            ramp_in = np.sin(np.linspace(0.0, np.pi / 2.0, n_in, dtype=np.float32))[:, None]
+            b_full = b_full.copy()
+            b_full[:n_in] *= ramp_in
+        crossfade_pcm = np.zeros((0, 2), dtype=np.float32)
+        b_body_pcm = b_full
+        replace_from_mix_sec = deck_a_end_mix if remaining > 0.05 else max(0.0, playhead_sec)
+        a_at = replace_from_mix_sec
+        crossfade_end = replace_from_mix_sec
+        b_source_end = float(b_clip.start)
+        i_start = len(a_state.audio)
+        tech = "seamless_continue"
+        fade_bars = 0
+
+    tr = Transition(
+        from_track=a.name,
+        to_track=b.name,
+        at=a_at,
+        bars=0,
+        fade=fade_bars,
+        bpm_from=float(a.grid.bpm),
+        bpm_to=float(b.grid.bpm),
+        ratio=1.0,
+        anchor_error=0.0,
+        tech=tech,
+        corr_db=0.0,
+        a_window=(a_state.clip.end, a_state.clip.end),
+        b_window=(float(b_clip.start), b_source_end),
+        a_bar=float(a.grid.bar_period),
+        b_bar=float(b.grid.bar_period),
+        a_fade_sec=float(len(crossfade_pcm) / sr),
+        ramp_start=replace_from_mix_sec,
+        crossfade_end=crossfade_end,
+    )
+    next_state = DeckRenderState(
+        track=b,
+        path=b_path,
+        clip=b_clip,
+        gain=b_gain,
+        gain_db=b_gain_db,
+        balance=b_balance,
+        audio=b_body_pcm,
+        body_start_sec=b_source_end,
+        body_start_frame=int(round(b_source_end * sr)),
+        mix_body_start_sec=crossfade_end,
+        a_floor=b_source_end,
+        tail_gain=None,
+        mute_outgoing=False,
+        vocal_entry=None,
+    )
+    return HandoffChunk(
+        replace_from_mix_sec=replace_from_mix_sec,
+        replace_from_deck_frame=i_start,
+        ramp_pcm=np.zeros((0, 2), dtype=np.float32),
+        crossfade_pcm=crossfade_pcm,
+        b_body_pcm=b_body_pcm,
+        transition=tr,
+        next_state=next_state,
+    )

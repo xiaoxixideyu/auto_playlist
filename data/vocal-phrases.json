@@ -1,0 +1,908 @@
+{
+  "source": "按录音 PCM SHA-256 绑定，秒数均为源文件坐标。用本地人声分轨、不同上下文的逐词转写与起音波形筛选独立句首。text 仅作辨认提示，转写和时间均待听审。lead、tail 为歌词外可用的淡化余量。 exits 为退出侧句段，end 后的 tail 秒供人声淡出，按当前录音分轨波形与多段转写复核。",
+  "sample_rate": 44100,
+  "recordings": {
+    "89b871c89be7891ea4b45e069405767aa5fa37b528ebb250b03652eb70fdccb5": {
+      "title": "Lil Wayne - Mrs Officer 中英字幕 [OURDEN]",
+      "starts": [
+        {
+          "at": 61.08,
+          "end": 63.06,
+          "lead": 0.1,
+          "text": "I got stopped by a lady cop.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 63.25,
+          "end": 65.96,
+          "lead": 0.1,
+          "text": "She got me thinking I could date a cop.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 126.42,
+          "end": 131.95,
+          "tail": 0.18,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "0313c3667b7f0fd0d389d94c52b30faa92f3370303977e4ae3a0f6c88d44ba6f": {
+      "title": "MadeinTYO - Save Yours (feat. 24HRS) [Official Audio]",
+      "starts": [
+        {
+          "at": 29.09,
+          "end": 32.46,
+          "lead": 0.1,
+          "text": "Uh, you had to save yours, I had to pay for it.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 32.78,
+          "end": 35.61,
+          "lead": 0.085,
+          "text": "What don’t kill you, make you harder, yeah, I’m made for it.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 35.72,
+          "end": 38.39,
+          "lead": 0.07,
+          "text": "Life change when you a father…",
+          "boundary": "sentence"
+        },
+        {
+          "at": 44.5,
+          "end": 46.76,
+          "lead": 0.12,
+          "text": "I was in the studio…",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "ddd44bb88d73381f81ce9b5ac4efd14a1ffb634478b5f0cdb51f72249546c7d1": {
+      "title": "「摇滚明星」rockstar - Post Malone，21 Savage 百万级装备试听【Hi-Res】",
+      "starts": [
+        {
+          "at": 44.36,
+          "end": 48.72,
+          "lead": 0.055,
+          "text": "Close that door, we blowin' smoke. She asked me light a fire like a morn sun.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 50.71,
+          "end": 54.04,
+          "lead": 0.1,
+          "text": "Act a fool on stage, probably leave my show in a car.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 72.09,
+          "end": 75.84,
+          "lead": 0.1,
+          "text": "Now she acting out of pocket, tryna grab up on my pants.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 86.74,
+          "end": 91.34,
+          "lead": 0.1,
+          "text": "I've been fuckin' hoes and poppin' pillies, man, I feel just like a rockstar.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "16f255bb6405988e680eb7023d995a249567f60b03f166e6e7b3e8be68d1fe59": {
+      "title": "A$AP Rocky - Praise The Lord (Da Shine) ft. Skepta (中英字幕)",
+      "starts": [
+        {
+          "at": 43.53,
+          "end": 46.78,
+          "lead": 0.1,
+          "text": "And I'd like to give a shout out to my niggas with a game plan.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 53.27,
+          "end": 55.86,
+          "lead": 0.1,
+          "text": "We can either rain check or we can make plans.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 120.93,
+          "end": 125.2,
+          "lead": 0.1,
+          "text": "It's time to shine, to shine, to shine, to shine, to shine.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 125.29,
+          "end": 128.23,
+          "tail": 0.12,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "087ba6799a6bd5c602eefe3cc233698a01ea8c70bc6fb252d2b3d468c2213ba2": {
+      "title": "【Childish Gambino】 - Redbone (Official Audio)",
+      "starts": [
+        {
+          "at": 187.94,
+          "end": 192.6,
+          "lead": 0.1,
+          "text": "Stay woke, baby's creeping.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 206.44,
+          "end": 211.37,
+          "lead": 0.1,
+          "text": "Don't you close your eyes.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 206.44,
+          "end": 211.37,
+          "lead": 0.1,
+          "text": "Don't you close your eyes.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "02327e3f2de26ed3248cccee3c0f4b8967fb69c6bb99c0eb3d813d6ebe79c909": {
+      "title": "[中英字幕] Tyler, The Creator - See You Again 再见 (ft. Kali Uchis) _当我轻闭双眼时，才能与你相见_",
+      "starts": [
+        {
+          "at": 21.14,
+          "end": 24.04,
+          "lead": 0.041,
+          "text": "You exist behind my eyelids, my eyelids.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 56.73,
+          "end": 62.35,
+          "lead": 0.039,
+          "text": "I said I'm about to go to war, and I don't know if I'm gonna see you again.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "c7c39618715149afab7fb361ad23fab66bb4626c5b83a58049056fbb1c82e72b": {
+      "title": "SICKO MODE -Travis Scott and Drake   But why_",
+      "starts": [
+        {
+          "at": 63.49,
+          "end": 66.18,
+          "lead": 0.1,
+          "text": "Made this here with all the ice on in the booth.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 79.35,
+          "end": 81.77,
+          "lead": 0.1,
+          "text": "Had to hit my old town, the doctor knows.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 79.35,
+          "end": 81.77,
+          "lead": 0.1,
+          "text": "Had to hit my old town, the doctor knows.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ],
+      "exits": [
+        {
+          "at": 144.46,
+          "end": 146.89,
+          "tail": 0.18,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "bd0e3159ce363c16d548fedad85ae39a8e0fddbfc623f8646d53a8d0400be95d": {
+      "title": "「公鸭」God's Plan - Drake 德雷克 百万级装备试听【Hi-Res】",
+      "starts": [
+        {
+          "at": 28.08,
+          "end": 30.6,
+          "lead": 0.1,
+          "text": "Yes, I see the things that they wishing on me.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 41.66,
+          "end": 43.52,
+          "lead": 0.1,
+          "text": "I hold back, sometimes I won't, yeah.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "32ab086c0963350bd3f33e4824f93d0e2188bb11abc09f7fbc9ddb50d1a9a611": {
+      "title": "21 Savage - Bank Account (Official Audio)",
+      "starts": [
+        {
+          "at": 39.02,
+          "end": 42.16,
+          "lead": 0.086,
+          "text": "Draco make you do the chicken head like Chingy.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 89.41,
+          "end": 94.46,
+          "lead": 0.05,
+          "text": "I got one, two, three, four, five, six, seven, eight shooters ready to gun you down.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 150.74,
+          "end": 154.14,
+          "tail": 0.09,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "59865dc5f06fe9edd6fcb31e6bd2ceea17623d44abbe0c38d9063d88c0868396": {
+      "title": "【每日歌曲推荐】Mask Off (Explicit)【Future】",
+      "starts": [
+        {
+          "at": 61.42,
+          "end": 63.64,
+          "lead": 0.1,
+          "text": "Ask about me, I'm gonna bust a move.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 150.08,
+          "end": 154.06,
+          "tail": 0.14,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "5a715238697c06b9ba496abde509607176e8f834fe0f836e1d23471629065706": {
+      "title": "HUMBLE. - Kendrick Lamar",
+      "starts": [
+        {
+          "at": 2.02,
+          "end": 2.96,
+          "lead": 0.1,
+          "text": "Nobody pray for me.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 21.2,
+          "end": 24.14,
+          "lead": 0.044,
+          "text": "Girl, I can buy your ass the world with my paystub.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 83.91,
+          "end": 87.2,
+          "lead": 0.055,
+          "text": "Who that nigga thinking that he fronting on me, man?",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 40.38,
+          "end": 42.97,
+          "lead": 0.1,
+          "text": "If I quit your BM, I'll still rock Mercedes funk.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "0523f8d745b99b236827a1816f924c9ea1610eb7b0bfee86f60a961bbc0009cc": {
+      "title": "Beat Switch ｜ 《Hit&Run 》一定要听到最后！！！",
+      "starts": [
+        {
+          "at": 37.706,
+          "end": 40.62,
+          "lead": 0.026,
+          "text": "I whip it like my grandma, in the shot like Indiana.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 89.34,
+          "end": 92.5,
+          "lead": 0.045,
+          "text": "I know you need a charger cause you're fine too.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 126.68,
+          "end": 130.01,
+          "tail": 0.045,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "90a7f2ed1d6ebfb2e74bf1955b6582de2b80243c3b3f6541f7843822a777409e": {
+      "title": "[中字] 短视频热曲 PlaqueBoyMax爷只认钱 Rakai, Plaqueboymax & BunnaB - Turn Up",
+      "starts": [
+        {
+          "at": 27.43,
+          "end": 29.86,
+          "lead": 0.1,
+          "text": "Yeah, yeah, we bout to turn up.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 30.02,
+          "end": 33.24,
+          "lead": 0.1,
+          "text": "Hit that little Rakai dance, I'm trying to see you turn up.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "bd4c38d9cf4cc0984453ab09329bc4e79ef231bc1c4234783e8125c253a56b9f": {
+      "title": "【中英_R&B】MILLION DOLLAR BABY _ Tommy Richman",
+      "starts": [
+        {
+          "at": 26.77,
+          "end": 30.55,
+          "lead": 0.061,
+          "text": "I ain't never ever said, baby, I do no wrong.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 32.59,
+          "end": 34.05,
+          "lead": 0.1,
+          "text": "I know right from wrong.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "08e2655af3ec8fbbe1422da06d200c87381bc5673c1414b4c6b58cf0d413686d": {
+      "title": "Wanna Kick It",
+      "starts": [
+        {
+          "at": 51.49,
+          "end": 53.65,
+          "lead": 0.052,
+          "text": "I wanna kick it with you.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 76.68,
+          "end": 79.7,
+          "lead": 0.1,
+          "text": "Going against us both, they clearly didn't think it through.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 104.06,
+          "end": 105.58,
+          "lead": 0.1,
+          "text": "Hit rewind and repeat.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "20382ad7a912a5906f9aade6ecdcdb1b65e4d94a77932316062134e90211bc7b": {
+      "title": "两人最好的合作【中字】SZA - Love Galore ft. Travis Scott",
+      "starts": [
+        {
+          "at": 71.91,
+          "end": 75.0,
+          "lead": 0.1,
+          "text": "Why you bother me when you know you don't want me?",
+          "boundary": "sentence"
+        },
+        {
+          "at": 75.03,
+          "end": 78.49,
+          "lead": 0.06,
+          "text": "Why you bother me when you know you got a woman?",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "b6d2dffea8e52a710eba8f4807f4f22ff7585c85b46e83fde420003c8df95aa2": {
+      "title": "Ice Frozen Wrist (Explicit) - Judeo",
+      "starts": [
+        {
+          "at": 26.7,
+          "end": 29.1,
+          "lead": 0.1,
+          "text": "Money talks louder, it don't fit for dope.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "9ff440a56594a8040b53b3f8e3ea07b2ece62d64a66cfda6b08cb0738c17093c": {
+      "title": "Travis Scott-《goosebumps》",
+      "starts": [
+        {
+          "at": 42.9,
+          "end": 44.98,
+          "lead": 0.1,
+          "text": "I get those goosebumps every time.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "744c7f6e5f1cf8706b2f654696e1ece279d0a8e4bd08d0bb903ff26a800b3f6a": {
+      "title": "【欧美嘻哈新歌速递】Migos - Bad and Boujee ft. Lil Uzi Vert（官方MV）",
+      "starts": [
+        {
+          "at": 106.51,
+          "end": 109.88,
+          "lead": 0.062,
+          "text": "Raindrop, drop top, smoking on cooking in the hot box.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 147.61,
+          "end": 149.05,
+          "lead": 0.05,
+          "text": "Don't move too fast, I might shoot you.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 194.34,
+          "end": 196.81,
+          "tail": 0.15,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "f32b89987aecf2306676307ae3efb8f7d20e98fd917dd73ff7b3ed41a8d1f803": {
+      "title": "【Drake】ICEMAN INTO＋What Did I Miss＝？",
+      "starts": [
+        {
+          "at": 46.69,
+          "end": 49.84,
+          "lead": 0.1,
+          "text": "I saw bro in the pop-out with them, but been hit right against his headlines.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 58.39,
+          "end": 60.49,
+          "lead": 0.1,
+          "text": "Y'all been on that type of time for too long.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ],
+      "exits": [
+        {
+          "at": 106.75,
+          "end": 109.87,
+          "tail": 0.08,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "885715394b728eaa7ba6ba55bf19cce51e6ff7b1e2a8a52d199dc6ddd6981a27": {
+      "title": "Cardi B - Bodak Yellow",
+      "starts": [
+        {
+          "at": 48.3,
+          "end": 49.55,
+          "lead": 0.07,
+          "text": "Let's find out and see.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 84.79,
+          "end": 88.9,
+          "lead": 0.036,
+          "text": "I let him get what he want, he buy me Yves Saint Laurent, and a new whip.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 168.58,
+          "end": 171.52,
+          "tail": 0.11,
+          "boundary": "sentence"
+        },
+        {
+          "at": 171.72,
+          "end": 174.47,
+          "tail": 0.07,
+          "boundary": "sentence"
+        },
+        {
+          "at": 174.56,
+          "end": 176.28,
+          "tail": 0.15,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "eb1d823051f57c6305284c57cc9eb6d337d5118e065ac2d44c031579ad4ef362": {
+      "title": "Joey Bada$$ - Devastated 中英字幕 [OURDEN]",
+      "starts": [
+        {
+          "at": 95.09,
+          "end": 97.88,
+          "lead": 0.072,
+          "text": "Now we're on our way to greatness.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 102.21,
+          "end": 104.85,
+          "lead": 0.08,
+          "text": "I used to feel so devastated.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 101.97,
+          "end": 104.84,
+          "lead": 0.1,
+          "text": "I used to feel so devastated.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "2d3cd6283ab0394fb76119f10be6a80fd55ee8359c3f6c970de12ec500e0a1a0": {
+      "title": "【欧美嘻哈新歌速递】Lil Baby & Drake – Yes Indeed（官方音频）",
+      "starts": [
+        {
+          "at": 16.74,
+          "end": 18.53,
+          "lead": 0.1,
+          "text": "Booked for three years, man, you can't even book me.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "d43d52c131330fe1777f67b1812bff4d5a94136326e2b806dd2c96881a643b2d": {
+      "title": "Young Thug - Hot ft. Gunna & Travis Scott (Remix)",
+      "starts": [
+        {
+          "at": 21.69,
+          "end": 23.56,
+          "lead": 0.064,
+          "text": "Everything litty, I love when it's hot.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 72.24,
+          "end": 74.96,
+          "lead": 0.1,
+          "text": "It's lit! Everything litty, I love when it's hot.",
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "511e102ba09174cd4aa4dc69d05a478d3db7033d7d0867c469684f846d2ee92e": {
+      "title": "【日推歌单】｜“在海边沐浴阳光听歌”《Passionfruit》Drake",
+      "starts": [
+        {
+          "at": 78.11,
+          "end": 80.86,
+          "lead": 0.1,
+          "text": "Seein' you got ritualistic.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 93.21,
+          "end": 97.91,
+          "lead": 0.1,
+          "text": "Tension between us just like picket fences.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 116.79,
+          "end": 120.63,
+          "lead": 0.1,
+          "text": "Passing up on my old ways, I can't blame you now.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "bacdef822947341965ed73c6db187a42c6d40ac560b14e818fb7f9e37d72d308": {
+      "title": "Anderson .Paak - TINTS ft. Kendrick Lamar (Official Lyric Video)",
+      "starts": [
+        {
+          "at": 57.65,
+          "end": 61.67,
+          "lead": 0.1,
+          "text": "I need tints, windows tint, I need my windows tint.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 110.62,
+          "end": 112.95,
+          "lead": 0.025,
+          "text": "I need tints so I can look at the snakes and posers.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 191.96,
+          "end": 194.33,
+          "tail": 0.16,
+          "boundary": "sentence"
+        },
+        {
+          "at": 194.84,
+          "end": 197.46,
+          "tail": 0.18,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "1a40d25ab8ef3e79276ab901e89117111da21dbd0fc574a34e97bccd1911cb96": {
+      "title": "Kanye West、Ty Dolla $ign、Post Malone - Fade",
+      "starts": [
+        {
+          "at": 29.27,
+          "end": 30.4,
+          "lead": 0.1,
+          "text": "I feel it.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 36.17,
+          "end": 37.65,
+          "lead": 0.12,
+          "text": "Your love is fading.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 36.15,
+          "end": 39.36,
+          "lead": 0.1,
+          "text": "Your love is fading, I feel it.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "2ffe5d504de0d65bfc93d06361ccef46c9cd7dc3d7fe44c85b8ec45836b84ffe": {
+      "title": "【歌曲分享】The Weekend (Funk Wav Remix)（带翻译） -SZA_Calvin Harris",
+      "starts": [
+        {
+          "at": 25.69,
+          "end": 28.41,
+          "lead": 0.1,
+          "text": "Like, is you coming home, is you out with her?",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 120.43,
+          "end": 125.34,
+          "lead": 0.1,
+          "text": "My man is my man, is your man, heard that's her man too.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "2d48a038ac81458a674b9c5a5172b4a3fce3345e983c189cf013df4352421600": {
+      "title": "No Role Modelz歌词翻译及注解（非MV）",
+      "starts": [
+        {
+          "at": 57.94,
+          "end": 61.97,
+          "lead": 0.04,
+          "text": "No role models and I’m here right now…",
+          "boundary": "sentence"
+        },
+        {
+          "at": 62.06,
+          "end": 64.79,
+          "lead": 0.08,
+          "text": "Searching through my memory…",
+          "boundary": "sentence"
+        },
+        {
+          "at": 101.36,
+          "end": 103.36,
+          "lead": 0.047,
+          "text": "Lame niggas can't tell the difference.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 137.39,
+          "end": 139.4,
+          "lead": 0.046,
+          "text": "You think if I didn't rap she would flirt back?",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 189.76,
+          "end": 191.98,
+          "tail": 0.12,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "07e89b88d53d843275fdafe51953de38f615a39f4384069ed42ae3e8d3764a73": {
+      "title": "R&B丨SOUL 节奏布鲁斯深入灵魂 令人陶醉【ONLY ONE - MIKNNA & Satica】",
+      "starts": [
+        {
+          "at": 31.16,
+          "end": 32.17,
+          "lead": 0.1,
+          "text": "I love how you protect it.",
+          "boundary": "sentence"
+        }
+      ],
+      "previews": [
+        {
+          "at": 84.69,
+          "end": 89.33,
+          "lead": 0.1,
+          "text": "Wanna be, wanna be, wanna be only one.",
+          "boundary": "sentence",
+          "tail": 0.1
+        }
+      ]
+    },
+    "f00fa0fa589baad84611dacec805c671009eebd0a7b51a50f7cfe20edb296a36": {
+      "title": "“山高路远，来日方长.”Luh Kel-Pull Up（explicit）",
+      "starts": [
+        {
+          "at": 19.5,
+          "end": 21.64,
+          "lead": 0.1,
+          "text": "I pull up to your crib every time I miss you.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 86.0,
+          "end": 91.16,
+          "tail": 0.16,
+          "boundary": "sentence"
+        },
+        {
+          "at": 91.45,
+          "end": 95.98,
+          "tail": 0.2,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "a980d808c78480eb18f9c89f6573e8604e414435d6ce6d3e815ca6c111b5df1a": {
+      "title": "【经典回顾】Nice For What - Drake",
+      "starts": [
+        {
+          "at": 34.36,
+          "end": 36.62,
+          "lead": 0.07,
+          "text": "Everybody get your motherfuckin' roll on.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 110.46,
+          "end": 112.965,
+          "tail": 0.065,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "388ac5bd77b80c2819718fdab021750cb1de2ecf49f81301d4bb3164408eafcc": {
+      "title": "百万级豪华装备试听《Starboy+Stargirl Interlude》- The Weeknd_Lana Del Rey_Daft Punk【Hi-Res】",
+      "starts": [
+        {
+          "at": 54.85,
+          "end": 56.78,
+          "lead": 0.058,
+          "text": "Switch on my cup, I'd kill any pain.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 66.0,
+          "end": 67.77,
+          "lead": 0.048,
+          "text": "I'm a motherfuckin' starboy.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 189.46,
+          "end": 191.55,
+          "tail": 0.15,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "b457906ae90fc6c23947d5e09e81ebefe22ece2f26785016ad48e1835a0b15ae": {
+      "title": "「鸭鸭爆单」In My Feelings - Drake 德雷克",
+      "starts": [
+        {
+          "at": 117.19,
+          "end": 120.5,
+          "lead": 0.032,
+          "text": "Kiki, do you love me? Are you riding?",
+          "boundary": "sentence"
+        },
+        {
+          "at": 120.78,
+          "end": 123.22,
+          "lead": 0.08,
+          "text": "Say you’ll never ever leave from beside me.",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 155.12,
+          "end": 159.23,
+          "tail": 0.16,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "a01f2044e8cfc229d99a67874bd5fd15eea201ff2a29e222e66a947de42cdee0": {
+      "title": "Frank Ocean - Nights",
+      "starts": [
+        {
+          "at": 223.79,
+          "end": 225.25,
+          "lead": 0.1,
+          "text": "Every day patches the night up.",
+          "boundary": "sentence"
+        },
+        {
+          "at": 225.52,
+          "end": 227.17,
+          "lead": 0.1,
+          "text": "Oh my God, you should match it.",
+          "boundary": "sentence"
+        }
+      ]
+    }
+  }
+}

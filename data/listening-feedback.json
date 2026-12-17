@@ -1,0 +1,990 @@
+{
+  "sessions": [
+    {
+      "baseline": "playlist_v59_phase1",
+      "date": "2026-12-11",
+      "observations": [
+        {
+          "transition": 10,
+          "from": "【每日歌曲推荐】Mask Off (Explicit)【Future】",
+          "to": "HUMBLE. - Kendrick Lamar",
+          "comment": "接的声音有点突然变大，有点突兀吓人",
+          "issues": [
+            "entry_level"
+          ]
+        },
+        {
+          "transition": 17,
+          "from": "Ice Frozen Wrist (Explicit) - Judeo",
+          "to": "Travis Scott-《goosebumps》",
+          "comment": "有点突兀，感觉前一段有半句卡住没说完，听感有点难受",
+          "issues": [
+            "unfinished_phrase"
+          ]
+        },
+        {
+          "transition": 22,
+          "from": "Joey Bada$$ - Devastated 中英字幕 [OURDEN]",
+          "to": "【欧美嘻哈新歌速递】Lil Baby & Drake – Yes Indeed（官方音频）",
+          "comment": "这是两首歌拼在一起吗，感觉人声接得有点急，有点像前一首的人声还没完，后一首的人声已经接上了，鼓点还在爽点缺一点点留白",
+          "issues": [
+            "unfinished_phrase",
+            "needs_instrumental_space"
+          ]
+        },
+        {
+          "transition": 25,
+          "from": "Young Thug - Hot ft. Gunna & Travis Scott (Remix)",
+          "to": "Anderson .Paak - TINTS ft. Kendrick Lamar (Official Lyric Video)",
+          "comment": "感觉两首歌不搭，不管是before还是after",
+          "issues": [
+            "pair_mismatch"
+          ]
+        }
+      ]
+    },
+    {
+      "baseline": "playlist_v60_feedback",
+      "date": "2026-12-11",
+      "observations": [
+        {
+          "transition": 17,
+          "from": "Ice Frozen Wrist (Explicit) - Judeo",
+          "to": "Travis Scott-《goosebumps》",
+          "comment": "是有留白了，但感觉人声接得还是很硬",
+          "issues": [
+            "hard_vocal_entry"
+          ]
+        },
+        {
+          "transition": 22,
+          "from": "Joey Bada$$ - Devastated 中英字幕 [OURDEN]",
+          "to": "【欧美嘻哈新歌速递】Lil Baby & Drake – Yes Indeed（官方音频）",
+          "comment": "完美，我就想要这种感觉",
+          "issues": [],
+          "verdict": "accepted",
+          "render_recipe": {
+            "plan": {
+              "t_exit": 150.8,
+              "a_bar": 1.9400000000000261,
+              "b_start": 16.22,
+              "b_bar": 4.0,
+              "ramp_at": 135.16,
+              "bpm_from": 123.076923076922,
+              "bpm_to": 60.0,
+              "ratio": 0.9750000000000085,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.6989247311827957,
+              "b_pct": 0.5,
+              "a_db": -10.73626832112052,
+              "b_db": -13.258408319813,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 15.600000000000136,
+              "a_vocal_end_sec": 0.38461538461538125,
+              "b_delay_sec": 4.0,
+              "entry_trim_db": -0.0
+            },
+            "a_clip": [
+              91.98,
+              197.6
+            ],
+            "b_clip": [
+              4.26,
+              132.24
+            ]
+          }
+        },
+        {
+          "transition": 24,
+          "from": "Young Thug - Hot ft. Gunna & Travis Scott (Remix)",
+          "to": "【日推歌单】｜“在海边沐浴阳光听歌”《Passionfruit》Drake",
+          "comment": "hot接passionfruit挺不错的",
+          "issues": [],
+          "verdict": "accepted",
+          "render_recipe": {
+            "plan": {
+              "t_exit": 133.06,
+              "a_bar": 2.1400000000000006,
+              "b_start": 78.26,
+              "b_bar": 2.1400000000000006,
+              "ramp_at": 115.92,
+              "bpm_from": 112.14953271028034,
+              "bpm_to": 112.14953271028034,
+              "ratio": 1.0,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.7068965517241379,
+              "b_pct": 0.7572463768115942,
+              "a_db": -13.07562194792352,
+              "b_db": -12.094641956479233,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 8.560000000000002,
+              "a_vocal_end_sec": 0.9650000000000034,
+              "b_delay_sec": 2.1400000000000006,
+              "entry_trim_db": -0.02262304175970442
+            },
+            "a_clip": [
+              15.3,
+              173.75
+            ],
+            "b_clip": [
+              71.84,
+              230.4
+            ]
+          }
+        },
+        {
+          "transition": 25,
+          "from": "【日推歌单】｜“在海边沐浴阳光听歌”《Passionfruit》Drake",
+          "to": "Anderson .Paak - TINTS ft. Kendrick Lamar (Official Lyric Video)",
+          "comment": "后面接TINTS听感不知道为什么还是不舒服，感觉有点乱糟糟的，听起来有点烦",
+          "issues": [
+            "cluttered_transition"
+          ]
+        }
+      ]
+    },
+    {
+      "baseline": "playlist_v61_feedback",
+      "date": "2026-12-11",
+      "observations": [
+        {
+          "transition": 17,
+          "from": "Ice Frozen Wrist (Explicit) - Judeo",
+          "to": "Travis Scott-《goosebumps》",
+          "comment": "两处都满意",
+          "comment_scope": "v61 的 #17 和 Passionfruit → TINTS",
+          "issues": [],
+          "verdict": "accepted",
+          "render_recipe": {
+            "plan": {
+              "t_exit": 103.14,
+              "a_bar": 3.559999999999988,
+              "b_start": 44.56,
+              "b_bar": 3.6999999999999957,
+              "ramp_at": 74.7,
+              "bpm_from": 67.41573033707888,
+              "bpm_to": 64.86486486486494,
+              "ratio": 0.96216216216216,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.5394736842105263,
+              "b_pct": 0.6461538461538462,
+              "a_db": -13.989347672622205,
+              "b_db": -9.127476826370405,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 14.239999999999952,
+              "a_vocal_end_sec": 0.0,
+              "b_delay_sec": 3.6999999999999957,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 1.7600000000000051,
+              "instrumental_handoff": false
+            },
+            "a_clip": [
+              17.82,
+              138.66
+            ],
+            "b_clip": [
+              44.56,
+              199.64
+            ]
+          }
+        },
+        {
+          "transition": 25,
+          "from": "【日推歌单】｜“在海边沐浴阳光听歌”《Passionfruit》Drake",
+          "to": "Anderson .Paak - TINTS ft. Kendrick Lamar (Official Lyric Video)",
+          "comment": "两处都满意",
+          "comment_scope": "v61 的 #17 和 Passionfruit → TINTS",
+          "issues": [],
+          "verdict": "accepted",
+          "render_recipe": {
+            "plan": {
+              "t_exit": 206.84,
+              "a_bar": 2.1399999999999864,
+              "b_start": 58.32,
+              "b_bar": 2.200000000000003,
+              "ramp_at": 189.7,
+              "bpm_from": 112.1495327102796,
+              "bpm_to": 109.09090909090895,
+              "ratio": 0.9727272727272782,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.6159420289855072,
+              "b_pct": 0.7245762711864407,
+              "a_db": -12.234019256490965,
+              "b_db": -13.484056397709805,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 8.56000000000006,
+              "a_vocal_end_sec": 0.0,
+              "b_delay_sec": 2.200000000000003,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 0.7700000000000031,
+              "instrumental_handoff": true
+            },
+            "a_clip": [
+              71.84,
+              230.4
+            ],
+            "b_clip": [
+              58.32,
+              216.86
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "playlist_v62_phase2",
+      "date": "2026-12-11",
+      "observations": [
+        {
+          "transition": 1,
+          "from": "Lil Wayne - Mrs Officer 中英字幕 [OURDEN]",
+          "to": "MadeinTYO - Save Yours (feat. 24HRS) [Official Audio]",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 3,
+          "from": "「摇滚明星」rockstar - Post Malone，21 Savage 百万级装备试听【Hi-Res】",
+          "to": "A$AP Rocky - Praise The Lord (Da Shine) ft. Skepta (中英字幕)",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 8,
+          "from": "「公鸭」God's Plan - Drake 德雷克 百万级装备试听【Hi-Res】",
+          "to": "21 Savage - Bank Account (Official Audio)",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 11,
+          "from": "HUMBLE. - Kendrick Lamar",
+          "to": "Beat Switch ｜ 《Hit&Run 》一定要听到最后！！！",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 14,
+          "from": "【中英_R&B】MILLION DOLLAR BABY _ Tommy Richman",
+          "to": "Wanna Kick It",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 19,
+          "from": "【欧美嘻哈新歌速递】Migos - Bad and Boujee ft. Lil Uzi Vert（官方MV）",
+          "to": "【Drake】ICEMAN INTO＋What Did I Miss＝？",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 20,
+          "from": "【Drake】ICEMAN INTO＋What Did I Miss＝？",
+          "to": "Cardi B - Bodak Yellow",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        },
+        {
+          "transition": 34,
+          "from": "「鸭鸭爆单」In My Feelings - Drake 德雷克",
+          "to": "Frank Ocean - Nights",
+          "comment": "你让我试听的那些改动都挺好的",
+          "comment_scope": "Phase 2 试听页的8组改动",
+          "issues": [],
+          "verdict": "accepted"
+        }
+      ]
+    },
+    {
+      "baseline": "v66_review/same_timeline",
+      "date": "2026-12-15",
+      "duration": 3594.184580498866,
+      "cue_sha256": "1368ad2d18e2e372381e3048614d550b118fd52fba531fb4e10d298ddd8bdf23",
+      "comment": "比起DJ歌单，我更想要的感觉更准确来说是Mix，例如6:15、14:20、20:15、23:30、24:45、26:43、27:58、29:19、30:39、38:00这些地方附近就Mix得很好，衔接得很自然",
+      "version_confirmation": "59:54 左右，原时间轴版",
+      "observations": [
+        {
+          "transition": 3,
+          "listener_time": "6:15",
+          "from": "「摇滚明星」rockstar - Post Malone，21 Savage 百万级装备试听【Hi-Res】",
+          "to": "A$AP Rocky - Praise The Lord (Da Shine) ft. Skepta (中英字幕)",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 372.4768934240363,
+          "rhythm_at": 381.4768934240363,
+          "first_word": 378.10689342403634,
+          "phrase_end": 381.35689342403634,
+          "crossfade_end": 384.4768934240363,
+          "render_recipe": {
+            "a_clip": [
+              42.5,
+              198.5
+            ],
+            "b_clip": [
+              43.9,
+              199.9
+            ],
+            "pcm_sha256": [
+              "ddd44bb88d73381f81ce9b5ac4efd14a1ffb634478b5f0cdb51f72249546c7d1",
+              "16f255bb6405988e680eb7023d995a249567f60b03f166e6e7b3e8be68d1fe59"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 177.5,
+              "a_bar": 3.0,
+              "b_start": 43.9,
+              "b_bar": 3.0,
+              "ramp_at": 153.5,
+              "bpm_from": 80.0,
+              "bpm_to": 80.0,
+              "ratio": 1.0,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.45714285714285713,
+              "b_pct": 0.625,
+              "a_db": -10.30733589377997,
+              "b_db": -13.544840709287044,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "absent",
+              "a_fade_sec": 12.0,
+              "a_vocal_end_sec": 3.7249999999999943,
+              "b_delay_sec": 6.0,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 0.46999999999999886,
+              "b_vocal_start_sec": 5.530000000000001,
+              "hybrid_low": true,
+              "harm_compat": null,
+              "melody_span": 1.0,
+              "melody_carve_db": 0.0
+            }
+          }
+        },
+        {
+          "transition": 8,
+          "listener_time": "14:20",
+          "from": "「公鸭」God's Plan - Drake 德雷克 百万级装备试听【Hi-Res】",
+          "to": "21 Savage - Bank Account (Official Audio)",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 855.7822448979592,
+          "rhythm_at": 862.1822448979592,
+          "first_word": 859.3022448979592,
+          "phrase_end": 862.4422448979592,
+          "crossfade_end": 868.5822448979592,
+          "render_recipe": {
+            "a_clip": [
+              18.76,
+              174.2
+            ],
+            "b_clip": [
+              19.5,
+              179.5
+            ],
+            "pcm_sha256": [
+              "bd0e3159ce363c16d548fedad85ae39a8e0fddbfc623f8646d53a8d0400be95d",
+              "32ab086c0963350bd3f33e4824f93d0e2188bb11abc09f7fbc9ddb50d1a9a611"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 158.68,
+              "a_bar": 3.0999999999999943,
+              "b_start": 38.7,
+              "b_bar": 3.200000000000003,
+              "ramp_at": 133.78,
+              "bpm_from": 77.17041800643088,
+              "bpm_to": 74.99999999999993,
+              "ratio": 0.9718749999999989,
+              "bars": 8,
+              "fade": 4,
+              "tech": "bass_swap",
+              "a_pct": 0.45161290322580644,
+              "b_pct": 0.17424242424242425,
+              "a_db": -20.905807033838485,
+              "b_db": -17.9697676204318,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 12.439999999999998,
+              "a_vocal_end_sec": 0.0,
+              "b_delay_sec": 3.200000000000003,
+              "entry_trim_db": -4.0,
+              "b_vocal_pickup_sec": 0.0,
+              "b_vocal_start_sec": 3.4340000000000046,
+              "hybrid_low": true,
+              "harm_compat": 0.572149660562375,
+              "melody_span": 1.0,
+              "melody_carve_db": 0.0
+            }
+          }
+        },
+        {
+          "transition": 11,
+          "listener_time": "20:15",
+          "from": "HUMBLE. - Kendrick Lamar",
+          "to": "Beat Switch ｜ 《Hit&Run 》一定要听到最后！！！",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1208.078231292517,
+          "rhythm_at": 1214.7982312925171,
+          "first_word": 1216.0042312925168,
+          "phrase_end": 1218.9182312925168,
+          "crossfade_end": 1221.518231292517,
+          "render_recipe": {
+            "a_clip": [
+              1.22,
+              158.02
+            ],
+            "b_clip": [
+              33.14,
+              187.56
+            ],
+            "pcm_sha256": [
+              "5a715238697c06b9ba496abde509607176e8f834fe0f836e1d23471629065706",
+              "0523f8d745b99b236827a1816f924c9ea1610eb7b0bfee86f60a961bbc0009cc"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 134.0,
+              "a_bar": 1.6000000000000085,
+              "b_start": 33.14,
+              "b_bar": 3.3599999999999994,
+              "ramp_at": 121.2,
+              "bpm_from": 150.00000000000054,
+              "bpm_to": 71.42857142857144,
+              "ratio": 0.9523809523809492,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.5154639175257731,
+              "b_pct": 0.4605263157894737,
+              "a_db": -9.581227220615958,
+              "b_db": -9.748927412239887,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 12.799999999999955,
+              "a_vocal_end_sec": 0.6562500000000022,
+              "b_delay_sec": 3.3599999999999994,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 0.0,
+              "b_vocal_start_sec": 7.899999999999999,
+              "hybrid_low": true,
+              "harm_compat": 0.24674530575873538,
+              "melody_span": 0.3,
+              "melody_carve_db": 2.0
+            }
+          }
+        },
+        {
+          "transition": 13,
+          "listener_time": "23:30",
+          "from": "[中字] 短视频热曲 PlaqueBoyMax爷只认钱 Rakai, Plaqueboymax & BunnaB - Turn Up",
+          "to": "【中英_R&B】MILLION DOLLAR BABY _ Tommy Richman",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1412.2360770975056,
+          "rhythm_at": 1419.1960770975056,
+          "first_word": 1424.8260770975055,
+          "phrase_end": 1428.6060770975055,
+          "crossfade_end": 1426.1560770975057,
+          "render_recipe": {
+            "a_clip": [
+              13.8,
+              150.94
+            ],
+            "b_clip": [
+              0.26,
+              139.4
+            ],
+            "pcm_sha256": [
+              "90a7f2ed1d6ebfb2e74bf1955b6582de2b80243c3b3f6541f7843822a777409e",
+              "bd4c38d9cf4cc0984453ab09329bc4e79ef231bc1c4234783e8125c253a56b9f"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 123.52,
+              "a_bar": 3.430000000000007,
+              "b_start": 14.18,
+              "b_bar": 3.4800000000000004,
+              "ramp_at": 96.1,
+              "bpm_from": 69.97084548104942,
+              "bpm_to": 68.9655172413793,
+              "ratio": 0.9856321839080479,
+              "bars": 8,
+              "fade": 4,
+              "tech": "blend",
+              "a_pct": 0.4186046511627907,
+              "b_pct": 0.6046511627906976,
+              "a_db": -7.959439703017313,
+              "b_db": -9.404474866544279,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "absent",
+              "a_fade_sec": 13.720000000000027,
+              "b_vocal_start_sec": 12.529,
+              "b_vocal_pickup_sec": 0.0,
+              "entry_trim_db": -0.0,
+              "hybrid_low": false,
+              "harm_compat": 0.557175831381647,
+              "melody_span": 1.0,
+              "melody_carve_db": 0.0
+            }
+          }
+        },
+        {
+          "transition": 14,
+          "listener_time": "24:45",
+          "from": "【中英_R&B】MILLION DOLLAR BABY _ Tommy Richman",
+          "to": "Wanna Kick It",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1481.7960770975058,
+          "rhythm_at": 1492.2360770975058,
+          "first_word": 1485.2560770975058,
+          "phrase_end": 1488.2760770975058,
+          "crossfade_end": 1495.7160770975056,
+          "render_recipe": {
+            "a_clip": [
+              0.26,
+              139.4
+            ],
+            "b_clip": [
+              66.26,
+              219.32
+            ],
+            "pcm_sha256": [
+              "bd4c38d9cf4cc0984453ab09329bc4e79ef231bc1c4234783e8125c253a56b9f",
+              "08e2655af3ec8fbbe1422da06d200c87381bc5673c1414b4c6b58cf0d413686d"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 83.74,
+              "a_bar": 3.480000000000004,
+              "b_start": 80.18,
+              "b_bar": 3.480000000000004,
+              "ramp_at": 55.92,
+              "bpm_from": 68.96551724137923,
+              "bpm_to": 68.96551724137923,
+              "ratio": 1.0,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_echo_out",
+              "a_pct": 0.47674418604651164,
+              "b_pct": 0.4016393442622951,
+              "a_db": -9.699901665684841,
+              "b_db": -17.568051284074407,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "absent",
+              "a_fade_sec": 13.920000000000016,
+              "a_vocal_end_sec": 1.740000000000002,
+              "b_delay_sec": 6.960000000000008,
+              "entry_trim_db": -0.38147386365409375,
+              "vocal_effect": "echo",
+              "echo_tail_sec": 1.740000000000002,
+              "b_vocal_pickup_sec": 3.5999999999999943,
+              "b_vocal_start_sec": 3.3600000000000136,
+              "hybrid_low": true,
+              "harm_compat": 0.25122360695550827,
+              "melody_span": 0.3,
+              "melody_carve_db": 2.0
+            }
+          }
+        },
+        {
+          "transition": 15,
+          "listener_time": "26:43",
+          "from": "Wanna Kick It",
+          "to": "两人最好的合作【中字】SZA - Love Galore ft. Travis Scott",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1607.3542176870749,
+          "rhythm_at": 1614.4742063492065,
+          "first_word": 1621.564217687075,
+          "phrase_end": 1624.6542176870748,
+          "crossfade_end": 1621.594195011338,
+          "render_recipe": {
+            "a_clip": [
+              66.26,
+              219.32
+            ],
+            "b_clip": [
+              29.28,
+              185.7
+            ],
+            "pcm_sha256": [
+              "08e2655af3ec8fbbe1422da06d200c87381bc5673c1414b4c6b58cf0d413686d",
+              "20382ad7a912a5906f9aade6ecdcdb1b65e4d94a77932316062134e90211bc7b"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 198.46,
+              "a_bar": 3.4799999999999898,
+              "b_start": 61.26,
+              "b_bar": 3.559999999999995,
+              "ramp_at": 170.62,
+              "bpm_from": 68.96551724137952,
+              "bpm_to": 67.41573033707874,
+              "ratio": 0.9775280898876388,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.7950819672131147,
+              "b_pct": 0.4444444444444444,
+              "a_db": -15.93673341246497,
+              "b_db": -15.55478868690988,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "absent",
+              "a_fade_sec": 13.919999999999959,
+              "a_vocal_end_sec": 2.061321839080449,
+              "b_delay_sec": 3.559999999999995,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 0.0,
+              "b_vocal_start_sec": 14.11,
+              "hybrid_low": true,
+              "harm_compat": 0.5898170255892998,
+              "melody_span": 1.0,
+              "melody_carve_db": 0.0
+            }
+          }
+        },
+        {
+          "transition": 16,
+          "listener_time": "27:58",
+          "from": "两人最好的合作【中字】SZA - Love Galore ft. Travis Scott",
+          "to": "Ice Frozen Wrist (Explicit) - Judeo",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1678.4741950113378,
+          "rhythm_at": 1685.5941836734694,
+          "first_word": 1680.2541950113377,
+          "phrase_end": 1682.6541950113376,
+          "crossfade_end": 1692.714172335601,
+          "render_recipe": {
+            "a_clip": [
+              29.28,
+              185.7
+            ],
+            "b_clip": [
+              17.82,
+              138.66
+            ],
+            "pcm_sha256": [
+              "20382ad7a912a5906f9aade6ecdcdb1b65e4d94a77932316062134e90211bc7b",
+              "b6d2dffea8e52a710eba8f4807f4f22ff7585c85b46e83fde420003c8df95aa2"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 128.82,
+              "a_bar": 3.5600000000000023,
+              "b_start": 28.48,
+              "b_bar": 3.5599999999999987,
+              "ramp_at": 100.38,
+              "bpm_from": 67.41573033707861,
+              "bpm_to": 67.41573033707867,
+              "ratio": 1.0000000000000009,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.8253968253968254,
+              "b_pct": 0.4342105263157895,
+              "a_db": -14.673831922795323,
+              "b_db": -14.356905964789245,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 14.240000000000007,
+              "a_vocal_end_sec": 0.0,
+              "b_delay_sec": 3.5599999999999987,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 1.8800000000000026,
+              "b_vocal_start_sec": 1.6799999999999962,
+              "hybrid_low": true,
+              "harm_compat": 0.5173805925396973,
+              "melody_span": 0.3,
+              "melody_carve_db": 2.0
+            }
+          }
+        },
+        {
+          "transition": 17,
+          "listener_time": "29:19",
+          "from": "Ice Frozen Wrist (Explicit) - Judeo",
+          "to": "Travis Scott-《goosebumps》",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1757.2478458049886,
+          "rhythm_at": 1764.6478344671202,
+          "first_word": 1759.2878458049888,
+          "phrase_end": 1761.3678458049887,
+          "crossfade_end": 1772.0478231292518,
+          "render_recipe": {
+            "a_clip": [
+              17.82,
+              138.66
+            ],
+            "b_clip": [
+              44.56,
+              199.64
+            ],
+            "pcm_sha256": [
+              "b6d2dffea8e52a710eba8f4807f4f22ff7585c85b46e83fde420003c8df95aa2",
+              "9ff440a56594a8040b53b3f8e3ea07b2ece62d64a66cfda6b08cb0738c17093c"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 103.14,
+              "a_bar": 3.559999999999988,
+              "b_start": 44.56,
+              "b_bar": 3.6999999999999957,
+              "ramp_at": 74.7,
+              "bpm_from": 67.41573033707888,
+              "bpm_to": 64.86486486486494,
+              "ratio": 0.96216216216216,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.5394736842105263,
+              "b_pct": 0.6461538461538462,
+              "a_db": -13.989347672622205,
+              "b_db": -9.127476826370405,
+              "a_tail_phase": "sustained",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 14.239999999999952,
+              "a_vocal_end_sec": 0.0,
+              "b_delay_sec": 3.6999999999999957,
+              "entry_trim_db": -0.0,
+              "b_vocal_pickup_sec": 1.7600000000000051,
+              "instrumental_handoff": false,
+              "b_vocal_start_sec": 1.9399999999999906
+            }
+          }
+        },
+        {
+          "transition": 18,
+          "listener_time": "30:39",
+          "from": "Travis Scott-《goosebumps》",
+          "to": "【欧美嘻哈新歌速递】Migos - Bad and Boujee ft. Lil Uzi Vert（官方MV）",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 1835.1054195011338,
+          "rhythm_at": 1842.6654195011338,
+          "first_word": 1839.295419501134,
+          "phrase_end": 1842.6654195011338,
+          "crossfade_end": 1850.2254195011337,
+          "render_recipe": {
+            "a_clip": [
+              44.56,
+              199.64
+            ],
+            "b_clip": [
+              106.1,
+              264.84
+            ],
+            "pcm_sha256": [
+              "9ff440a56594a8040b53b3f8e3ea07b2ece62d64a66cfda6b08cb0738c17093c",
+              "744c7f6e5f1cf8706b2f654696e1ece279d0a8e4bd08d0bb903ff26a800b3f6a"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 118.4,
+              "a_bar": 3.6899999999999977,
+              "b_start": 106.1,
+              "b_bar": 3.780000000000001,
+              "ramp_at": 88.86,
+              "bpm_from": 64.86486486486507,
+              "bpm_to": 63.49206349206347,
+              "ratio": 0.9788359788359755,
+              "bars": 8,
+              "fade": 4,
+              "tech": "vocal_handoff",
+              "a_pct": 0.9153846153846155,
+              "b_pct": 0.4011627906976744,
+              "a_db": -8.525678893391675,
+              "b_db": -9.168059294707783,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 14.799999999999955,
+              "a_vocal_end_sec": 0.0,
+              "b_delay_sec": 3.780000000000001,
+              "entry_trim_db": -0.0,
+              "b_vocal_start_sec": 4.128000000000014,
+              "b_vocal_pickup_sec": 0.0,
+              "hybrid_low": true,
+              "harm_compat": 0.36772047144193803,
+              "melody_span": 0.3,
+              "melody_carve_db": 2.0
+            }
+          }
+        },
+        {
+          "transition": 23,
+          "listener_time": "38:00",
+          "from": "【欧美嘻哈新歌速递】Lil Baby & Drake – Yes Indeed（官方音频）",
+          "to": "Young Thug - Hot ft. Gunna & Travis Scott (Remix)",
+          "issues": [],
+          "verdict": "accepted",
+          "at": 2289.7479591836736,
+          "rhythm_at": 2290.817959183674,
+          "first_word": 2289.717959183674,
+          "phrase_end": 2291.587959183674,
+          "crossfade_end": 2294.0279591836734,
+          "render_recipe": {
+            "a_clip": [
+              4.26,
+              132.24
+            ],
+            "b_clip": [
+              15.3,
+              173.75
+            ],
+            "pcm_sha256": [
+              "2d3cd6283ab0394fb76119f10be6a80fd55ee8359c3f6c970de12ec500e0a1a0",
+              "d43d52c131330fe1777f67b1812bff4d5a94136326e2b806dd2c96881a643b2d"
+            ],
+            "tempo_mode": "continuous",
+            "plan": {
+              "t_exit": 120.24,
+              "a_bar": 4.0,
+              "b_start": 21.72,
+              "b_bar": 2.1400000000000006,
+              "ramp_at": 88.24,
+              "bpm_from": 60.0,
+              "bpm_to": 112.14953271028034,
+              "ratio": 0.9345794392523362,
+              "bars": 8,
+              "fade": 2,
+              "tech": "phrase_drop",
+              "a_pct": 0.5294117647058824,
+              "b_pct": 0.6609195402298851,
+              "a_db": -10.012966703859849,
+              "b_db": -13.250293457306364,
+              "a_tail_phase": "absent",
+              "b_onset_phase": "sustained",
+              "a_fade_sec": 4.0,
+              "b_vocal_start_sec": -0.09399999999999764,
+              "b_vocal_pickup_sec": 0.0,
+              "hybrid_low": false,
+              "harm_compat": null,
+              "melody_span": 1.0,
+              "melody_carve_db": 0.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "playlist_v67",
+      "date": "2026-12-15",
+      "duration": 3594.184580498866,
+      "cue_sha256": "a31e210174c8631e5449c7d4922dfd7766a0be230690c63122f60b4f637c65ff",
+      "observations": [
+        {
+          "transition": 25,
+          "reported_at": "42:00",
+          "at": 2532.046530612245,
+          "from": "【日推歌单】｜“在海边沐浴阳光听歌”《Passionfruit》Drake",
+          "to": "Anderson .Paak - TINTS ft. Kendrick Lamar (Official Lyric Video)",
+          "comment": "42:00不舒服，前一首歌很舒缓，像开在日落大道一样，后一首却很跳跃热情，像在跳桑巴，听感很不搭。",
+          "issues": [
+            "pair_mismatch"
+          ]
+        }
+      ],
+      "track_observations": [
+        {
+          "track": "Kanye West、Ty Dolla $ign、Post Malone - Fade",
+          "pcm_sha256": "1a40d25ab8ef3e79276ab901e89117111da21dbd0fc574a34e97bccd1911cb96",
+          "comment": "fade这首也和整个歌单很不搭。",
+          "issues": [
+            "set_mismatch"
+          ]
+        }
+      ],
+      "set_recordings": [
+        "02327e3f2de26ed3248cccee3c0f4b8967fb69c6bb99c0eb3d813d6ebe79c909",
+        "0313c3667b7f0fd0d389d94c52b30faa92f3370303977e4ae3a0f6c88d44ba6f",
+        "0523f8d745b99b236827a1816f924c9ea1610eb7b0bfee86f60a961bbc0009cc",
+        "07e89b88d53d843275fdafe51953de38f615a39f4384069ed42ae3e8d3764a73",
+        "087ba6799a6bd5c602eefe3cc233698a01ea8c70bc6fb252d2b3d468c2213ba2",
+        "08e2655af3ec8fbbe1422da06d200c87381bc5673c1414b4c6b58cf0d413686d",
+        "16f255bb6405988e680eb7023d995a249567f60b03f166e6e7b3e8be68d1fe59",
+        "1a40d25ab8ef3e79276ab901e89117111da21dbd0fc574a34e97bccd1911cb96",
+        "20382ad7a912a5906f9aade6ecdcdb1b65e4d94a77932316062134e90211bc7b",
+        "2d3cd6283ab0394fb76119f10be6a80fd55ee8359c3f6c970de12ec500e0a1a0",
+        "2d48a038ac81458a674b9c5a5172b4a3fce3345e983c189cf013df4352421600",
+        "2ffe5d504de0d65bfc93d06361ccef46c9cd7dc3d7fe44c85b8ec45836b84ffe",
+        "32ab086c0963350bd3f33e4824f93d0e2188bb11abc09f7fbc9ddb50d1a9a611",
+        "388ac5bd77b80c2819718fdab021750cb1de2ecf49f81301d4bb3164408eafcc",
+        "511e102ba09174cd4aa4dc69d05a478d3db7033d7d0867c469684f846d2ee92e",
+        "59865dc5f06fe9edd6fcb31e6bd2ceea17623d44abbe0c38d9063d88c0868396",
+        "5a715238697c06b9ba496abde509607176e8f834fe0f836e1d23471629065706",
+        "744c7f6e5f1cf8706b2f654696e1ece279d0a8e4bd08d0bb903ff26a800b3f6a",
+        "885715394b728eaa7ba6ba55bf19cce51e6ff7b1e2a8a52d199dc6ddd6981a27",
+        "89b871c89be7891ea4b45e069405767aa5fa37b528ebb250b03652eb70fdccb5",
+        "90a7f2ed1d6ebfb2e74bf1955b6582de2b80243c3b3f6541f7843822a777409e",
+        "9ff440a56594a8040b53b3f8e3ea07b2ece62d64a66cfda6b08cb0738c17093c",
+        "a01f2044e8cfc229d99a67874bd5fd15eea201ff2a29e222e66a947de42cdee0",
+        "a980d808c78480eb18f9c89f6573e8604e414435d6ce6d3e815ca6c111b5df1a",
+        "b457906ae90fc6c23947d5e09e81ebefe22ece2f26785016ad48e1835a0b15ae",
+        "b6d2dffea8e52a710eba8f4807f4f22ff7585c85b46e83fde420003c8df95aa2",
+        "bacdef822947341965ed73c6db187a42c6d40ac560b14e818fb7f9e37d72d308",
+        "bd0e3159ce363c16d548fedad85ae39a8e0fddbfc623f8646d53a8d0400be95d",
+        "bd4c38d9cf4cc0984453ab09329bc4e79ef231bc1c4234783e8125c253a56b9f",
+        "c7c39618715149afab7fb361ad23fab66bb4626c5b83a58049056fbb1c82e72b",
+        "d43d52c131330fe1777f67b1812bff4d5a94136326e2b806dd2c96881a643b2d",
+        "ddd44bb88d73381f81ce9b5ac4efd14a1ffb634478b5f0cdb51f72249546c7d1",
+        "eb1d823051f57c6305284c57cc9eb6d337d5118e065ac2d44c031579ad4ef362",
+        "f00fa0fa589baad84611dacec805c671009eebd0a7b51a50f7cfe20edb296a36",
+        "f32b89987aecf2306676307ae3efb8f7d20e98fd917dd73ff7b3ed41a8d1f803"
+      ]
+    },
+    {
+      "baseline": "playlist_v70",
+      "date": "2026-12-15",
+      "duration": 3310.90052154195,
+      "cue_sha256": "45a8fff6535453f6e963f6ed6ecb141699cdd72d6c5421c0e28081c64724cc43",
+      "note": "以 v70 为对照。v69 与 v70 这处的两首歌、换鼓和开口时间相同，反馈未指定版本。",
+      "observations": [
+        {
+          "transition": 21,
+          "reported_at": "35:31",
+          "at": 2121.608231292517,
+          "from": "Cardi B - Bodak Yellow",
+          "to": "Joey Bada$$ - Devastated 中英字幕 [OURDEN]",
+          "comment": "35:31那里背景音接的不错了，非要挑刺的话，就是人声听着有点憋屈，因为前一首在保持快节奏的说唱，后一首的人声突然变慢，听感有点像踩了一脚重刹车",
+          "issues": ["vocal_cadence_drop"],
+          "keep": ["backing"],
+          "pcm_sha256": [
+            "885715394b728eaa7ba6ba55bf19cce51e6ff7b1e2a8a52d199dc6ddd6981a27",
+            "eb1d823051f57c6305284c57cc9eb6d337d5118e065ac2d44c031579ad4ef362"
+          ],
+          "t_exit": 169.34,
+          "b_start": 91.98
+        }
+      ]
+    }
+  ]
+}

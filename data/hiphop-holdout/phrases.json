@@ -1,0 +1,333 @@
+{
+  "sample_rate": 44100,
+  "recordings": {
+    "acd7d0c314b1463bd4fc5400db7154509c4575968cf9eee2a9ad220012e5ffcd": {
+      "track": "Lil Uzi Vert - 20 Min",
+      "starts": [
+        {
+          "at": 77.125,
+          "end": 79.34,
+          "lead": 0.081,
+          "text": "Changing my style",
+          "boundary": "sentence"
+        },
+        {
+          "at": 81.345,
+          "end": 85.22,
+          "lead": 0.053,
+          "text": "I understand",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 183.15,
+          "end": 186.945,
+          "tail": 0.068,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "5bf1f06521a83d2862bb9bb0888068736a57424ebeabf2a75bae99511b04415b": {
+      "track": "Lil Uzi Vert - XO TOUR Llif3",
+      "starts": [
+        {
+          "at": 26.27,
+          "end": 28.73,
+          "lead": 0.105,
+          "text": "I don’t really",
+          "boundary": "sentence"
+        },
+        {
+          "at": 29.42,
+          "end": 32.04,
+          "lead": 0.07,
+          "text": "On the real",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 97.14,
+          "end": 99.32,
+          "tail": 0.115,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "e3edaefd16080c5dd70ac153905d9b299f5a2075b8c6550cd6a85cfaf0c03375": {
+      "track": "Juice WRLD - Lucid Dreams",
+      "starts": [
+        {
+          "at": 91.44,
+          "end": 100.66,
+          "lead": 0.12,
+          "text": "I have these",
+          "boundary": "sentence"
+        },
+        {
+          "at": 102.8,
+          "end": 108.55,
+          "lead": 0.13,
+          "text": "You were",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 180.56,
+          "end": 182.57,
+          "tail": 0.13,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "16bdd330707d60edca4217d2f7e9b7fd0617cef57ee87c88ef11e7bf5639b315": {
+      "track": "Travis Scott - BUTTERFLY EFFECT",
+      "starts": [
+        {
+          "at": 56.265,
+          "end": 62.13,
+          "lead": 0.092,
+          "text": "Bend laws",
+          "boundary": "sentence"
+        },
+        {
+          "at": 62.295,
+          "end": 65.44,
+          "lead": 0.11,
+          "text": "You in the mob",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": []
+    },
+    "a8461e80a153d738e3f8780897683b89c576f865ef245b4ef3176b92b9f72d7d": {
+      "track": "Don Toliver - No Idea",
+      "starts": [
+        {
+          "at": 15.934,
+          "end": 19.4,
+          "lead": 0.16,
+          "text": "I know",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": []
+    },
+    "738fdb1dd8d767eabd48033aaab1a6aca3ef50dd49bd446f4ca1f863b42007f5": {
+      "track": "Lil Tecca - Ransom",
+      "starts": [
+        {
+          "at": 10.54,
+          "end": 12.57,
+          "lead": 0.062,
+          "text": "I got black",
+          "boundary": "sentence"
+        },
+        {
+          "at": 15.22,
+          "end": 17.86,
+          "lead": 0.055,
+          "text": "I know",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 104.43,
+          "end": 106.96,
+          "tail": 0.18,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "e758caf39331bd47a89f6cc03b67c519695169f9a9160336473592441634c4b3": {
+      "track": "Post Malone - Better Now",
+      "starts": [
+        {
+          "at": 78.035,
+          "end": 81.31,
+          "lead": 0.045,
+          "text": "You probably think",
+          "boundary": "sentence"
+        },
+        {
+          "at": 81.35,
+          "end": 84.55,
+          "lead": 0.055,
+          "text": "You only say",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 153.92,
+          "end": 157.32,
+          "tail": 0.09,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "4779d41b2745ae0be8b132e696cb852806f10e3d5066083c15eb508a81ca002c": {
+      "track": "Lil Mosey - Blueberry Faygo",
+      "starts": [
+        {
+          "at": 38.88,
+          "end": 41.17,
+          "lead": 0.04,
+          "text": "One bad",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 94.48,
+          "end": 96.99,
+          "tail": 0.105,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "5ea8224e979293f7bf9ba1dd1a264afcbf0ee07b60ff3dd4abb0da4585334a6c": {
+      "track": "Juice WRLD - All Girls Are The Same",
+      "starts": [
+        {
+          "at": 11.32,
+          "end": 14.57,
+          "lead": 0.135,
+          "text": "I admit it",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 42.36,
+          "end": 45.24,
+          "tail": 0.084,
+          "boundary": "sentence"
+        },
+        {
+          "at": 45.35,
+          "end": 48.21,
+          "tail": 0.062,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "db02053204c9f97731d15768ff7c4be55621bbf9e7fd49997d0953e88912bb37": {
+      "track": "Gunna - fukumean",
+      "starts": [
+        {
+          "at": 14.29,
+          "end": 15.19,
+          "lead": 0.12,
+          "text": "Opening question",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 101.87,
+          "end": 103.47,
+          "tail": 0.13,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "5f9738ca863e2fa0418b6ddc31b3c211fd78fdb2befffce971ea2375456ec41a": {
+      "track": "Travis Scott - HIGHEST IN THE ROOM",
+      "starts": [
+        {
+          "at": 26.74,
+          "end": 28.6,
+          "lead": 0.102,
+          "text": "She saw",
+          "boundary": "sentence"
+        },
+        {
+          "at": 29.82,
+          "end": 31.83,
+          "lead": 0.13,
+          "text": "I see some",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 77.15,
+          "end": 78.8,
+          "tail": 0.185,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "00ba70cbaf398bffc932edd30265637ca8bd644c8fbdb08ea5db100ece9fe2f9": {
+      "track": "Playboi Carti - Magnolia",
+      "starts": [
+        {
+          "at": 56.405,
+          "end": 58.91,
+          "lead": 0.085,
+          "text": "All these",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": [
+        {
+          "at": 144.05,
+          "end": 146.77,
+          "tail": 0.071,
+          "boundary": "sentence"
+        }
+      ]
+    },
+    "8c19fd883c23116e20cfa5d17eb566ed82c78d6d5349da5862064352766297cb": {
+      "track": "Roddy Ricch - The Box",
+      "starts": [
+        {
+          "at": 20.415,
+          "end": 23.24,
+          "lead": 0.12,
+          "text": "I just hit",
+          "boundary": "sentence"
+        },
+        {
+          "at": 24.46,
+          "end": 27.95,
+          "lead": 0.089,
+          "text": "Pour up",
+          "boundary": "sentence"
+        }
+      ],
+      "exits": []
+    },
+    "493c7285a6cdbbc46cc95c9eb441f654f0069cdbafe95e083030e6c90ba3e880": {
+      "track": "Future - Life Is Good",
+      "starts": [
+        {
+          "at": 99.325,
+          "end": 102.12,
+          "lead": 0.14,
+          "text": "Life is good",
+          "boundary": "sentence"
+        },
+        {
+          "at": 105.932,
+          "end": 109.17,
+          "lead": 0.108,
+          "boundary": "sentence",
+          "text": "I done flew"
+        }
+      ],
+      "exits": [
+        {
+          "at": 188.57,
+          "end": 190.25,
+          "tail": 0.11,
+          "boundary": "sentence"
+        }
+      ]
+    }
+  }
+}

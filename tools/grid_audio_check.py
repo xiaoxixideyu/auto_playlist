@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from autodj import io
 from autodj.analyze import analyze_beats_file
 
 # 偏移 0 处的能量至少要比全相位平均高这么多倍。
@@ -43,7 +45,13 @@ def lattice_score(env: np.ndarray, times: np.ndarray, grid: np.ndarray,
 
 
 def main() -> int:
-    files = sorted(Path("music_wav").glob("*.wav"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, default=Path('music_wav'))
+    args = parser.parse_args()
+    files = sorted(p for p in args.source.iterdir() if p.is_file()
+                   and not p.name.startswith('.') and p.suffix.lower() in io.AUDIO_SUFFIXES)
+    if not files:
+        parser.error(f'{args.source} 中没有支持的音频文件')
     print(f"{'track':<30} {'拍网格对齐度':>12} {'对照:挪半拍':>12}   判定")
 
     fails = 0

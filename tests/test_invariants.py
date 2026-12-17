@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -18,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from autodj.analyze.beats import BeatGrid
 from autodj.analyze.curves import BarCurves
-from autodj.blend import envelopes
+from autodj.blend import drums_open, envelopes
 from autodj.clip import (MIN_BARS, MIN_SEC, FIRST_MIN_BARS, _clip_from_start,
                          choose_clip, order_clips, plan_clips, target_energy,
                          _energies)
@@ -33,8 +37,13 @@ from autodj.render import (
     _measure,
     _pick_technique,
     _ramp_bars,
+    _vocal_timing,
     phrase_offset,
+    plan_transition,
+    render,
 )
+from autodj.types import TrackAnalysis
+from tools.verify_mix import boundary_click, measure_levels, print_score
 from autodj.sequence import (
     MAX_NEIGHBOR_LOG2,
     filter_incompatible,
@@ -162,39 +171,175 @@ class TestRampAndTechnique(unittest.TestCase):
         self.assertEqual((fade, tech), (4, "blend"))
 
     def test_technique_phrase_drop_conditions(self):
+        # B 是人声起音 + 两边满鼓 + 电平匹配 + 在乐句头 → phrase_drop
         fade, tech = _pick_technique(0.9, 0.9, ratio=1.0,
                                      a_drums_db=-15, b_drums_db=-15,
-                                     a_mix_db=-14, b_mix_db=-13)
+                                     a_mix_db=-14, b_mix_db=-13,
+                                     b_role="vocal")
         self.assertEqual((fade, tech), (2, "phrase_drop"))
 
-    def test_technique_falls_back_to_drum_bridge(self):
+    def test_technique_instrumental_intro_is_bass_swap(self):
+        # B 是纯鼓 intro(无人声起音)→ 分层鼓桥,不是 drum_bridge
         fade, tech = _pick_technique(0.9, 0.9, ratio=1.0,
                                      a_drums_db=-40, b_drums_db=-15,
-                                     a_mix_db=-14, b_mix_db=-13)
-        self.assertEqual((fade, tech), (4, "drum_bridge"))
+                                     a_mix_db=-14, b_mix_db=-13,
+                                     b_role="instrumental")
+        self.assertEqual((fade, tech), (4, "bass_swap"))
+
+    def test_technique_vocal_but_b_beat_missing_is_bass_swap(self):
+        # B 有人声但 B 的鼓没起来、A 的鼓还在响 → 不能 phrase_drop,
+        # 分层鼓桥(B 的鼓从 percussion 起)而不是硬砸
+        fade, tech = _pick_technique(0.9, 0.9, ratio=1.0,
+                                     a_drums_db=-15, b_drums_db=-40,
+                                     a_mix_db=-14, b_mix_db=-13,
+                                     b_role="vocal")
+        self.assertEqual((fade, tech), (4, "bass_swap"))
+
+    def test_technique_sparse_is_blend(self):
+        fade, tech = _pick_technique(0.9, 0.9, ratio=1.0,
+                                     a_drums_db=-15, b_drums_db=-15,
+                                     a_mix_db=-14, b_mix_db=-13,
+                                     b_role="sparse")
+        self.assertEqual((fade, tech), (4, "blend"))
 
     def test_phrase_drop_requires_b_on_phrase(self):
         # phrase_drop 只有 2 小节 fade、B 从起点满功率 —— B 不在乐句头时它会把
         # 「跳轨」放大成一记硬砸。gain staging 之后「鼓都在 + 电平匹配」几乎恒真
         # (v43 有 21/34 处判成 phrase_drop),乐句条件是唯一能拦住它的判据。
         kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
-                  a_mix_db=-14, b_mix_db=-13)
+                  a_mix_db=-14, b_mix_db=-13, b_role="vocal")
         self.assertEqual(_pick_technique(0.9, 0.9, b_on_phrase=True, **kw),
                          (2, "phrase_drop"))
+        # 不满足乐句条件 → 分层鼓桥(B 鼓从 percussion 起,不在满功率叠加)
         self.assertEqual(_pick_technique(0.9, 0.9, b_on_phrase=False, **kw),
-                         (4, "drum_bridge"))
+                         (4, "bass_swap"))
 
     def test_phrase_drop_caps_at_max_seconds(self):
         # 跨过八度关系时 B 的小节很长,2 小节 phrase_drop 会变成 8 秒长窗,
         # 不再是「B 砸进来」而是「B 满功率塞进 A 的短尾巴」—— v44 22:13 的
-        # 6.9dB 跳变就是这个结构条件。超过时间门限就退到 drum_bridge。
+        # 6.9dB 跳变就是这个结构条件。超过时间门限就退到紧切。
         kw = dict(ratio=1.0, a_pct=0.9, b_pct=0.9, a_drums_db=-15, b_drums_db=-15,
-                  a_mix_db=-14, b_mix_db=-13, b_on_phrase=True)
+                  a_mix_db=-14, b_mix_db=-13, b_on_phrase=True, b_role="vocal")
         self.assertEqual(_pick_technique(b_bar=2.5, **kw), (2, "phrase_drop"))
         self.assertEqual(_pick_technique(b_bar=PHRASE_DROP_MAX_SEC / 2.0, **kw),
                          (2, "phrase_drop"))
         self.assertEqual(_pick_technique(b_bar=PHRASE_DROP_MAX_SEC / 2.0 + 0.1, **kw),
-                         (4, "drum_bridge"))
+                         (4, "bass_swap"))
+
+    def test_sequence_constraint_breaks_run(self):
+        # 同一种手法最多连续 2 次。纯鼓 intro 连续两处 bass_swap 后,
+        # 下一处该换候选,而不是第三处又 bass_swap。
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_role="instrumental",
+                  b_on_phrase=True)
+        fade, tech = _pick_technique(0.9, 0.9, recent=["bass_swap", "bass_swap"],
+                                     **kw)
+        self.assertNotEqual(tech, "bass_swap")
+        # 但也有数次历史时不受影响
+        fade, tech = _pick_technique(0.9, 0.9, recent=["phrase_drop"], **kw)
+        self.assertEqual((fade, tech), (4, "bass_swap"))
+
+    def test_vocal_handoff_replaces_unsafe_phrase_drop(self):
+        # v47:A tail active + B immediate vocal 时,不能用 phrase_drop
+        # (即使其他条件都满足),应路由到 vocal_handoff。
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_role="vocal",
+                  b_on_phrase=True, b_bar=2.0)
+        # A 已收句、B 立即起句 → phrase_drop 仍可用
+        fade, tech = _pick_technique(0.9, 0.9, a_tail_active=False,
+                                     b_immediate_vocal=True, **kw)
+        self.assertEqual((fade, tech), (2, "phrase_drop"))
+        # A 还在唱、B 也立刻起句 → vocal_handoff
+        fade, tech = _pick_technique(0.9, 0.9, a_tail_active=True,
+                                     b_immediate_vocal=True, **kw)
+        self.assertEqual((fade, tech), (4, "vocal_handoff"))
+
+    def test_sustained_tail_routes_to_echo_throw(self):
+        # v50 F4:A 一直唱不肯收(phase=sustained)时,素材没有干净收句出口,
+        # 用 echo_throw 把最后一句叠回声散掉,而不是 vocal_handoff 硬收。
+        # clearing(A 正在收句)仍走 vocal_handoff。
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_role="vocal",
+                  b_on_phrase=True, b_bar=2.0,
+                  a_tail_active=True, b_immediate_vocal=True)
+        fade, tech = _pick_technique(0.9, 0.9, a_tail_phase="sustained", **kw)
+        self.assertEqual((fade, tech), (4, "echo_throw"))
+        fade, tech = _pick_technique(0.9, 0.9, a_tail_phase="clearing", **kw)
+        self.assertEqual((fade, tech), (4, "vocal_handoff"))
+
+    def test_echo_throw_sequence_constraint(self):
+        # echo_throw 连击 2 次后换 blend(回声散掉不能变成背景噪声)
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_role="vocal",
+                  b_on_phrase=True, b_bar=2.0,
+                  a_tail_active=True, b_immediate_vocal=True,
+                  a_tail_phase="sustained",
+                  recent=["echo_throw", "echo_throw"])
+        fade, tech = _pick_technique(0.9, 0.9, **kw)
+        self.assertEqual((fade, tech), (4, "blend"))
+
+    def test_vocal_handoff_not_overridden_by_sequence(self):
+        # vocal_handoff 是主唱安全否决,序列多样性约束不能覆盖它
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_role="vocal",
+                  b_on_phrase=True, b_bar=2.0,
+                  a_tail_active=True, b_immediate_vocal=True,
+                  recent=["vocal_handoff", "vocal_handoff"])
+        fade, tech = _pick_technique(0.9, 0.9, **kw)
+        self.assertEqual(tech, "vocal_handoff")
+
+    def test_tail_with_delayed_b_vocal_preserves_tail_in_blend(self):
+        # 不能把「B 后面才开口」误判为立即起句。若 A 尚在收句,应 blend
+        # 留住 A 的尾巴,而不是 vocal_handoff/bass_swap 把 B 的词提前推上来。
+        kw = dict(ratio=1.0, a_drums_db=-15, b_drums_db=-15,
+                  a_mix_db=-14, b_mix_db=-13, b_role="vocal",
+                  b_on_phrase=True, b_bar=2.0,
+                  a_tail_active=True, b_immediate_vocal=False)
+        self.assertEqual(_pick_technique(0.9, 0.9, **kw), (4, "blend"))
+
+
+class TestVocalTiming(unittest.TestCase):
+    """主唱时序是事件检测,不是已证伪的「人声重叠质量分」。"""
+
+    @staticmethod
+    def _frames(values, hop=0.05):
+        n = len(values)
+        return BarCurves(
+            bars=np.arange(16, dtype=float) * 3.0,
+            vocal=np.zeros(16), energy=np.zeros(16), percentile=np.zeros(16),
+            rms_db=np.full(16, -14.0), vocal_db=np.full(16, -40.0),
+            bass_db=np.full(16, -20.0), drums_db=np.full(16, -20.0),
+            frame_t=np.arange(n, dtype=float) * hop,
+            frame_vocal=np.asarray(values, dtype=float))
+
+    def test_sustained_tail_is_active(self):
+        # A 在实际 fade 内仍持续唱 → tail active
+        c = self._frames(np.full(80, -18.0))
+        self.assertEqual(_vocal_timing(c, 0.0, 4.0), (True, "sustained"))
+
+    def test_clearing_tail_is_detected(self):
+        # 前 0.8 秒仍在唱,之后降至少 8dB → clearing
+        c = self._frames(np.r_[np.full(16, -18.0), np.full(64, -32.0)])
+        self.assertEqual(_vocal_timing(c, 0.0, 4.0), (True, "clearing"))
+
+    def test_delayed_b_vocal_is_not_immediate(self):
+        # B 开头沉默、稍后才有人声 → delayed,不能拿来做 phrase_drop
+        c = self._frames(np.r_[np.full(16, -40.0), np.full(64, -18.0)])
+        self.assertEqual(_vocal_timing(c, 0.0, 4.0), (True, "delayed"))
+
+    def test_single_frame_spike_is_ignored(self):
+        # 一帧尖峰不是人声起音,必须退化为 absent
+        x = np.full(80, -40.0)
+        x[3] = -10.0
+        c = self._frames(x)
+        self.assertEqual(_vocal_timing(c, 0.0, 4.0), (False, "absent"))
+
+    def test_window_locality(self):
+        # 窗口外的人声不能影响窗口内分类,防止又量成整曲统计
+        x = np.full(160, -40.0)
+        x[100:] = -15.0
+        c = self._frames(x)
+        self.assertEqual(_vocal_timing(c, 0.0, 4.0), (False, "absent"))
 
 
 class TestPhraseOffset(unittest.TestCase):
@@ -251,6 +396,89 @@ class TestEnvelopes(unittest.TestCase):
         mid = 500
         a, b = env["a_inst"][mid], env["b_inst"][mid]
         self.assertAlmostEqual(a * a + b * b, 1.0, places=4)
+
+    def test_bass_swap_drums_not_full_from_start(self):
+        # v45 后段 7 连 drum_bridge 的毛病:B 鼓从第 0 秒满功率整套压进来,
+        # 两套 kick/snare 长期叠。bass_swap 必须让 B 鼓渐入,交接点后才满功率;
+        # A 鼓则是前段保持、交接点前退出。
+        env = envelopes(4096, 0.5, 44100, mode="bass_swap")
+        self.assertLess(env["b_drums"][0], 0.05,
+                        "B 鼓不能从窗口起点就满功率")
+        mid = len(env["b_drums"]) // 2
+        self.assertLess(env["b_drums"][mid * 3 // 4], 1.0,
+                        "B 鼓在交接小节前不该满功率")
+        self.assertAlmostEqual(env["b_drums"][mid], 1.0,
+                               msg="B 鼓应在中点小节线接管")
+        self.assertGreater(env["b_drums"][-1], 0.95,
+                           "B 鼓在窗口末尾应到满功率")
+        self.assertGreater(env["a_drums"][0], 0.95,
+                           "A 鼓在前段要保持(A 的律动不能被立刻切掉)")
+        self.assertLess(env["a_drums"][-1], 0.05,
+                        "A 鼓在交接后应退出")
+
+    def test_bass_swap_bass_delayed_to_handoff(self):
+        # B 的 bass / 主 kick 要到交接点才进场 —— 两个 808 不能在窗口前半叠
+        env = envelopes(4096, 0.5, 44100, mode="bass_swap")
+        mid = len(env["b_bass"]) // 2
+        handoff = len(env["b_bass"]) - 1
+        self.assertLess(env["b_bass"][0], 0.05,
+                        "B 的低频不能从窗口起点就进来")
+        self.assertGreater(env["b_bass"][handoff], 0.9,
+                           "B 的低频在结尾应接管")
+        self.assertGreater(env["a_bass"][mid // 2], 0.9,
+                           "A 的低频在接管前要保持完整增益")
+
+    def test_vocal_handoff_no_simultaneous_lead(self):
+        # vocal_handoff:A 主唱清掉后 B 主唱才起,不同时存在两个完整主唱
+        env = envelopes(4096, 0.5, 44100, mode="vocal_handoff")
+        # 找 A vocal 的尾端和 B vocal 的起点
+        a_tail_end = 0
+        for i in range(len(env["a_vocal"])):
+            if env["a_vocal"][i] < 0.05:
+                a_tail_end = i
+                break
+        b_rise_start = len(env["b_vocal"])
+        for i in range(len(env["b_vocal"])):
+            if env["b_vocal"][i] > 0.05:
+                b_rise_start = i
+                break
+        self.assertLess(a_tail_end, b_rise_start,
+                        "A vocal 应在 B vocal 起来前清掉")
+        # A/B 主唱同时有实质增益的区域应该很短或不存在
+        overlap = sum(1 for i in range(len(env["a_vocal"]))
+                      if env["a_vocal"][i] > 0.1 and env["b_vocal"][i] > 0.1)
+        self.assertLess(overlap, len(env["a_vocal"]) * 0.1,
+                        "A/B 主唱不该长期同时存在")
+
+    def test_vocal_handoff_preserves_bass_swap_drums(self):
+        # vocal_handoff 的鼓和低频交接应和 bass_swap 一致,只改主唱时序
+        env_vh = envelopes(4096, 0.5, 44100, mode="vocal_handoff")
+        env_bs = envelopes(4096, 0.5, 44100, mode="bass_swap")
+        # 鼓包络应该基本一致(允许浮点误差)
+        np.testing.assert_allclose(env_vh["a_drums"], env_bs["a_drums"],
+                                   atol=1e-6)
+        np.testing.assert_allclose(env_vh["b_drums"], env_bs["b_drums"],
+                                   atol=1e-6)
+        # 低频包络也应一致
+        np.testing.assert_allclose(env_vh["a_bass"], env_bs["a_bass"],
+                                   atol=1e-6)
+        np.testing.assert_allclose(env_vh["b_bass"], env_bs["b_bass"],
+                                   atol=1e-6)
+
+    def test_echo_throw_does_not_hard_cut_vocal(self):
+        # A 的人声不能在窗口前 30% 就掉到 0 —— 那是硬切,不是「散掉」
+        env = envelopes(4096, 0.4, 44100, mode="echo_throw")
+        hold_idx = int(0.30 * len(env["a_vocal"]))
+        self.assertGreater(env["a_vocal"][hold_idx], 0.5,
+                            "A 人声在前 30% 应保持完整")
+        # 但在窗口末尾必须接近 0(让位给 B)
+        self.assertLess(env["a_vocal"][-1], 0.1,
+                        "A 人声在窗口末尾应接近 0")
+        # 干声必须归零,不能在b_tail接缝从0.25突然被截掉;回声另行延续。
+        self.assertLess(env["a_inst"][-1], .001)
+        # B 应正常升满
+        self.assertGreater(env["b_vocal"][-1], 0.9,
+                           "B 人声在末尾应满增益")
 
 
 class TestClipInvariants(unittest.TestCase):
@@ -373,6 +601,119 @@ class TestMeasurementWindow(unittest.TestCase):
         self.assertGreaterEqual(w1 - w0, LEVEL_WINDOW_SEC - 1e-6)
         self.assertEqual(int(round((w1 - w0) / 3.0)), max(2, int(np.ceil(
             LEVEL_WINDOW_SEC / 3.0))))
+
+
+class TestPhaseOneRegression(unittest.TestCase):
+    def test_drums_open_retains_filtered_entry_and_returns_to_dry_tail(self):
+        sr = 8000
+        t = np.arange(sr * 2) / sr
+        x = np.repeat((0.5 * np.sin(2 * np.pi * 50 * t + 0.4))[:, None], 2, axis=1)
+        filtered = drums_open(x, sr)
+        # 对照:开头的 808 确实被滤掉,不能为了解决接缝退回全程满鼓。
+        self.assertLess(float(np.std(filtered[sr // 4:sr // 2])),
+                        float(np.std(x[sr // 4:sr // 2])) * 0.05)
+        # 窗口最后回到原声,接未滤波 b_tail 不出现相位硬切。
+        np.testing.assert_allclose(filtered[-1], x[-1], atol=1e-7)
+        np.testing.assert_allclose(filtered[-16:], x[-16:], atol=1e-5)
+
+    def test_entry_vocal_reaches_full_gain_independently_of_other(self):
+        for mode, full_at in (("bass_swap", 0.16), ("tight", 0.16),
+                              ("vocal_handoff", 0.51)):
+            with self.subTest(mode=mode):
+                env = envelopes(10000, mode=mode)
+                i = int(full_at * 10000)
+                self.assertAlmostEqual(env["b_vocal"][i], 1.0)
+                self.assertLess(env["b_inst"][i], 0.8,
+                                "对照:伴奏仍在淡入,人声不能跟着被压")
+        env = envelopes(10000, mode="vocal_handoff")
+        self.assertEqual(env["a_vocal"][1000], 1.0,
+                         "A 的完整尾句同样不能被伴奏包络压低")
+
+    def test_bass_swap_honors_caller_downbeat(self):
+        for mode in ("bass_swap", "vocal_handoff"):
+            for swap in (0.5, 0.75):
+                with self.subTest(mode=mode, swap=swap):
+                    env = envelopes(10000, swap=swap, mode=mode)
+                    i = round(swap * 10000)
+                    self.assertAlmostEqual(env["a_bass"][i] ** 2, 0.5)
+                    self.assertAlmostEqual(env["b_bass"][i] ** 2, 0.5)
+                    self.assertAlmostEqual(env["a_drums"][i], 0.0)
+                    self.assertAlmostEqual(env["b_drums"][i], 1.0)
+                    # 错位对照:旧的 0.55 不应仍然是实际换边中点。
+                    j = 5500
+                    self.assertGreater(abs(env["b_bass"][j] ** 2 - 0.5), 0.2)
+
+    def test_oscillating_plan_keeps_technique_and_window_consistent(self):
+        curves = mk_curves(60)
+        a = SimpleNamespace(name="A", grid=mk_grid(np.arange(61) * 3.0), curves=curves)
+        b = SimpleNamespace(name="B", grid=mk_grid(np.arange(61) * 3.0), curves=curves)
+        clip = _Clip(0.0, 180.0)
+        calls = []
+        def alternating(*args, **kwargs):
+            if not kwargs:
+                return 4, "blend"
+            calls.append(kwargs.get("allow_phrase_drop", True))
+            if not calls[-1]:
+                return 4, "bass_swap"
+            return (2, "phrase_drop") if len(calls) % 2 else (4, "bass_swap")
+        with patch("autodj.render._pick_technique", side_effect=alternating):
+            plan = plan_transition(a, b, clip, clip, 0.0, 0.0)
+        self.assertIn(False, calls, "必须检测到震荡并用长窗口重新规划")
+        self.assertEqual((plan["fade"], plan["tech"]), (4, "bass_swap"))
+        self.assertAlmostEqual(plan["a_fade_sec"] / plan["ratio"],
+                               plan["fade"] * plan["b_bar"])
+
+    def test_after_window_starts_at_crossfade_end_not_one_ramp_later(self):
+        sr = 100
+        audio = np.ones((9000, 2), dtype=np.float32) * 0.1
+        audio[3000:4000] = 0.2
+        t = {"at": 20.0, "bars": 8, "a_bar": 3.0, "fade": 4,
+             "b_bar": 2.5, "b_window": [5.0, 15.0], "ramp_start": 10.0}
+        levels = measure_levels(audio, sr, t)
+        self.assertEqual(levels["after_start"], 30.0)
+        self.assertAlmostEqual(levels["jump"], 20.0 * np.log10(2), places=5)
+        self.assertAlmostEqual(levels["pre_ramp"], -20.0, places=5)
+        # 新 cue 以实际样本接缝为准,不受小节数/周期的舍入误差影响。
+        t["crossfade_end"] = 30.01
+        self.assertEqual(measure_levels(audio, sr, t)["after_start"], 30.01)
+
+    def test_boundary_click_has_continuous_and_hard_step_controls(self):
+        sr = 8000
+        x = 0.1 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)
+        audio = np.repeat(x[:, None], 2, axis=1)
+        self.assertFalse(boundary_click(audio, sr, 0.5)[0])
+        audio[sr // 2:] += 0.5
+        self.assertTrue(boundary_click(audio, sr, 0.5)[0])
+        # 连续的高频强信号有正常大斜率,不能因绝对幅度被判咔哒。
+        high = np.repeat((0.8 * np.sin(2 * np.pi * 3000 * np.arange(sr) / sr))[:, None], 2, axis=1)
+        self.assertFalse(boundary_click(high, sr, 0.5)[0])
+
+    def test_score_reports_actual_technique_counts(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            print_score([{"tech": "bass_swap"}, {"tech": "bass_swap"},
+                         {"tech": "blend"}], [])
+        self.assertIn("'bass_swap': 2", output.getvalue())
+        self.assertIn("'blend': 1", output.getvalue())
+
+    def test_render_records_actual_ramp_and_region_sample_positions(self):
+        sr = 1000
+        wave = np.repeat((0.1 * np.sin(2 * np.pi * 10 * np.arange(sr * 60) / sr))[:, None],
+                         2, axis=1).astype(np.float32)
+        tracks = [TrackAnalysis(name=name, audio=wave, sr=sr,
+                                grid=mk_grid(np.arange(21) * 3.0), loudness=-20.0,
+                                curves=mk_curves(20)) for name in ("A", "B")]
+        plan = {"t_exit": 36.0, "ramp_at": 12.0, "a_bar": 3.0, "b_start": 0.0,
+                "b_bar": 3.0, "bars": 8, "fade": 4, "ratio": 1.0,
+                "bpm_from": 80.0, "bpm_to": 80.0, "tech": "blend", "a_fade_sec": 12.0}
+        from autodj.clip import Clip
+        with patch("autodj.render._normalize", side_effect=lambda audio, *args: audio):
+            audio, trans = render(tracks, [0, 1], [Clip(0, 60, 20)] * 2,
+                                  plans=[plan], stems=False)
+        self.assertEqual(trans[0].ramp_start, 12.0)
+        self.assertEqual(trans[0].at, 36.0)
+        self.assertEqual(trans[0].crossfade_end, 48.0)
+        self.assertEqual(len(audio), 96 * sr)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,16 @@ music_test/
 music_test_wav/
 music_sum/
 music_sum_wav/
-out/
+out/*
+# 人耳标注是不可重建的回归依据,保留它;音频、cue 和其他成品仍忽略。
+!out/audition/
+out/audition/*
+!out/audition/choices.json
 
 # 分析缓存(音源分离 403MB,可重建)
 .cache/
+
+# Rust 构建产物与本地桌面应用包
+engine/target/
+desktop/target/
+Auto-DJ.app/

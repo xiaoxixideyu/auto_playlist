@@ -2,7 +2,7 @@
 
 放弃语义标签(verse / chorus)。上一轮 MSAF 在 11 首素材上切出 7 段 chorus、
 6 秒的碎片段,breakdown 全部漏检,还要手工打四处 scipy 补丁 —— 不可用。而
-teasing、drop cut、滤波交换真正要的是连续量:「这一小节人声多不多、能量在
+选段、drop cut、滤波交换真正要的是连续量:「这一小节人声多不多、能量在
 全曲排第几」。有了连续量就不必先分类。
 
 人声密度改成直接量**人声轨**的响度,而不是 PLAN 原定的「HPSS 谐波在
@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 import numpy as np
+from autodj.analyze.harmony import bar_chroma
+from autodj.analyze.rhythm import rhythm_levels
 
 # 人声相对整混的电平,映射到 0-1 活跃度的两端。取值是在本批 11 首素材上
 # 量出来的分布(见 tools/inspect_curves.py 打印的分位数):没人唱的小节
@@ -44,6 +46,9 @@ class BarCurves:
     drums_db: np.ndarray      # 鼓轨,dBFS
     frame_t: np.ndarray       # 帧时刻(秒)
     frame_vocal: np.ndarray   # 逐帧人声电平,dBFS
+    beat_db: np.ndarray | None = None  # 鼓轨 + bass中有起音证据的节奏
+    harmonic_chroma: np.ndarray | None = None  # 每小节12维,局部旋律交接证据
+    harmonic_db: np.ndarray | None = None  # other旋律电平,避免把纯808当和声
 
     def __len__(self) -> int:
         return len(self.bars)
@@ -73,6 +78,10 @@ class BarCurves:
         while i + n < len(self.percentile) and self.percentile[i + n] >= lo:
             n += 1
         return n
+
+    def rhythm(self) -> np.ndarray:
+        """旧缓存/合成数据没有新字段时保持原鼓轨口径。"""
+        return self.drums_db if self.beat_db is None else self.beat_db
 
 
 def _rms_db(mono: np.ndarray, sr: int, edges: np.ndarray) -> np.ndarray:
@@ -109,10 +118,16 @@ def compute_curves(audio: np.ndarray, sr: int, bars: np.ndarray,
         # 那些验证脚本量的是摆位而不是人声,不需要真的分离;这里退化而不是
         # 报错,是为了让它们仍然能跑在**渲染真正用的那条**代码路径上。
         vocal_db = bass_db = drums_db = np.full_like(rms_db, -120.0)
+        beat_db = drums_db.copy()
+        harmonic_chroma = np.zeros((len(rms_db), 12))
+        harmonic_db = np.full_like(rms_db, -120.)
     else:
         vocal_db = _rms_db(stems["vocals"].mean(axis=1), sr, edges)
         bass_db = _rms_db(stems["bass"].mean(axis=1), sr, edges)
         drums_db = _rms_db(stems["drums"].mean(axis=1), sr, edges)
+        beat_db = rhythm_levels(stems, sr, bars, drums_db, bass_db)
+        harmonic_chroma = bar_chroma(stems["other"]+stems["bass"], sr, bars)
+        harmonic_db = _rms_db(stems["other"].mean(axis=1), sr, edges)
 
     rel = vocal_db - rms_db
     vocal = np.clip((rel - VOCAL_FLOOR_DB) / (VOCAL_FULL_DB - VOCAL_FLOOR_DB), 0.0, 1.0)
@@ -135,11 +150,12 @@ def compute_curves(audio: np.ndarray, sr: int, bars: np.ndarray,
         bars=bars[:-1], vocal=vocal, energy=energy, percentile=percentile,
         rms_db=rms_db, vocal_db=vocal_db, bass_db=bass_db, drums_db=drums_db,
         frame_t=frame_t, frame_vocal=frame_vocal,
+        beat_db=beat_db, harmonic_chroma=harmonic_chroma, harmonic_db=harmonic_db,
     )
 
 
 def curves_to_arrays(c: BarCurves) -> dict[str, np.ndarray]:
-    return {f.name: getattr(c, f.name) for f in fields(c)}
+    return {f.name: getattr(c, f.name) for f in fields(c) if getattr(c, f.name) is not None}
 
 
 def curves_from_arrays(d: dict[str, np.ndarray]) -> BarCurves:

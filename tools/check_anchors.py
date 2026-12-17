@@ -11,13 +11,15 @@
 from __future__ import annotations
 
 import sys
+import argparse
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from autodj.analyze import analyze_beats_file
+from autodj import io
+from autodj.pipeline import _grid
 
 
 """判据直接用 BeatGrid.tempo_stable / gap_stats —— 和渲染选锚点时用的是同一个
@@ -32,10 +34,17 @@ from autodj.analyze import analyze_beats_file
 
 
 def main() -> int:
-    files = sorted(Path("music_wav").glob("*.wav"))
+    ap = argparse.ArgumentParser(description="按 cue 的实际窗口检查全部过渡的 tempo 稳定性")
+    ap.add_argument("cue", type=Path, nargs="?", default=Path("out/playlist_v18.cue.json"))
+    ap.add_argument("--source", type=Path, default=Path("music_wav"))
+    args = ap.parse_args()
+    if not args.source.is_dir():
+        ap.error(f"素材目录不存在: {args.source}")
+    files = sorted(p for p in args.source.iterdir()
+                   if p.is_file() and p.suffix.lower() in io.AUDIO_SUFFIXES)
     grids = {}
     for p in files:
-        grids[p] = analyze_beats_file(p)
+        grids[p] = _grid(p)
 
     print("各曲整体的小节间隔一致性(偏离数 >0 说明曲内换过速度):")
     for p, g in grids.items():
@@ -46,10 +55,10 @@ def main() -> int:
               f"最长连续 {run:2}")
 
     # 用 cue 里的实际顺序复查每处过渡
-    cue = Path(sys.argv[1] if len(sys.argv) > 1 else "out/playlist_v18.cue.json")
+    cue = args.cue
     if not cue.exists():
-        print(f"\n找不到 {cue},跳过过渡检查")
-        return 0
+        print(f"\n找不到 {cue}")
+        return 1
 
     import json
     meta = json.loads(cue.read_text(encoding="utf-8"))
@@ -62,12 +71,16 @@ def main() -> int:
 
     print(f"\n渲染选定的过渡窗口内,小节间隔是否一致:")
     fails = 0
+    checked = 0
     for t in meta["transitions"]:
         a_name, b_name = t["from"], t["to"]
         pa, ga = find(a_name)
         pb, gb = find(b_name)
         if ga is None or gb is None:
+            print(f"  ✗ 找不到素材: {a_name} → {b_name}")
+            fails += 1
             continue
+        checked += 1
         if "a_window" not in t:
             print(f"  cue 里没有 a_window,请用当前版本重新渲染")
             return 1
@@ -92,7 +105,8 @@ def main() -> int:
               f"A {wa0:6.1f}~{wa1:6.1f}s 偏离{bad_a}/{na}(连{run_a})  "
               f"B 偏离{bad_b}/{nb}(连{run_b})")
 
-    print(f"\n{'全部通过' if fails == 0 else f'{fails} 处过渡窗口内速度不一致'}")
+    print(f"\n检查覆盖 {checked}/{len(meta['transitions'])} 处")
+    print(f"{'全部通过' if fails == 0 else f'{fails} 处未通过'}")
     return 1 if fails else 0
 
 
