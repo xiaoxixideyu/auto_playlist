@@ -2985,6 +2985,123 @@
           }
         }
       ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-23",
+      "observations": [
+        {
+          "from": "Travis Scott - SICKO MODE [1298432425]",
+          "to": "JID, 21 Savage, Baby Tate - Surround Sound [1995089745]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.899,
+            "clap_dist": 0.2199,
+            "vocal_tonal_diff": 0.0266,
+            "min_grid_conf": 0.7787,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 1.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.435
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-23",
+      "observations": [
+        {
+          "from": "Drama Relax - Potency [1446764935]",
+          "to": "Juice WRLD - Lucid Dreams",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 2.817,
+            "clap_dist": 0.1948,
+            "vocal_tonal_diff": 0.0539,
+            "min_grid_conf": 0.8769,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 1.0518,
+            "vocal_gap_bars": 0.4482,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 3.663
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-23",
+      "observations": [
+        {
+          "from": "Future, Drake, Tems - WAIT FOR U [1942540212]",
+          "to": "Lil Tjay, Jay Gwuapo - Gettin Lit [1446466681]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 16.568,
+            "clap_dist": 0.2822,
+            "vocal_tonal_diff": 0.0262,
+            "min_grid_conf": 0.7867,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.019
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-23",
+      "observations": [
+        {
+          "from": "Lil Tjay, Jay Gwuapo - Gettin Lit [1446466681]",
+          "to": "Central Cee - Doja [1965392316]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.744,
+            "clap_dist": 0.2115,
+            "vocal_tonal_diff": 0.237,
+            "min_grid_conf": 0.7867,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.7561,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.845
+          }
+        }
+      ]
     }
   ]
 }
