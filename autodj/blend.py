@@ -114,7 +114,8 @@ def envelopes(n: int, swap: float = 0.5, sr: int = 44100,
               b_vocal_start: float | None = None,
               rhythm_swap: float | None = None,
               body_end: float = 1., low_swap: float | None = None,
-              low_span: float | None = None) -> dict[str, np.ndarray]:
+              low_span: float | None = None,
+              hold_a_inst_until_b: bool = False) -> dict[str, np.ndarray]:
     """crossfade 窗口内各轨的增益包络,横轴是窗口内的归一化位置。
 
     `swap` 是默认交接点。rhythm_swap 单独控制鼓和低频，主唱与旋律时序不变。
@@ -299,6 +300,9 @@ def envelopes(n: int, swap: float = 0.5, sr: int = 44100,
         # 延后的是 B 整段音源,前置样本由 render 补零;包络使用同一条时间轴。
         bu = np.clip((u - b_delay) / max(1.0 - b_delay, 1e-6), 0.0, 1.0)
         out["b_inst"] = np.sin(bu * np.pi / 2)
+        if hold_a_inst_until_b:
+            # 专业 DJ 等功率托底：B 旋律尚未进场前保持 A 旋律满功率，B 入场后等功率交接，消除 -1.6 dB 中频凹坑
+            out["a_inst"] = np.cos(bu * np.pi / 2)
         unload = max(BASS_SWAP_A_DRUM_UNLOAD, b_delay)
         out["a_drums"] = 1.0 - _smoothstep((u - unload) / max(beat - unload, 1e-6))
         out["b_drums"] = _smoothstep((u - b_delay) / max(beat - b_delay, 1e-6))

@@ -15,6 +15,14 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/desktop/target/release/autodj-desktop" "$APP/Contents/MacOS/Auto-DJ"
 chmod +x "$APP/Contents/MacOS/Auto-DJ"
 
+# Ensure macOS AppIcon.icns exists and bundle it into Resources
+if [ ! -f "$ROOT/desktop/assets/AppIcon.icns" ] && [ -x "$ROOT/.venv/bin/python" ]; then
+  "$ROOT/.venv/bin/python" "$ROOT/desktop/generate_icon.py"
+fi
+if [ -f "$ROOT/desktop/assets/AppIcon.icns" ]; then
+  cp "$ROOT/desktop/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
 # Write wrapper launcher so Finder double-click always finds AUTODJ_ROOT
 mv "$APP/Contents/MacOS/Auto-DJ" "$APP/Contents/MacOS/autodj-desktop-bin"
 cat > "$APP/Contents/MacOS/Auto-DJ" <<EOF
@@ -32,6 +40,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleExecutable</key><string>Auto-DJ</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>com.autodj.console</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Auto-DJ</string>
@@ -45,5 +54,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+touch "$APP"
 echo "Built native macOS app bundle: $APP"
-ls -lh "$APP/Contents/MacOS/"
+ls -lh "$APP/Contents/MacOS/" "$APP/Contents/Resources/"

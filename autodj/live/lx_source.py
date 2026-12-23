@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -143,7 +144,7 @@ def download_track(track_id: str, title: str, artist: str = "") -> Path:
     if dst.exists() and dst.stat().st_size > 1_500_000:
         return dst
 
-    tmp = dst.with_suffix(".part")
+    tmp = dst.with_name(f"{dst.stem}.{threading.get_ident()}.part")
     errors: list[str] = []
     for src_name, audio_url in _iter_audio_urls(track_id, errors):
         try:

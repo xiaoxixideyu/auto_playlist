@@ -1,0 +1,1170 @@
+"""实时智能 DJ 台主控状态机与后台调度器（LiveDJController）。
+
+职责划分：
+  - 管理 Deck A / Deck B 状态、待播/待定队列、后台异步分析线程与交接调度循环；
+  - 集成个人本地曲库（LibraryManager）与强力自动续歌引擎（AutopilotEngine）；
+  - 驱动 Rust CoreAudio 实时声卡引擎（或测试环境的软件时钟兜底）；
+  - 严格隔离锁粒度：所有重度计算（Demucs、CLAP、plan_transition、Rubber Band 渲染、
+    网络下载）一律在 `self._lock` 之外执行；`_tick_schedule` 与 `mix_now` 通过专用
+    `self._render_lock` 互斥，杜绝并发竞态与重复交接记录。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import pyloudnorm
+
+from autodj import io
+from autodj.analyze.asr_phrases import extract_track_asr_phrases, has_cached_asr_phrases
+from autodj.analyze.genre import populate_genre_features
+from autodj.clip import _clip_from_start, _populate_clip_features, choose_clip
+from autodj.energy import acoustic_energy_vector
+from autodj.live import lx_source, recommend
+from autodj.live.audio_bridge import RustAudioBridge, SoftClockBridge
+from autodj.live.autopilot import (
+    AUTOPILOT_MODES,
+    AutopilotContext,
+    AutopilotEngine,
+    audition_track,
+    compute_centroid_embedding,
+)
+from autodj.live.critic import TransitionCritic, extract_plan_features
+from autodj.live.levels import live_track_gain, live_vocal_balance
+from autodj.live.library import BUILTIN_DOWNLOADS_ID, IndexedTrack, LibraryManager
+from autodj.live.queue import LiveQueue, QueueItem, TrackStatus
+from autodj.live.renderer import (
+    DeckRenderState,
+    HandoffChunk,
+    render_first_deck,
+    render_handoff_segment,
+    render_short_handoff,
+)
+from autodj.phrases import asr_phrase_scope
+from autodj.pipeline import analyze_track
+from autodj.preferences import FEEDBACK, accepted_pairs, clean_name, rejected_pairs
+from autodj.render import plan_transition
+
+
+def _waveform_peaks(track, clip, bins: int = 160) -> list[dict]:
+    """生成轻量缩略波形供前端 Canvas 渲染。"""
+    c = getattr(track, "curves", None)
+    audio = getattr(track, "audio", None)
+    sr = getattr(track, "sr", 44100)
+    if audio is None or clip is None or clip.end <= clip.start:
+        return []
+    i0 = max(0, int(clip.start * sr))
+    i1 = min(len(audio), int(clip.end * sr))
+    seg = audio[i0:i1]
+    if len(seg) < bins:
+        return []
+    mono = seg.mean(axis=1)
+    edges = np.linspace(0, len(mono), bins + 1, dtype=int)
+    peaks = [float(np.sqrt(np.mean(mono[a:b] ** 2))) for a, b in zip(edges[:-1], edges[1:])]
+    mx = max(max(peaks), 1e-6)
+    times = np.linspace(clip.start, clip.end, bins)
+    out = []
+    for pk, t in zip(peaks, times):
+        voc = 0.0
+        if c is not None and len(c.bars):
+            bi = int(np.clip(np.searchsorted(c.bars, t) - 1, 0, len(c.bars) - 1))
+            voc = float(c.vocal[bi])
+        out.append({"a": round(pk / mx, 3), "v": round(voc, 2)})
+    return out
+
+
+class LiveDJController:
+    """把 LiveQueue + 后台并发分析 + 自动提前交接渲染 + Rust 实时音频引擎粘合在一起。"""
+
+    def __init__(
+        self,
+        *,
+        sr: int = io.SAMPLE_RATE,
+        use_rust_engine: bool = True,
+        library_manager: LibraryManager | None = None,
+        start_library_indexer: bool = True,
+    ):
+        self.sr = int(sr)
+        self.queue = LiveQueue(clip_target_sec=110.0, enable_genre_gate=True)
+        self._lock = threading.RLock()
+        self._render_lock = threading.Lock()
+        self._feedback_lock = threading.Lock()
+
+        self.deck_a: DeckRenderState | None = None
+        self.pending_handoff: HandoffChunk | None = None
+        self.pending_deck_b: QueueItem | None = None
+        self.transitions: list[dict] = []
+        self.events: list[dict] = []
+        self._waveforms: dict[str, list[dict]] = {}
+        self._stop_flag = threading.Event()
+        self._user_paused = False
+        self._analyze_queue: list[QueueItem] = []
+        self._analyzing_item: QueueItem | None = None
+        self._analyze_cond = threading.Condition()
+        self._rendering_handoff = False
+        self._analyzing_active = False
+        self.auto_fill_mode = "off"  # off | local | hybrid | online
+        self._last_autofill_ts = 0.0
+        self._last_upgrade_ts = 0.0
+        self._autofill_in_flight = False
+        self._autopilot_status = ""
+        self._session_seed_embs: list[np.ndarray] = []
+
+        self.library = library_manager or LibraryManager(on_log=self._log)
+        self.critic = TransitionCritic()
+        self.rl_policy = None
+        # 仅在磁盘已存在训练好的路线 B 策略文件时才按需延迟加载 PyTorch，保持服务毫秒级冷启动
+        if (self.library.config_dir / "rl_policy.pt").is_file():
+            try:
+                from autodj.rl.policy import TransitionRLPolicy
+                pol = TransitionRLPolicy(model_path=self.library.config_dir / "rl_policy.pt")
+                if pol.trained and bool(pol.meta.get("live_deploy_ready", False)):
+                    self.rl_policy = pol
+            except Exception:
+                self.rl_policy = None
+        if not self.critic.active and FEEDBACK.is_file():
+            try:
+                self.critic.fit_from_feedback_file(FEEDBACK, save=False)
+            except Exception:
+                pass
+        self.autopilot = AutopilotEngine(
+            self.library,
+            on_log=self._log,
+            on_status=self._set_autopilot_status,
+        )
+
+        rust = RustAudioBridge(sr=self.sr)
+        if use_rust_engine and rust.available and rust.start():
+            self.audio = rust
+        else:
+            self.audio = SoftClockBridge(sr=self.sr)
+
+        self._analyze_thread = threading.Thread(target=self._analyze_loop, daemon=True, name="dj-analyzer")
+        self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="dj-scheduler")
+        self._analyze_thread.start()
+        self._scheduler_thread.start()
+        if start_library_indexer:
+            self.library.start_background_indexer(is_busy=self._is_analysis_busy)
+            self._asr_thread = threading.Thread(target=self._asr_prewarm_loop, daemon=True, name="dj-asr-prewarmer")
+            self._asr_thread.start()
+        else:
+            self._asr_thread = None
+
+    @property
+    def auto_fill(self) -> bool:
+        return self.auto_fill_mode != "off"
+
+    @auto_fill.setter
+    def auto_fill(self, enabled: bool) -> None:
+        self.auto_fill_mode = "hybrid" if enabled else "off"
+
+    def _set_autopilot_status(self, text: str) -> None:
+        self._autopilot_status = text
+
+    def _is_analysis_busy(self) -> bool:
+        return (
+            bool(self._analyze_queue)
+            or self._analyzing_active
+            or self._rendering_handoff
+            or self._autofill_in_flight
+        )
+
+    def _log(self, msg: str, level: str = "info") -> None:
+        with self._lock:
+            self.events.append({"ts": time.time(), "level": level, "msg": msg})
+            if len(self.events) > 80:
+                self.events = self.events[-80:]
+
+    def _active_paths_locked(self) -> set[str]:
+        active: list[QueueItem] = [
+            it for it in (
+                [self.queue.playing, self.queue.cued, self._analyzing_item]
+                + list(self.queue.upcoming)
+                + list(self.queue.parked)
+                + list(self._analyze_queue)
+            )
+            if it is not None
+        ]
+        out: set[str] = set()
+        for it in active:
+            try:
+                out.add(str(it.path.resolve()))
+            except OSError:
+                out.add(str(it.path))
+        return out
+
+    def _active_titles_locked(self) -> list[str]:
+        active: list[QueueItem] = [
+            it for it in (
+                [self.queue.playing, self.queue.cued, self._analyzing_item]
+                + list(self.queue.upcoming)
+                + list(self.queue.parked)
+                + list(self._analyze_queue)
+            )
+            if it is not None
+        ]
+        return [it.title for it in active if it.title]
+
+    def enqueue_paths(
+        self,
+        paths: list[Path],
+        *,
+        auto_added: bool = False,
+        replaces_id: str | None = None,
+    ) -> list[dict]:
+        """将音频文件送入后台分析队列，自动过滤无效文件及同路径/同名（含不同版本搬运）的重复曲目。"""
+        created = []
+        skipped_dup = 0
+        with self._lock:
+            active_paths = self._active_paths_locked()
+            active_titles = self._active_titles_locked()
+            for idx, p in enumerate(paths):
+                if not p.is_file() or p.suffix.lower() not in io.AUDIO_SUFFIXES:
+                    continue
+                rp = str(p.resolve())
+                cand_title = clean_name(p.stem)
+                if rp in active_paths or any(recommend.is_same_song(cand_title, t) for t in active_titles):
+                    skipped_dup += 1
+                    continue
+                active_paths.add(rp)
+                active_titles.append(cand_title)
+                item = self.queue.add_pending(
+                    p,
+                    auto_added=auto_added,
+                    replaces_id=(replaces_id if idx == 0 else None),
+                )
+                created.append(item.to_dict())
+                with self._analyze_cond:
+                    self._analyze_queue.append(item)
+                    self._analyze_cond.notify_all()
+        if created and not auto_added:
+            self._log(f"已拖入 {len(created)} 首歌曲，正在后台分析节拍、分轨、曲风与句界…")
+        elif skipped_dup > 0 and not auto_added:
+            self._log(f"忽略 {skipped_dup} 首已在播放或待播队列中的重复曲目")
+        return created
+
+    def _analyze_loop(self) -> None:
+        meter = pyloudnorm.Meter(self.sr)
+        while not self._stop_flag.is_set():
+            with self._analyze_cond:
+                while not self._analyze_queue and not self._stop_flag.is_set():
+                    self._analyze_cond.wait(timeout=0.5)
+                if self._stop_flag.is_set():
+                    return
+                item = self._analyze_queue.pop(0)
+                self._analyzing_item = item
+                self._analyzing_active = True
+            try:
+                t0 = time.time()
+                with asr_phrase_scope(True):
+                    # 全部重度计算（节拍、分轨、CLAP、LUFS、波形、能量 FFT、音色/9 维律动、首曲渲染）
+                    # 一律在 self._lock 之外完成，把锁内临界区从 ~720ms 压到 <2ms，彻底消除 UI 卡顿
+                    track = analyze_track(item.path, self.sr, meter)
+                    populate_genre_features([track])
+                    with self._lock:
+                        will_be_first = self.deck_a is None and self.queue.playing is None
+                    clip = (
+                        _clip_from_start(track, self.queue.clip_target_sec)
+                        if will_be_first else choose_clip(track, self.queue.clip_target_sec)
+                    )
+                    gain = live_track_gain(track, clip)
+                    balance = live_vocal_balance(track, clip)
+                    waveform = _waveform_peaks(track, clip)
+                    acoustic_energy_vector(track, clip)
+                    _populate_clip_features([track], [clip])
+                    pre_first_deck = (
+                        render_first_deck(track, item.path, clip, gain, balance)
+                        if will_be_first else None
+                    )
+
+                    need_first_splice: DeckRenderState | None = None
+                    with self._lock:
+                        was_empty = self.deck_a is None
+                        if was_empty != will_be_first:
+                            clip = (
+                                _clip_from_start(track, self.queue.clip_target_sec)
+                                if was_empty else choose_clip(track, self.queue.clip_target_sec)
+                            )
+                            gain = live_track_gain(track, clip)
+                            balance = live_vocal_balance(track, clip)
+                            waveform = _waveform_peaks(track, clip)
+                            pre_first_deck = None
+                        self.queue.register_analyzed(
+                            item, track, is_first=was_empty,
+                            clip=clip, gain=gain, balance=balance,
+                        )
+                        # 记录用户手动点播/开场曲的 CLAP 语义作为本场种子锚点（保留最近 3 首手动曲），防止自动续歌步步漂移
+                        if not item.auto_added and item.status != TrackStatus.PARKED:
+                            emb = getattr(track, "genre_embedding", None)
+                            if emb is not None:
+                                if was_empty:
+                                    self._session_seed_embs = [np.asarray(emb, dtype=np.float32)]
+                                else:
+                                    self._session_seed_embs.append(np.asarray(emb, dtype=np.float32))
+                                    if len(self._session_seed_embs) > 3:
+                                        self._session_seed_embs = self._session_seed_embs[-3:]
+                        if item.clip is not None:
+                            self._waveforms[item.id] = waveform
+                        if was_empty and self.queue.playing is item:
+                            self.deck_a = pre_first_deck or render_first_deck(
+                                item.track, item.path, item.clip, item.gain, item.balance
+                            )
+                            need_first_splice = self.deck_a
+                            self._user_paused = False
+                            self._last_autofill_ts = 0.0
+                            self._log(f"开播 Deck A：{item.title}（{track.grid.bpm:.1f} BPM）")
+                        elif item.status == TrackStatus.PARKED:
+                            self._log(f"已移入待定区：{item.title} — {item.park_reason}", level="warn")
+                        else:
+                            replaced_title: str | None = None
+                            if item.replaces_id:
+                                old_it = next(
+                                    (u for u in self.queue.upcoming
+                                     if u.id == item.replaces_id and u.id != self.queue.pinned_next_id),
+                                    None,
+                                )
+                                if old_it is not None:
+                                    replaced_title = old_it.title
+                                    if old_it.track is not None:
+                                        old_it.track.audio = None
+                                    self._waveforms.pop(old_it.id, None)
+                                    self.queue.remove(old_it.id)
+                                item.replaces_id = None
+                            if replaced_title:
+                                self._log(f"✨ 队列优胜劣汰：用「{item.title}」替换掉偏弱曲目「{replaced_title}」")
+                            else:
+                                self._log(f"就绪：{item.title}（{track.grid.bpm:.1f} BPM · {time.time()-t0:.1f}s）")
+                        clip_energy = float(item.clip.energy) if item.clip is not None else None
+                    # 首曲 PCM 推入 Rust 声卡也在锁外执行，绝不卡住 WebSocket 推送
+                    if need_first_splice is not None:
+                        self.audio.splice(0, need_first_splice.audio)
+                        self.audio.play()
+                    # 锁外回写曲库 SQLite，把已完整分轨分析的曲目升级为 Tier 2「⚡ 秒接」
+                    try:
+                        self.library.record_analyzed_track(item.path, track, energy=clip_energy)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                item.status = TrackStatus.ERROR
+                item.error = str(exc)
+                self._log(f"分析失败 {item.title}: {exc}", level="error")
+            finally:
+                with self._lock:
+                    self._analyzing_item = None
+                    self._analyzing_active = False
+
+    def _asr_prewarm_loop(self) -> None:
+        """后台低优先级 CPU ASR 预热线程：提前为在播与队首曲目建好句界缓存，不占 MPS GPU。
+
+        这样当 _tick_schedule 锁歌时两侧句界几乎必然已命中缓存，规划+渲染仅需 ~1.5 秒，
+        彻底消除因临时跑 30 秒 Whisper 错过 ramp_at 而被迫退化成 4 秒 tail_crossfade 的问题。
+        """
+        self._stop_flag.wait(2.5)
+        while not self._stop_flag.is_set():
+            target_track = None
+            with self._lock:
+                if not self._analyze_queue:
+                    cands = [
+                        it for it in (
+                            [self.queue.playing, self.queue.cued]
+                            + list(self.queue.upcoming[:2])
+                        )
+                        if it is not None and it.track is not None
+                    ]
+                    for it in cands:
+                        tr = it.track
+                        if (
+                            getattr(tr, "audio", None) is not None
+                            and getattr(tr, "source_path", None) is not None
+                            and Path(tr.source_path).is_file()
+                            and not has_cached_asr_phrases(tr)
+                        ):
+                            target_track = tr
+                            break
+            if target_track is None:
+                self._stop_flag.wait(1.5)
+                continue
+            try:
+                extract_track_asr_phrases(target_track)
+            except Exception:
+                pass
+            self._stop_flag.wait(0.25)
+
+    def _scheduler_loop(self) -> None:
+        """核心自动 Mix 调度循环：提前预渲染 Deck A → Deck B 并精确 Splice 进 Rust 引擎。"""
+        while not self._stop_flag.is_set():
+            try:
+                self._tick_schedule()
+                self._maybe_autofill()
+            except Exception as exc:
+                self._log(f"自动调度异常: {exc}", level="error")
+            time.sleep(0.35)
+
+    def _build_autopilot_context_locked(self, *, anchor_override: QueueItem | None = None) -> AutopilotContext:
+        """为自动续歌构造双锚点上下文：指定锚点（默认队尾）控 BPM 衔接，最近 5 首均值向量防止曲风漂移。"""
+        tail_item = (
+            anchor_override
+            or (self.queue.upcoming[-1] if self.queue.upcoming else None)
+            or self.queue.cued
+            or self.queue.playing
+        )
+        anchor = recommend.RecommendAnchor(
+            title=tail_item.title if tail_item else "",
+            bpm=float(tail_item.track.grid.bpm) if (tail_item and tail_item.track) else None,
+            genre=getattr(tail_item.track, "genre_label", None) if (tail_item and tail_item.track) else None,
+            vibe_mode=self.queue.vibe_mode,
+            genre_embedding=getattr(tail_item.track, "genre_embedding", None)
+            if (tail_item and tail_item.track) else None,
+            vocal_tonal=getattr(tail_item.track, "vocal_tonal", None)
+            if (tail_item and tail_item.track) else None,
+        )
+        recent_chain = [
+            it for it in (
+                list(self.queue.history[-4:])
+                + [self.queue.playing, self.queue.cued]
+                + list(self.queue.upcoming)
+            )
+            if it is not None
+        ]
+        recent_embs = [
+            getattr(it.track, "genre_embedding", None)
+            for it in recent_chain[-5:]
+            if it.track is not None
+        ]
+        centroid = compute_centroid_embedding([e for e in recent_embs if e is not None])
+        seed_emb = compute_centroid_embedding(self._session_seed_embs)
+        recent_artists = [recommend.parse_artist_title(it.title)[0] for it in recent_chain[-6:]]
+
+        all_items = [
+            it for it in (
+                [self.queue.playing, self.queue.cued, self._analyzing_item]
+                + list(self.queue.upcoming)
+                + list(self.queue.parked)
+                + list(self.queue.history)
+                + list(self._analyze_queue)
+            )
+            if it is not None
+        ]
+        return AutopilotContext(
+            anchor=anchor,
+            session_centroid_emb=centroid,
+            session_seed_emb=seed_emb,
+            recent_artists=[a for a in recent_artists if a],
+            exclude_titles={it.title for it in all_items},
+            exclude_paths={str(it.path) for it in all_items},
+        )
+
+    @staticmethod
+    def _queue_item_as_indexed(it: QueueItem) -> IndexedTrack:
+        art, song = recommend.parse_artist_title(it.title)
+        t = it.track
+        return IndexedTrack(
+            path=str(it.path),
+            library_id="",
+            title=it.title,
+            artist=art,
+            song=song or it.title,
+            norm_key=recommend.normalize_song_key(it.title),
+            song_key="",
+            duration_sec=None,
+            bpm=float(t.grid.bpm) if (t and getattr(t, "grid", None)) else None,
+            genre_label=getattr(t, "genre_label", None) if t else None,
+            energy=float(it.clip.energy) if it.clip else None,
+            clap_emb=getattr(t, "genre_embedding", None) if t else None,
+            tier=2,
+            vocal_tonal=getattr(t, "vocal_tonal", None) if t else None,
+            bpm_conf=float(getattr(t.grid, "confidence", 0.8)) if (t and getattr(t, "grid", None)) else None,
+        )
+
+    def _maybe_autofill(self) -> None:
+        """持续智能优化待播池（4 首高水位 + 短板优胜劣汰换血）：
+          1. 水位不足 4 首：Deck B 未锁定时急补最优 1 首，之后按 2 首/批并发试音择优补齐；
+          2. 满 4 首后持续质量巡检：若池内存在衔接代价明显偏高的自动续歌短板（如切换情绪模式后），
+             静默并发淘新歌，仅当找到明显更优的新曲并在新曲分析就绪后才原子替换掉旧短板。
+        """
+        mode = self.auto_fill_mode
+        if mode == "off":
+            return
+        now = time.time()
+        target_watermark = 4
+        with self._lock:
+            if (
+                self._autofill_in_flight
+                or self.deck_a is None
+                or len(self._analyze_queue) > 0
+                or (now - self._last_autofill_ts) < 6.0
+            ):
+                return
+            urgent = self.queue.cued is None and len(self.queue.upcoming) == 0
+            if urgent and self._analyzing_active:
+                return
+            in_pipeline = len(self.queue.upcoming) + len(self._analyze_queue) + (1 if self._analyzing_active else 0)
+            deficit = target_watermark - in_pipeline
+
+            upgrade_target: tuple[QueueItem, QueueItem | None, float] | None = None
+            if deficit <= 0:
+                if self._analyzing_active or (now - self._last_upgrade_ts) < 25.0:
+                    return
+                upgrade_target = self.queue.weakest_replaceable_upcoming(min_cost=7.5)
+                if upgrade_target is None:
+                    return
+                worst_item, prev_anchor, _ = upgrade_target
+                self._autofill_in_flight = True
+                self._last_autofill_ts = now
+                self._last_upgrade_ts = now
+                ctx = self._build_autopilot_context_locked(anchor_override=prev_anchor)
+                worst_ok, worst_score, _ = audition_track(self._queue_item_as_indexed(worst_item), ctx)
+                want = 1
+            else:
+                want = 1 if urgent else min(2, deficit)
+                self._autofill_in_flight = True
+                self._last_autofill_ts = now
+                ctx = self._build_autopilot_context_locked()
+                worst_ok, worst_score = True, 99.0
+
+        def _worker() -> None:
+            try:
+                picks = self.autopilot.pick_batch(ctx, mode, want=want)
+                valid_picks = [p for p in picks if p.path.is_file()]
+                if not valid_picks or self.auto_fill_mode == "off":
+                    return
+                if upgrade_target is not None:
+                    worst_item = upgrade_target[0]
+                    cand = valid_picks[0]
+                    # 严格择优门槛：只有新候选显著优于原短板曲（或原短板已不满足新情绪/门禁）才触发换血
+                    if worst_ok and cand.score > worst_score - 0.04:
+                        return
+                    self.enqueue_paths([cand.path], auto_added=True, replaces_id=worst_item.id)
+                    self._log(
+                        f"✨ 发现更搭替代曲：{cand.title}（{cand.reason}），分析完成后将自动替换「{worst_item.title}」"
+                    )
+                    return
+
+                self.enqueue_paths([p.path for p in valid_picks], auto_added=True)
+                for p in valid_picks:
+                    tag = "🌐 在线优选" if p.source == "online" else "⚡ 自动续歌"
+                    self._log(f"{tag}：{p.title}（{p.reason}）")
+            except Exception as exc:
+                self._log(f"自动续歌异常：{exc}", level="warn")
+            finally:
+                with self._lock:
+                    self._autofill_in_flight = False
+                    self._autopilot_status = ""
+
+        threading.Thread(target=_worker, daemon=True, name="dj-autopilot").start()
+
+    def _advance_deck_locked(self, next_state: DeckRenderState) -> None:
+        """把 Deck B 晋升为 Deck A，并立即释放已播完旧曲目的 PCM 与波形缓存。"""
+        self.deck_a = next_state
+        _, retired_id = self.queue.advance_to_cued()
+        if retired_id is not None:
+            self._waveforms.pop(retired_id, None)
+        self.pending_handoff = None
+        self.pending_deck_b = None
+
+    def _commit_handoff(
+        self,
+        a_state: DeckRenderState,
+        nxt: QueueItem,
+        chunk: HandoffChunk,
+        cur_sec: float,
+        *,
+        replace_pending: bool = False,
+        critic_meta: dict[str, Any] | None = None,
+    ) -> None:
+        """在 `_render_lock` 保护下将交接 PCM 送入音频引擎（不持 UI 主锁 `self._lock`），再瞬间更新状态。"""
+        splice_sample = int(round(chunk.replace_from_mix_sec * self.sr))
+        combined = np.vstack([chunk.ramp_pcm, chunk.crossfade_pcm, chunk.b_body_pcm])
+        self.audio.splice(splice_sample, combined)
+        if not self._user_paused:
+            self.audio.play()
+
+        tr = chunk.transition
+        tr_dict = {
+            "from": clean_name(tr.from_track),
+            "to": clean_name(tr.to_track),
+            "at": round(tr.at, 2),
+            "ramp_start": round(tr.ramp_start or tr.at, 2),
+            "crossfade_end": round(tr.crossfade_end or tr.at, 2),
+            "rhythm_at": round(tr.rhythm_at, 2) if tr.rhythm_at else None,
+            "tech": tr.tech,
+            "bpm_from": round(tr.bpm_from, 1),
+            "bpm_to": round(tr.bpm_to, 1),
+            "speed_pct": round((tr.ratio - 1.0) * 100.0, 1),
+            "first_line": (tr.vocal_entry or {}).get("phrase_text", ""),
+            "first_word_sec": round((tr.vocal_entry or {}).get("mix_sec", 0.0), 2)
+            if tr.vocal_entry and tr.vocal_entry.get("mix_sec") else None,
+        }
+        if critic_meta:
+            tr_dict["critic_score"] = critic_meta.get("score")
+            tr_dict["critic_candidates"] = critic_meta.get("candidates")
+            tr_dict["critic_variant"] = critic_meta.get("variant")
+            if critic_meta.get("features"):
+                tr_dict["plan_features"] = critic_meta["features"]
+        xf_end = tr.crossfade_end or tr.at
+        with self._lock:
+            if (
+                replace_pending
+                and self.transitions
+                and self.transitions[-1].get("from") == tr_dict["from"]
+                and self.transitions[-1].get("to") == tr_dict["to"]
+                and float(self.transitions[-1].get("at", 0.0)) > cur_sec - 0.5
+            ):
+                self.transitions[-1] = tr_dict
+            else:
+                self.transitions.append(tr_dict)
+
+            if len(chunk.crossfade_pcm) == 0 and cur_sec >= xf_end - 0.05:
+                self._advance_deck_locked(chunk.next_state)
+                self._log(f"无缝续播：{tr_dict['to']}（当前曲目已播完，直接接续下一首）")
+            else:
+                self.pending_handoff = chunk
+                self.pending_deck_b = nxt
+                critic_note = ""
+                if critic_meta and critic_meta.get("score") is not None:
+                    pct_sc = int(round(float(critic_meta["score"]) * 100))
+                    n_cand = int(critic_meta.get("candidates") or 1)
+                    critic_note = f"，AI 裁判 {n_cand} 选 1 · {pct_sc}%"
+                self._log(
+                    f"已锁定丝滑交接：{tr_dict['from']} → {tr_dict['to']} "
+                    f"（{tr_dict['tech']}{critic_note}，{tr_dict['speed_pct']:+.1f}%，将于 {int(tr.at)//60}:{int(tr.at)%60:02d} 切入）"
+                )
+
+    def _tick_schedule(self) -> None:
+        if not self._render_lock.acquire(blocking=False):
+            return
+        try:
+            with self._lock:
+                if self.deck_a is None:
+                    return
+                tel = self.audio.telemetry
+                playhead_sec = float(tel.get("sample", 0)) / self.sr
+                total_sec = float(tel.get("total_samples", 0)) / self.sr
+
+                # 若新音频已拼入但引擎此前在尾端自动停机且非用户暂停，立刻恢复播放
+                if not self._user_paused and not tel.get("playing") and playhead_sec + 0.5 < total_sec:
+                    self.audio.play()
+
+                # 1. 若已有预渲染交接，且播放头已经越过 crossfade_end，则正式把 Deck B 晋升为 Deck A
+                if self.pending_handoff is not None:
+                    xf_end = self.pending_handoff.transition.crossfade_end or 0.0
+                    if playhead_sec >= xf_end:
+                        self._advance_deck_locked(self.pending_handoff.next_state)
+                        if self.queue.playing:
+                            self._log(f"交接完成，当前主播：{self.queue.playing.title}")
+                    return
+
+                # 2. 尚未预备交接且存在已锁定 cued 或待播 upcoming：立刻锁定并预渲染 Deck A → Deck B
+                #    注意：长渐变速（12~16 小节）+ 4 小节交接 + ASR 缓存可能占用 45~75 秒；
+                #    延迟锁定过晚会导致 ramp_at 落到播放头之后而频繁降级为 4 秒硬 tail_crossfade。
+                #    这里在剩余 > 78 秒时留出早期动态换歌窗口，进入 78 秒内立刻预留充足余量走完整分轨混音。
+                if self.queue.cued is None and not self.queue.upcoming:
+                    return
+                deck_a_end_mix = self.deck_a.mix_body_start_sec + len(self.deck_a.audio) / self.sr
+                remaining_mix = deck_a_end_mix - playhead_sec
+                if self.queue.cued is None:
+                    self.queue.reorder_upcoming()
+                    if remaining_mix > 78.0:
+                        return
+                nxt = self.queue.cue_next()
+                if nxt is None or nxt.track is None or nxt.clip is None:
+                    return
+                a_state = self.deck_a
+
+            # 先判断并预热未缓存的 ASR（在读取最新 playhead / safe_floor 之前完成！），
+            # 防止 Whisper 耗时 20~35s 导致 safe_floor 过期、ramp_at 落到播放头之后而触发 tail_crossfade。
+            need_asr = (
+                int(not has_cached_asr_phrases(a_state.track))
+                + int(not has_cached_asr_phrases(nxt.track))
+            )
+            use_asr = need_asr == 0 or remaining_mix >= (28.0 * need_asr + 20.0)
+            if use_asr and need_asr > 0:
+                for tr_warm in (a_state.track, nxt.track):
+                    if not has_cached_asr_phrases(tr_warm):
+                        try:
+                            extract_track_asr_phrases(tr_warm)
+                        except Exception:
+                            pass
+
+            # 预热完成后重新采样精确的 playhead 与 safe_floor，保证后续规划+渲染仅 ~1.5s
+            playhead_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
+            remaining_mix = deck_a_end_mix - playhead_sec
+            cur_local = a_state.body_start_sec + max(0.0, playhead_sec - a_state.mix_body_start_sec)
+            safe_floor = max(a_state.a_floor, cur_local + 4.5)
+
+            def _plan_and_render(floor_sec: float) -> tuple[HandoffChunk, dict[str, Any] | None]:
+                with asr_phrase_scope(use_asr):
+                    b_gain_db = float(20.0 * np.log10(max(nxt.gain, 1e-12)))
+                    recent = [t["tech"] for t in self.transitions[-2:]]
+                    rl_variant = "baseline"
+                    if self.rl_policy is not None and self.rl_policy.trained and bool(self.rl_policy.meta.get("live_deploy_ready", False)):
+                        from autodj.rl.env import apply_action_and_plan, extract_pair_state
+                        s_vec = extract_pair_state(a_state.track, nxt.track, a_state.clip, nxt.clip)
+                        act, _ = self.rl_policy.select_action(s_vec, greedy=True)
+                        rl_variant = f"rl:{act.name}"
+                        base_plan = apply_action_and_plan(
+                            act, a_state.track, nxt.track, a_state.clip, nxt.clip,
+                            a_state.gain_db, b_gain_db, floor_sec,
+                            a_state.balance, nxt.balance, recent=recent,
+                        )
+                    else:
+                        base_plan = plan_transition(
+                            a_state.track, nxt.track, a_state.clip, nxt.clip,
+                            a_state.gain_db, b_gain_db, floor_sec,
+                            a_state.balance, nxt.balance, recent=recent,
+                        )
+                    rendered = render_handoff_segment(
+                        a_state, nxt.track, nxt.path, nxt.clip,
+                        nxt.gain, nxt.balance, base_plan,
+                    )
+                    meta: dict[str, Any] | None = None
+                    try:
+                        feat = extract_plan_features(
+                            a_state.track, nxt.track, base_plan,
+                            a_state.gain_db, b_gain_db, a_state.balance, nxt.balance,
+                        )
+                        sc, _, _ = self.critic.score_features(feat)
+                        meta = {
+                            "score": round(sc, 4),
+                            "candidates": 1,
+                            "variant": rl_variant,
+                            "features": feat,
+                        }
+                    except Exception:
+                        meta = None
+                    return rendered, meta
+
+            self._rendering_handoff = True
+            critic_meta: dict[str, Any] | None = None
+            try:
+                chunk: HandoffChunk | None = None
+                if remaining_mix < 2.0:
+                    chunk = render_short_handoff(
+                        a_state, nxt.track, nxt.path, nxt.clip,
+                        nxt.gain, nxt.balance, playhead_sec,
+                    )
+                else:
+                    try:
+                        chunk, critic_meta = _plan_and_render(safe_floor)
+                    except Exception as exc:
+                        if remaining_mix < 25.0:
+                            cur_now = float(self.audio.telemetry.get("sample", 0)) / self.sr
+                            chunk = render_short_handoff(
+                                a_state, nxt.track, nxt.path, nxt.clip,
+                                nxt.gain, nxt.balance, cur_now,
+                            )
+                        else:
+                            with self._lock:
+                                if self.queue.cued is nxt:
+                                    self.queue.cued = None
+                                    nxt.status = TrackStatus.PARKED
+                                    nxt.park_reason = f"无法生成稳定交接：{exc}"
+                                    self.queue.parked.append(nxt)
+                                self._log(f"跳过不可衔接曲目 {nxt.title}: {exc}", level="warn")
+                            return
+
+                # 若首次渲染落点略晚于当前播放头但 Deck A 仍有充裕余量（≥22s），
+                # 立刻用已热缓存重算 1 次最新 safe_floor（~1.5s），绝不轻率退化为 tail_crossfade。
+                cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
+                if (
+                    self.deck_a is a_state
+                    and len(chunk.ramp_pcm) + len(chunk.crossfade_pcm) > 0
+                    and cur_sec >= chunk.replace_from_mix_sec - 0.3
+                    and (deck_a_end_mix - cur_sec) >= 22.0
+                ):
+                    try:
+                        fresh_local = a_state.body_start_sec + max(0.0, cur_sec - a_state.mix_body_start_sec)
+                        chunk2, meta2 = _plan_and_render(max(a_state.a_floor, fresh_local + 5.0))
+                        cur_sec2 = float(self.audio.telemetry.get("sample", 0)) / self.sr
+                        if cur_sec2 < chunk2.replace_from_mix_sec - 0.3:
+                            chunk, critic_meta = chunk2, meta2
+                    except Exception:
+                        pass
+            finally:
+                self._rendering_handoff = False
+
+            cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
+            if self.deck_a is not a_state:
+                return
+            if cur_sec < chunk.replace_from_mix_sec - 0.3 or (
+                len(chunk.ramp_pcm) == 0 and len(chunk.crossfade_pcm) == 0
+            ):
+                self._commit_handoff(a_state, nxt, chunk, cur_sec, critic_meta=critic_meta)
+                return
+
+            fallback = render_short_handoff(
+                a_state, nxt.track, nxt.path, nxt.clip,
+                nxt.gain, nxt.balance, cur_sec,
+            )
+            cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
+            if self.deck_a is not a_state:
+                return
+            if len(fallback.crossfade_pcm) > 0 and cur_sec >= fallback.replace_from_mix_sec - 0.1:
+                fallback = render_short_handoff(
+                    a_state, nxt.track, nxt.path, nxt.clip,
+                    nxt.gain, nxt.balance, max(cur_sec, deck_a_end_mix),
+                )
+            self._commit_handoff(a_state, nxt, fallback, cur_sec)
+        finally:
+            self._render_lock.release()
+
+    def mix_now(self) -> dict:
+        """一键智能提前切歌：锁外规划与渲染，失败自动优雅降级，并原子替换未播到的旧交接。"""
+        with self._render_lock:
+            with self._lock:
+                if self.deck_a is None:
+                    raise ValueError("当前没有正在播放的曲目")
+                playhead_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
+                a_state = self.deck_a
+                cur_local = a_state.body_start_sec + max(0.0, playhead_sec - a_state.mix_body_start_sec)
+                had_pending = self.pending_handoff is not None
+                if self.pending_handoff is not None:
+                    if playhead_sec >= self.pending_handoff.replace_from_mix_sec - 8.0:
+                        return {"status": "already_mixing", "at": self.pending_handoff.transition.at}
+                target = self.queue.cued or self.queue.cue_next()
+                if target is None or target.track is None or target.clip is None:
+                    raise ValueError("队列中没有可切入的下一首曲目")
+                recent = [t["tech"] for t in self.transitions[-2:]]
+
+            # 所有耗时规划与分轨渲染全部在 self._lock 之外执行，异常时平滑降级为短淡入淡出
+            chunk: HandoffChunk | None = None
+            self._rendering_handoff = True
+            try:
+                use_asr = has_cached_asr_phrases(a_state.track) and has_cached_asr_phrases(target.track)
+                try:
+                    with asr_phrase_scope(use_asr):
+                        res = self.queue.plan_mix_now(cur_local, a_state.a_floor, recent_techs=recent)
+                        if res is not None:
+                            target, plan = res
+                            cand = render_handoff_segment(
+                                a_state, target.track, target.path, target.clip,
+                                target.gain, target.balance, plan,
+                            )
+                            cur_after = float(self.audio.telemetry.get("sample", 0)) / self.sr
+                            if cur_after < cand.replace_from_mix_sec - 0.3:
+                                chunk = cand
+                except Exception:
+                    chunk = None
+
+                if chunk is None:
+                    cur_after = float(self.audio.telemetry.get("sample", 0)) / self.sr
+                    chunk = render_short_handoff(
+                        a_state, target.track, target.path, target.clip,
+                        target.gain, target.balance, cur_after,
+                    )
+            finally:
+                self._rendering_handoff = False
+
+            if self.deck_a is not a_state:
+                return {"status": "already_advanced"}
+            cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
+            self._commit_handoff(
+                a_state, target, chunk, cur_sec, replace_pending=had_pending
+            )
+            tr = chunk.transition
+            return {"status": "scheduled", "at": round(tr.at, 2), "to": target.title}
+
+    def record_feedback(self, from_track: str, to_track: str, liked: bool) -> None:
+        """把用户在 DJ 台上点的 👍/👎 连同本次实际衔接特征原子写盘，并立即增量更新 AI 裁判模型。"""
+        vote = "up" if liked else "down"
+        plan_features: dict[str, float] | None = None
+        with self._lock:
+            for tr in reversed(self.transitions):
+                if tr.get("from") == from_track and tr.get("to") == to_track:
+                    tr["feedback"] = vote
+                    if plan_features is None and isinstance(tr.get("plan_features"), dict):
+                        plan_features = dict(tr["plan_features"])
+
+        with self._feedback_lock:
+            FEEDBACK.parent.mkdir(parents=True, exist_ok=True)
+            data = json.loads(FEEDBACK.read_text(encoding="utf-8")) if FEEDBACK.exists() else {"sessions": []}
+            obs: dict[str, Any] = {
+                "from": from_track,
+                "to": to_track,
+                "comment": "live_dj_thumbs_up" if liked else "live_dj_thumbs_down",
+                "issues": [] if liked else ["pair_mismatch"],
+                **({"verdict": "accepted"} if liked else {}),
+            }
+            if plan_features:
+                obs["plan_features"] = plan_features
+            data["sessions"].append({
+                "baseline": "live_dj_console",
+                "date": time.strftime("%Y-%m-%d"),
+                "observations": [obs],
+            })
+            tmp = FEEDBACK.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(FEEDBACK)
+            rejected_pairs.cache_clear()
+            accepted_pairs.cache_clear()
+            # 毫秒级在线 RLHF 增量更新 AI 裁判（仅在真实默认反馈文件或带特征时重训）
+            if plan_features:
+                try:
+                    self.critic.fit_from_feedback_file(FEEDBACK, save=True)
+                except Exception:
+                    pass
+
+        self._log(f"已记录偏好：{'👍 认可' if liked else '👎 避开'} {from_track} → {to_track}")
+
+    def state_snapshot(self) -> dict[str, Any]:
+        # 锁外读取曲库索引进度，避免主锁嵌套曲库 SQLite 锁
+        lib_indexer = self.library.indexer_status()
+        with self._lock:
+            tel = dict(self.audio.telemetry)
+            playhead_sec = float(tel.get("sample", 0)) / self.sr
+            q_snap = self.queue.snapshot()
+            playing_id = q_snap["playing"]["id"] if q_snap["playing"] else None
+            cued_id = q_snap["cued"]["id"] if q_snap["cued"] else None
+
+            deck_a_info = None
+            if self.deck_a is not None and q_snap["playing"]:
+                local_sec = self.deck_a.body_start_sec + max(0.0, playhead_sec - self.deck_a.mix_body_start_sec)
+                clip = self.deck_a.clip
+                progress = float(np.clip((local_sec - clip.start) / max(clip.duration, 1e-3), 0.0, 1.0))
+                mix_zone = None
+                if self.pending_handoff is not None:
+                    tr_a = self.pending_handoff.transition
+                    if tr_a.a_window and len(tr_a.a_window) == 2:
+                        z0 = float(np.clip((tr_a.a_window[0] - clip.start) / max(clip.duration, 1e-3), 0.0, 1.0))
+                        z1 = float(np.clip((tr_a.a_window[1] - clip.start) / max(clip.duration, 1e-3), z0, 1.0))
+                        if z1 > z0 + 0.005:
+                            mix_zone = [round(z0, 4), round(z1, 4)]
+                deck_a_info = {
+                    **q_snap["playing"],
+                    "local_sec": round(local_sec, 2),
+                    "progress": round(progress, 4),
+                    "mix_zone": mix_zone,
+                    "waveform": self._waveforms.get(playing_id, []),
+                }
+
+            deck_b_info = None
+            upcoming_tr = None
+            b_progress = 0.0
+            b_local_sec: float | None = None
+            b_mixing = False
+            if self.pending_handoff is not None:
+                tr = self.pending_handoff.transition
+                b_clip = self.pending_handoff.next_state.clip
+                b_start = float(tr.b_window[0]) if tr.b_window else float(b_clip.start)
+                b_pickup = float(tr.b_vocal_pickup_sec or 0.0)
+                b_enter_mix = float(tr.at) + max(0.0, float(tr.b_delay_sec or 0.0) - b_pickup)
+                if playhead_sec >= float(tr.at):
+                    b_mixing = True
+                if playhead_sec >= b_enter_mix:
+                    b_local_sec = max(float(b_clip.start), b_start - b_pickup) + (playhead_sec - b_enter_mix)
+                    b_progress = float(np.clip(
+                        (b_local_sec - b_clip.start) / max(b_clip.duration, 1e-3), 0.0, 1.0
+                    ))
+                upcoming_tr = {
+                    "from": clean_name(tr.from_track),
+                    "to": clean_name(tr.to_track),
+                    "ramp_start": round(tr.ramp_start or tr.at, 2),
+                    "at": round(tr.at, 2),
+                    "crossfade_end": round(tr.crossfade_end or tr.at, 2),
+                    "rhythm_at": round(tr.rhythm_at, 2) if tr.rhythm_at else None,
+                    "countdown_sec": round(max(0.0, tr.at - playhead_sec), 1),
+                    "tech": tr.tech,
+                    "speed_pct": round((tr.ratio - 1.0) * 100.0, 1),
+                    "first_line": (tr.vocal_entry or {}).get("phrase_text", ""),
+                }
+            if q_snap["cued"]:
+                deck_b_info = {
+                    **q_snap["cued"],
+                    "local_sec": round(b_local_sec, 2) if b_local_sec is not None else None,
+                    "progress": round(b_progress, 4),
+                    "mixing": b_mixing,
+                    "preview": False,
+                    "waveform": self._waveforms.get(cued_id, []),
+                }
+            elif q_snap["upcoming"]:
+                top = q_snap["upcoming"][0]
+                deck_b_info = {
+                    **top,
+                    "local_sec": None,
+                    "progress": 0.0,
+                    "mixing": False,
+                    "preview": True,
+                    "waveform": self._waveforms.get(top["id"], []),
+                }
+
+            return {
+                "telemetry": tel,
+                "playhead_sec": round(playhead_sec, 2),
+                "vibe_mode": q_snap["vibe_mode"],
+                "auto_fill": self.auto_fill,
+                "auto_fill_mode": self.auto_fill_mode,
+                "autopilot_status": self._autopilot_status,
+                "library_indexer": lib_indexer,
+                "critic": self.critic.status(),
+                "deck_a": deck_a_info,
+                "deck_b": deck_b_info,
+                "upcoming_transition": upcoming_tr,
+                "upcoming": q_snap["upcoming"],
+                "parked": q_snap["parked"],
+                "analyzing_count": len(self._analyze_queue) + (1 if self._analyzing_active else 0),
+                "transitions": [
+                    {k: v for k, v in t.items() if k != "plan_features"}
+                    for t in self.transitions[-20:]
+                ],
+                "events": self.events[-15:],
+            }
+
+    def _build_recommend_context_locked(self) -> tuple[recommend.RecommendAnchor, set[str], set[str]]:
+        anchor_item = (
+            self.queue.playing
+            or self.queue.cued
+            or (self.queue.upcoming[-1] if self.queue.upcoming else None)
+        )
+        anchor = recommend.RecommendAnchor(
+            title=anchor_item.title if anchor_item else "",
+            bpm=float(anchor_item.track.grid.bpm) if (anchor_item and anchor_item.track) else None,
+            genre=getattr(anchor_item.track, "genre_label", None) if (anchor_item and anchor_item.track) else None,
+            vibe_mode=self.queue.vibe_mode,
+            genre_embedding=getattr(anchor_item.track, "genre_embedding", None)
+            if (anchor_item and anchor_item.track) else None,
+            vocal_tonal=getattr(anchor_item.track, "vocal_tonal", None)
+            if (anchor_item and anchor_item.track) else None,
+        )
+        all_items = [
+            it for it in (
+                [self.queue.playing, self.queue.cued, self._analyzing_item]
+                + list(self.queue.upcoming)
+                + list(self.queue.parked)
+                + list(self.queue.history)
+                + list(self._analyze_queue)
+            )
+            if it is not None
+        ]
+        ex_titles = {it.title for it in all_items}
+        ex_paths = {str(it.path) for it in all_items}
+        return anchor, ex_titles, ex_paths
+
+    def play_smart_from_library(
+        self,
+        lib_id: str,
+        *,
+        count: int = 10,
+        genre: str | None = None,
+    ) -> dict[str, Any]:
+        """从指定曲库智能精选一批最搭的曲目入队，避免大目录把分析队列塞爆。"""
+        with self._lock:
+            anchor, _, ex_paths = self._build_recommend_context_locked()
+            vibe_mode = self.queue.vibe_mode
+        lib = self.library.get_library(lib_id)
+        if lib is None:
+            raise KeyError(f"曲库不存在: {lib_id}")
+        picked = self.library.pick_smart_batch(
+            lib_id,
+            count=count,
+            vibe_mode=vibe_mode,
+            genre=genre,
+            anchor_bpm=anchor.bpm,
+            anchor_emb=anchor.genre_embedding,
+            exclude_paths=ex_paths,
+        )
+        enqueued = self.enqueue_paths(picked)
+        if enqueued:
+            self._log(f"智能开播：已从「{lib.name}」精选 {len(enqueued)} 首最搭曲目入队")
+        return {"enqueued": enqueued, "picked_count": len(picked)}
+
+    def enqueue_lx_async(self, track_id: str, name: str, artist: str) -> None:
+        """后台从洛雪音源下载完整 320k MP3 并自动送入智能 DJ 分析与 Mix 队列。"""
+        label = f"{artist} - {name}" if artist else name
+        self._log(f"正在从洛雪音源下载：{label}…")
+
+        def _job() -> None:
+            try:
+                path = lx_source.download_track(track_id, name, artist)
+                try:
+                    self.library.scan_library(BUILTIN_DOWNLOADS_ID)
+                except Exception:
+                    pass
+                self._log(f"下载完成，开始分析入队：{label}")
+                self.enqueue_paths([path])
+            except Exception as exc:
+                self._log(f"在线点歌失败 {label}：{exc}", level="error")
+
+        threading.Thread(target=_job, daemon=True, name="dj-lx-download").start()
+
+    def recommendations(
+        self,
+        *,
+        mode: str = "all",
+        limit: int = 8,
+        refresh: int = 0,
+        library_id: str | None = None,
+    ) -> dict[str, Any]:
+        """基于当前播发曲目、BPM、CLAP 曲风与情绪模式生成推荐列表（锁外请求网络）。"""
+        with self._lock:
+            anchor, ex_titles, ex_paths = self._build_recommend_context_locked()
+
+        items = recommend.recommend_tracks(
+            anchor,
+            mode=mode,
+            exclude_titles=ex_titles,
+            exclude_paths=ex_paths,
+            limit=limit,
+            refresh=refresh,
+            library_manager=self.library,
+            library_id=library_id or None,
+        )
+        artist, _ = recommend.parse_artist_title(anchor.title)
+        return {
+            "anchor": {
+                "title": anchor.title,
+                "artist": artist,
+                "bpm": round(anchor.bpm, 1) if anchor.bpm else None,
+                "genre": anchor.genre,
+                "vibe_mode": anchor.vibe_mode,
+            },
+            "mode": mode,
+            "items": items,
+            "indexer": self.library.indexer_status(),
+        }
+
+    def search_unified(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """统一搜索：先毫秒级搜本地已挂载曲库（秒接直连），再合并去重后的在线音源结果。"""
+        q = (query or "").strip()
+        if not q:
+            return []
+        local_hits = self.library.search_tracks(q, limit=min(6, limit))
+        seen_keys = {it.get("norm_key") for it in local_hits if it.get("norm_key")}
+        results: list[dict[str, Any]] = [
+            {k: v for k, v in it.items() if k != "norm_key"}
+            for it in local_hits
+        ]
+        online_need = max(0, limit - len(results))
+        if online_need > 0:
+            try:
+                online_hits = lx_source.search_tracks(q, limit=online_need + 4)
+            except Exception:
+                online_hits = []
+            for s in online_hits:
+                k = recommend.normalize_song_key(str(s.get("name") or ""), str(s.get("artist_text") or ""))
+                if k and k in seen_keys:
+                    continue
+                if k:
+                    seen_keys.add(k)
+                results.append({
+                    "kind": "online",
+                    "id": s["id"],
+                    "name": s["name"],
+                    "artist_text": s.get("artist_text") or "",
+                    "duration_sec": s.get("duration_sec"),
+                    "reason": "在线 320k",
+                })
+                if len(results) >= limit:
+                    break
+        return results
+
+    def close(self) -> None:
+        self._stop_flag.set()
+        with self._analyze_cond:
+            self._analyze_cond.notify_all()
+        self.library.close()
+        self.audio.close()

@@ -18,6 +18,7 @@ import numpy as np
 from scipy import signal
 
 from autodj import cache
+from autodj.analyze.gpu_lock import GPU_LOCK
 from autodj.analyze.stems import STEM_VERSION, slice_stems
 
 GENRE_VERSION = 1
@@ -44,23 +45,24 @@ _MEM_CACHE: dict[tuple[str, str], dict] = {}
 
 @lru_cache(maxsize=1)
 def _load_clap():
-    import torch
-    from transformers import ClapModel, ClapProcessor
+    with GPU_LOCK:
+        import torch
+        from transformers import ClapModel, ClapProcessor
 
-    processor = ClapProcessor.from_pretrained(MODEL_ID)
-    model = ClapModel.from_pretrained(MODEL_ID)
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
-    model = model.to(device).eval()
+        processor = ClapProcessor.from_pretrained(MODEL_ID)
+        model = ClapModel.from_pretrained(MODEL_ID)
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        model = model.to(device).eval()
 
-    prompts = [p for _, p in GENRE_PROMPTS]
-    with torch.no_grad():
-        tinp = processor(text=prompts, return_tensors="pt", padding=True).to(device)
-        t_emb = model.get_text_features(**tinp)
-        if not isinstance(t_emb, torch.Tensor):
-            t_emb = t_emb.pooler_output
-        t_emb = t_emb / t_emb.norm(dim=-1, keepdim=True)
-        scale = float(model.logit_scale_a.exp().item())
-    return processor, model, device, t_emb, scale
+        prompts = [p for _, p in GENRE_PROMPTS]
+        with torch.no_grad():
+            tinp = processor(text=prompts, return_tensors="pt", padding=True).to(device)
+            t_emb = model.get_text_features(**tinp)
+            if not isinstance(t_emb, torch.Tensor):
+                t_emb = t_emb.pooler_output
+            t_emb = t_emb / t_emb.norm(dim=-1, keepdim=True)
+            scale = float(model.logit_scale_a.exp().item())
+        return processor, model, device, t_emb, scale
 
 
 def _compute_genre_profile(path, audio: np.ndarray, sr: int) -> dict | None:
@@ -126,6 +128,55 @@ def _compute_genre_profile(path, audio: np.ndarray, sr: int) -> dict | None:
     }
 
 
+def compute_lightweight_clap(audio: np.ndarray, sr: int) -> dict | None:
+    """轻量 CLAP 曲风提取（仅取 3 段 10 秒窗，不触发 Demucs 分轨），供本地曲库后台索引使用。"""
+    import torch
+
+    mono = audio.mean(axis=1).astype(np.float32) if audio.ndim == 2 else audio.astype(np.float32)
+    dur = len(mono) / sr
+    if dur < 12.0 or float(np.sqrt(np.mean(mono * mono))) < 1e-5:
+        return None
+
+    chunks = []
+    for frac in (0.25, 0.50, 0.75):
+        s = int(max(0.0, frac * dur - 5.0) * sr)
+        seg = mono[s:s + 10 * sr]
+        if len(seg) >= 4 * sr:
+            if sr == 44100:
+                seg48 = signal.resample_poly(seg, 160, 147).astype(np.float32)
+            elif sr != 48000:
+                from math import gcd
+                g = gcd(sr, 48000)
+                seg48 = signal.resample_poly(seg, 48000 // g, sr // g).astype(np.float32)
+            else:
+                seg48 = seg
+            chunks.append(seg48)
+    if not chunks:
+        return None
+
+    with GPU_LOCK:
+        processor, model, device, t_emb, scale = _load_clap()
+        with torch.no_grad():
+            ainp = processor(audio=chunks, sampling_rate=48000, return_tensors="pt", padding=True).to(device)
+            a_emb = model.get_audio_features(**ainp)
+            if not isinstance(a_emb, torch.Tensor):
+                a_emb = a_emb.pooler_output
+            a_emb = a_emb / a_emb.norm(dim=-1, keepdim=True)
+            mean_emb = a_emb.mean(dim=0, keepdim=True)
+            mean_emb = mean_emb / mean_emb.norm(dim=-1, keepdim=True)
+            logits = (mean_emb @ t_emb.T) * scale
+            probs = torch.softmax(logits, dim=-1)[0].cpu().numpy()
+            emb = mean_emb[0].cpu().numpy().astype(np.float32)
+
+    names = [k for k, _ in GENRE_PROMPTS]
+    top_i = int(np.argmax(probs))
+    return {
+        "embedding": emb,
+        "genre": names[top_i],
+        "genre_probs": {k: round(float(v), 4) for k, v in zip(names, probs)},
+    }
+
+
 def extract_track_genre(track) -> dict | None:
     """带两级缓存（内存 + 磁盘）的曲风表征提取；无真实音源或缺少依赖时返回 None。"""
     from autodj.pipeline import _algo_version
@@ -153,7 +204,8 @@ def extract_track_genre(track) -> dict | None:
         return res
 
     try:
-        res = _compute_genre_profile(path, audio, sr)
+        with GPU_LOCK:
+            res = _compute_genre_profile(path, audio, sr)
     except Exception:
         return None
     if res is None:

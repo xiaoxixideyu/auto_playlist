@@ -164,10 +164,13 @@ class BeatGrid:
         return bool(run <= max_run and bad <= max_bad)
 
 
+from autodj.analyze.gpu_lock import GPU_LOCK
+
+
 @contextmanager
 def _quiet():
-    """beat_this 会往 stdout 打进度百分比,污染 CLI 输出。"""
-    with open(os.devnull, "w") as null:
+    """beat_this 会往 stdout 打进度百分比,污染 CLI 输出；同时串行化 MPS 调用防止多线程竞态。"""
+    with GPU_LOCK, open(os.devnull, "w") as null:
         old, sys.stdout = sys.stdout, null
         try:
             yield
@@ -177,12 +180,13 @@ def _quiet():
 
 def _get_f2b():
     global _f2b
-    if _f2b is None:
-        import torch
-        from beat_this.inference import File2Beats
-        device = "mps" if torch.backends.mps.is_available() else "cpu"
-        _f2b = File2Beats(device=device)
-    return _f2b
+    with GPU_LOCK:
+        if _f2b is None:
+            import torch
+            from beat_this.inference import File2Beats
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+            _f2b = File2Beats(device=device)
+        return _f2b
 
 
 def _regularity(gaps: np.ndarray) -> float:

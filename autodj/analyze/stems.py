@@ -47,14 +47,29 @@ def _dir(path: Path) -> Path:
     return STEM_DIR / hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
+from autodj.analyze.gpu_lock import GPU_LOCK
+
+
+class _LockedSeparator:
+    """把 Demucs MPS 推理包裹在全局 GPU_LOCK 内，避免与后台 CLAP/beat_this 并发触发 Metal SIGSEGV。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def separate_tensor(self, wav, sr):
+        with GPU_LOCK:
+            return self._inner.separate_tensor(wav, sr)
+
+
 def _separator():
     global _sep
-    if _sep is None:
-        import torch
-        from demucs.api import Separator
-        dev = "mps" if torch.backends.mps.is_available() else "cpu"
-        _sep = Separator(model="htdemucs", device=dev, progress=False)
-    return _sep
+    with GPU_LOCK:
+        if _sep is None:
+            import torch
+            from demucs.api import Separator
+            dev = "mps" if torch.backends.mps.is_available() else "cpu"
+            _sep = _LockedSeparator(Separator(model="htdemucs", device=dev, progress=False))
+        return _sep
 
 
 def _load_cached(d: Path, n: int) -> dict[str, np.ndarray] | None:

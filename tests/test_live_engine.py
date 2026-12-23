@@ -144,6 +144,44 @@ class TestLiveEngine(unittest.TestCase):
             self.assertGreaterEqual(plan["ramp_at"], 20.0)
             self.assertLess(plan["ramp_at"], q.playing.clip.end)
 
+    def test_live_renderer_never_mutes_track_vocals_when_asr_misses_entry(self):
+        """ASR 漏检词句或跳过转写导致 protect_entry 返回 evidence='instrumental' 时，实时渲染绝不得把整首歌消成人声静音版。"""
+        from autodj.clip import Clip
+        from autodj.live.renderer import render_first_deck, render_handoff_segment
+        from autodj.render import plan_transition
+
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        ta = _synth_live_track("Track A", 80.0, emb, "MelodicTrap", dur=120.0)
+        tb = _synth_live_track("Track B", 80.0, emb, "MelodicTrap", dur=120.0)
+        ca = Clip(0.0, 100.0, 33)
+        cb = Clip(0.0, 100.0, 33)
+
+        def fake_stems(_path, audio, sr, t0, t1):
+            i0 = max(0, int(t0 * sr))
+            i1 = min(len(audio), int(t1 * sr))
+            seg = audio[i0:i1]
+            # 模拟强人声占满整首（如 The Kid LAROI - GO），若被误删则 b_body_pcm 会掉到接近 0
+            return {
+                "vocals": seg * 0.85,
+                "bass": seg * 0.05,
+                "drums": seg * 0.05,
+                "other": seg * 0.05,
+                "instrumental": seg * 0.15,
+            }
+
+        a_state = render_first_deck(ta, Path("a.mp3"), ca, 1.0, (0.0, 0.0))
+        with patch("autodj.live.renderer.slice_stems", side_effect=fake_stems):
+            plan = plan_transition(ta, tb, ca, cb, 0.0, 0.0, 0.0, (0.0, 0.0), (0.0, 0.0))
+            # 确认默认无 ASR 目录下 plan_transition 返回的就是 instrumental 证据
+            self.assertEqual((plan.get("vocal_entry") or {}).get("evidence"), "instrumental")
+            chunk = render_handoff_segment(a_state, tb, Path("b.mp3"), cb, 1.0, (0.0, 0.0), plan)
+
+        self.assertFalse(chunk.next_state.mute_outgoing)
+        # 检查 B 主体中段有效 RMS 与原音频一致（绝不能被减掉 85% 人声）
+        mid_rms = float(np.sqrt(np.mean(chunk.b_body_pcm[44100 * 10:44100 * 20] ** 2)))
+        orig_rms = float(np.sqrt(np.mean(tb.audio[44100 * 30:44100 * 40] ** 2)))
+        self.assertGreater(mid_rms / max(orig_rms, 1e-6), 0.70)
+
 
 if __name__ == "__main__":
     unittest.main()

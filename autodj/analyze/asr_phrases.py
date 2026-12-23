@@ -16,6 +16,7 @@ from __future__ import annotations
 from functools import lru_cache
 from math import gcd
 import re
+import threading
 
 import numpy as np
 from scipy import signal
@@ -26,6 +27,7 @@ from autodj.analyze.stems import STEM_VERSION, slice_stems
 ASR_RAW_VERSION = 1
 ASR_PHRASE_VERSION = 2
 _MEM_CACHE: dict[tuple[str, str], dict] = {}
+_ASR_LOCK = threading.Lock()
 
 _HALLUCINATION_RE = re.compile(
     r"^\s*(\[.*?\]|\(.*?\)|thank you( for watching)?|thanks for watching|"
@@ -42,7 +44,8 @@ _FILLERS = {
 @lru_cache(maxsize=2)
 def _load_model(model_size: str = "base"):
     from faster_whisper import WhisperModel
-    return WhisperModel(model_size, device="cpu", compute_type="int8")
+    # 限制 CPU 线程数为 4，保证后台预热转写时为声卡、UI 与系统留足核心余量
+    return WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=4)
 
 
 def _clean_text(text: str) -> str:
@@ -265,10 +268,15 @@ def _cached_raw_asr(path, audio: np.ndarray, sr: int, pcm_sha: str,
     hit = cache.load(path, "asr_raw", version, salt)
     if hit is not None:
         return hit[1]["segments"]
-    stems = slice_stems(path, audio, sr, 0.0, len(audio) / sr)
-    segs = transcribe_vocal_stem(stems["vocals"], sr, model_size=model_size, language=language)
-    cache.save(path, "asr_raw", version, {"_empty": np.zeros(1, dtype=np.int8)}, {"segments": segs}, salt)
-    return segs
+    with _ASR_LOCK:
+        # 二次检查：防止并发线程刚写完缓存时重复跑 Whisper
+        hit2 = cache.load(path, "asr_raw", version, salt)
+        if hit2 is not None:
+            return hit2[1]["segments"]
+        stems = slice_stems(path, audio, sr, 0.0, len(audio) / sr)
+        segs = transcribe_vocal_stem(stems["vocals"], sr, model_size=model_size, language=language)
+        cache.save(path, "asr_raw", version, {"_empty": np.zeros(1, dtype=np.int8)}, {"segments": segs}, salt)
+        return segs
 
 
 def extract_track_asr_phrases(track, *, model_size: str = "base",
@@ -298,3 +306,20 @@ def extract_track_asr_phrases(track, *, model_size: str = "base",
     cache.save(path, "asr_phrases", version, {"_empty": np.zeros(1, dtype=np.int8)}, result, salt)
     _MEM_CACHE[mem_key] = result
     return result
+
+
+def has_cached_asr_phrases(track, *, model_size: str = "base",
+                           language: str | None = None) -> bool:
+    """毫秒级判断单曲是否已有现成 ASR 句界缓存（或无需跑 Whisper），供实时调度决定是否跳过慢转写。"""
+    from autodj.pipeline import _algo_version
+
+    path = getattr(track, "source_path", None)
+    sr = getattr(track, "sr", None)
+    sha = getattr(track, "pcm_sha256", None)
+    if path is None or sr != 44100 or not sha:
+        return True
+    version = _algo_version(ASR_PHRASE_VERSION, refine_asr_segments, transcribe_vocal_stem)
+    salt = f"s{STEM_VERSION}:{model_size}:{language or 'auto'}:{sha[:16]}"
+    if (sha, salt) in _MEM_CACHE:
+        return True
+    return cache.load(path, "asr_phrases", version, salt) is not None

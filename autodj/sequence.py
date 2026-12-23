@@ -59,7 +59,7 @@ def transition_cost(a: "TrackAnalysis", b: "TrackAnalysis") -> float:
     证伪:最该分开的一对音色代价反而更低(0.62 vs 搭的 1.66,信号反了)。
     片段区间算的特征才是用户感知的「这一段是什么风格」。
     """
-    from autodj.preferences import pair_rejected
+    from autodj.preferences import pair_accepted, pair_rejected
     if pair_rejected(a.name, b.name):
         return math.inf
     # tempo:舒适区内线性,超出后陡增 —— 拉伸过头 transient 会糊。
@@ -126,9 +126,25 @@ def transition_cost(a: "TrackAnalysis", b: "TrackAnalysis") -> float:
     if gd is not None:
         genre_cost = gd * 3.5 + max(0.0, gd - 0.35) * 14.0
 
-    # 加权:tempo(3.0) + 曲风连贯(genre_cost) + 音色/9维律动 + 分轨比例 + 响度与置信度
-    return (tempo * 3.0 + genre_cost + timbre * timbre_w + style_dist * 0.75
-            + stem * 1.0 + loudness + unreliable * 0.5)
+    # 人声唱腔连贯度（旋律演唱 vs 干硬说唱）：30 对真实实时试听反馈中 AUC=0.738，
+    # 5/5 非 blend 负面案例均落在 |Δvocal_tonal| >= 0.31。超过 0.30 后施加陡增惩罚，
+    # 让旋律唱腔曲与硬核说唱曲各自成团、避免生硬来回跳跃。
+    vt_cost = 0.0
+    vta = getattr(a, "vocal_tonal", None)
+    vtb = getattr(b, "vocal_tonal", None)
+    if vta is not None and vtb is not None:
+        vtd = abs(float(vta) - float(vtb))
+        vt_cost = vtd * 2.5 + max(0.0, vtd - 0.30) * 6.0
+
+    # 对用户明确 👍 认可过的衔接给予温和奖励（不压过舒适区变速约束）
+    liked_bonus = -1.2 if pair_accepted(a.name, b.name) else 0.0
+
+    # 加权:tempo(3.0) + 曲风连贯(genre_cost) + 唱腔连贯(vt_cost) + 音色/9维律动 + 分轨比例 + 响度与置信度
+    return max(
+        0.0,
+        tempo * 3.0 + genre_cost + vt_cost + timbre * timbre_w + style_dist * 0.75
+        + stem * 1.0 + loudness + unreliable * 0.5 + liked_bonus,
+    )
 
 
 def filter_incompatible(

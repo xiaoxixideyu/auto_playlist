@@ -1181,6 +1181,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         breaks[n] = (start, stop)
     visited: set[tuple[int, int]] = set()
     allow_phrase_drop = True
+    bars_locked = False
     for iteration in range(12):
         want = a_clip.end - a_fade_sec - a.grid.bar_period * TAIL_BARS
         bar_here = a.grid.local_bar_period(want)
@@ -1378,7 +1379,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         bpm_from = a.grid.bpm_over(ramp_at, t_exit + a_fade_sec)
         bpm_to = b.grid.bpm_over(b_start, b_start + b_bar * fade)
         ratio = stretch_ratio(bpm_from, bpm_to)
-        nxt_bars = int(np.clip(_ramp_bars(ratio), 4, max(4, int(room))))
+        nxt_bars = bars if bars_locked else int(np.clip(_ramp_bars(ratio), 4, max(4, int(room))))
         # A 侧鼓再算一次:best 没存这个字段,但循环里已算过同样的量。
         # 这里直接复算,代价低(一次 median)。
         exit_ia = a.curves.bars_in(t_exit, t_exit + a_fade_sec)
@@ -1430,6 +1431,13 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
             if (plan.get('b_vocal_start_sec') or 0.) > plan.get('b_delay_sec', 0.) + 2.:
                 plan['entry_trim_db'] = 0.
             return phase2_plan(a, b, plan)
+        # 同一 fade 下若 ramp 小节数因 0.2 BPM 微抖动在相邻整数间乒乓（如 11↔12），
+        # 锁定较长的那一侧（更平缓的变速斜率）并按该窗口重新验证 tempo_stable 后收敛。
+        if not bars_locked and nxt_fade == fade and (nxt_bars, fade) in visited and abs(nxt_bars - bars) <= 2:
+            bars_locked = True
+            bars = max(bars, nxt_bars)
+            visited.discard((bars, fade))
+            continue
         bars, fade = nxt_bars, nxt_fade
         # fade 变了,进入点也要重新算(fade 影响稳定窗口和 voc 测量长度)
         entry_cands = _entry_candidates(b, b_clip, fade)

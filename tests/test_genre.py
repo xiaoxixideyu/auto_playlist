@@ -55,6 +55,17 @@ class TestGenreIntegration(unittest.TestCase):
         c_diff = transition_cost(a, b_diff)
         self.assertGreater(c_diff - c_same, 4.0)
 
+    def test_transition_cost_prefers_smooth_vocal_tonality_continuity(self):
+        """同曲风同 BPM 下，相近唱腔（如旋律唱→旋律唱）代价显著低于干硬说唱↔旋律唱的剧烈跳跃。"""
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        a = _mock_track("melodic_a", 100.0, emb, "MelodicTrap")
+        a.vocal_tonal = 0.72
+        b_melodic = _mock_track("melodic_b", 100.0, emb, "MelodicTrap")
+        b_melodic.vocal_tonal = 0.65
+        b_dry_rap = _mock_track("dry_rap_c", 100.0, emb, "MelodicTrap")
+        b_dry_rap.vocal_tonal = 0.14
+        self.assertGreater(transition_cost(a, b_dry_rap) - transition_cost(a, b_melodic), 2.0)
+
     def test_select_tracks_drops_tempo_genre_island_and_respects_protected_and_off_switch(self):
         """同速下无任何曲风同伴的孤岛曲自动跳过；受认可保护或关闭筛选时保留。"""
         e_trap = np.array([1.0, 0.0, 0.0], dtype=np.float32)

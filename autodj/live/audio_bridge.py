@@ -79,7 +79,7 @@ class RustAudioBridge:
                 [str(self.binary), "--sr", str(self.sr)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
             self.telemetry["backend"] = "rust-cpal"

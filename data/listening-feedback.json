@@ -975,14 +975,2014 @@
           "from": "Cardi B - Bodak Yellow",
           "to": "Joey Bada$$ - Devastated 中英字幕 [OURDEN]",
           "comment": "35:31那里背景音接的不错了，非要挑刺的话，就是人声听着有点憋屈，因为前一首在保持快节奏的说唱，后一首的人声突然变慢，听感有点像踩了一脚重刹车",
-          "issues": ["vocal_cadence_drop"],
-          "keep": ["backing"],
+          "issues": [
+            "vocal_cadence_drop"
+          ],
+          "keep": [
+            "backing"
+          ],
           "pcm_sha256": [
             "885715394b728eaa7ba6ba55bf19cce51e6ff7b1e2a8a52d199dc6ddd6981a27",
             "eb1d823051f57c6305284c57cc9eb6d337d5118e065ac2d44c031579ad4ef362"
           ],
           "t_exit": 169.34,
           "b_start": 91.98
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Post Malone - Better Now",
+          "to": "Post Malone - Psycho",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.488,
+            "clap_dist": 0.0441,
+            "vocal_tonal_diff": 0.0138,
+            "min_grid_conf": 0.8608,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.8498,
+            "vocal_gap_excess": 0.3498,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 3.274
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Post Malone - Better Now",
+          "to": "Post Malone - Psycho",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.488,
+            "clap_dist": 0.0441,
+            "vocal_tonal_diff": 0.0138,
+            "min_grid_conf": 0.8608,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.8498,
+            "vocal_gap_excess": 0.3498,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 3.274
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Lil Uzi Vert - 20 Min [519373710]",
+          "to": "Post Malone - Congratulations",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.513,
+            "clap_dist": 0.1321,
+            "vocal_tonal_diff": 0.3514,
+            "min_grid_conf": 0.7425,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.3484,
+            "vocal_gap_excess": 0.8484,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.8
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Pop Smoke - For The Night",
+          "to": "A Boogie Wit da Hoodie - Drowning",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 2.419,
+            "clap_dist": 0.1558,
+            "vocal_tonal_diff": 0.3144,
+            "min_grid_conf": 0.8004,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0382,
+            "vocal_gap_bars": 0.3555,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.163
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "A Boogie Wit da Hoodie - Drowning",
+          "to": "Travis Scott-《goosebumps》",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.813,
+            "clap_dist": 0.1995,
+            "vocal_tonal_diff": 0.1357,
+            "min_grid_conf": 0.794,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.477,
+            "vocal_gap_bars": 0.9263,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 3.013
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "【欧美嘻哈新歌速递】Migos - Bad and Boujee ft. Lil Uzi Vert（官方MV）",
+          "to": "NAV & Gunna - Turks",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 6.203,
+            "clap_dist": 0.1839,
+            "vocal_tonal_diff": 0.4694,
+            "min_grid_conf": 0.8089,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.5234,
+            "vocal_gap_bars": 0.4435,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.71
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "NAV & Gunna - Turks",
+          "to": "Gunna - fukumean",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 8.919,
+            "clap_dist": 0.0744,
+            "vocal_tonal_diff": 0.0849,
+            "min_grid_conf": 0.8089,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.9265,
+            "vocal_gap_bars": 0.5735,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 8.279
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Gunna - fukumean",
+          "to": "【欧美嘻哈新歌速递】Lil Baby & Drake – Yes Indeed（官方音频）",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 7.5,
+            "clap_dist": 0.1207,
+            "vocal_tonal_diff": 0.0979,
+            "min_grid_conf": 0.766,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.605,
+            "vocal_gap_excess": 0.105,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 3.017
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Future - Life Is Good",
+          "to": "Post Malone - Better Now",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 2.424,
+            "clap_dist": 0.3151,
+            "vocal_tonal_diff": 0.1295,
+            "min_grid_conf": 0.823,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0674,
+            "vocal_gap_bars": 0.8829,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.617
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Post Malone - Better Now",
+          "to": "Jack Harlow - WHATS POPPIN",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.606,
+            "clap_dist": 0.3052,
+            "vocal_tonal_diff": 0.2846,
+            "min_grid_conf": 0.8989,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.3964,
+            "vocal_gap_bars": 1.1036,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.801
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Jack Harlow - WHATS POPPIN",
+          "to": "Gunna - DOLLAZ ON MY HEAD",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.302,
+            "clap_dist": 0.1926,
+            "vocal_tonal_diff": 0.3057,
+            "min_grid_conf": 0.7226,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.0397,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.284
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Gunna - DOLLAZ ON MY HEAD",
+          "to": "Playboi Carti - Sky",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.216,
+            "clap_dist": 0.3771,
+            "vocal_tonal_diff": 0.0648,
+            "min_grid_conf": 0.7226,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 4.0,
+            "vocal_gap_excess": 2.5,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.241
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Playboi Carti - Sky",
+          "to": "Juice WRLD - Wishing Well",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 6.875,
+            "clap_dist": 0.399,
+            "vocal_tonal_diff": 0.0058,
+            "min_grid_conf": 0.8111,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 1.1959,
+            "vocal_gap_bars": 0.3041,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.649
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Juice WRLD - Wishing Well",
+          "to": "Wanna Kick It",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 8.046,
+            "clap_dist": 0.3919,
+            "vocal_tonal_diff": 0.4528,
+            "min_grid_conf": 0.8493,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.3333,
+            "vocal_gap_excess": 0.8333,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 6.974
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Wanna Kick It",
+          "to": "Lil Uzi Vert - XO TOUR Llif3 [465920154]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 12.258,
+            "clap_dist": 0.285,
+            "vocal_tonal_diff": 0.2889,
+            "min_grid_conf": 0.8493,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.559,
+            "vocal_gap_bars": 0.6407,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 6.257
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Lil Uzi Vert - XO TOUR Llif3 [465920154]",
+          "to": "Lil Uzi Vert - Money Longer",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 11.932,
+            "clap_dist": 0.2574,
+            "vocal_tonal_diff": 0.1791,
+            "min_grid_conf": 0.8624,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.1412,
+            "vocal_gap_bars": 0.8588,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 4.447
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Lil Uzi Vert - Money Longer",
+          "to": "SICKO MODE -Travis Scott and Drake   But why_",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ]
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "SICKO MODE -Travis Scott and Drake   But why_",
+          "to": "Young Thug & Travis Scott - pick up the phone",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 11.429,
+            "clap_dist": 0.1654,
+            "vocal_tonal_diff": 0.2403,
+            "min_grid_conf": 0.7686,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.304,
+            "vocal_gap_bars": 0.5202,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.528
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "「公鸭」God's Plan - Drake 德雷克 百万级装备试听【Hi-Res】",
+          "to": "Travis Scott - BUTTERFLY EFFECT",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 8.824,
+            "clap_dist": 0.2494,
+            "vocal_tonal_diff": 0.0441,
+            "min_grid_conf": 0.8,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.4179,
+            "vocal_gap_bars": 0.3837,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 4.181
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Travis Scott - BUTTERFLY EFFECT",
+          "to": "Travis Scott - HIGHEST IN THE ROOM",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 8.28,
+            "clap_dist": 0.1035,
+            "vocal_tonal_diff": 0.0146,
+            "min_grid_conf": 0.8382,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.428,
+            "vocal_gap_bars": 0.3352,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.529
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Travis Scott - CANT SAY",
+          "to": "Beat Switch ｜ 《Hit&Run 》一定要听到最后！！！",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.571,
+            "clap_dist": 0.2103,
+            "vocal_tonal_diff": 0.0452,
+            "min_grid_conf": 0.7733,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.2989,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.697
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Beat Switch ｜ 《Hit&Run 》一定要听到最后！！！",
+          "to": "21 Savage - a lot",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.818,
+            "clap_dist": 0.2729,
+            "vocal_tonal_diff": 0.2078,
+            "min_grid_conf": 0.7733,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 4.0,
+            "vocal_gap_excess": 2.5,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.201
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Drake - Knife Talk",
+          "to": "HUMBLE. - Kendrick Lamar",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 2.812,
+            "clap_dist": 0.27,
+            "vocal_tonal_diff": 0.0552,
+            "min_grid_conf": 0.8738,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.2338,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.011
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "HUMBLE. - Kendrick Lamar",
+          "to": "21 Savage - Bank Account (Official Audio)",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.1575,
+            "vocal_tonal_diff": 0.2205,
+            "min_grid_conf": 0.8738,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.3312,
+            "vocal_gap_excess": 0.8312,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 2.374
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "【每日歌曲推荐】Mask Off (Explicit)【Future】",
+          "to": "Frank Ocean - Nights",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 20.301,
+            "clap_dist": 0.4682,
+            "vocal_tonal_diff": 0.4371,
+            "min_grid_conf": 0.6067,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.7855,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 4.013
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Frank Ocean - Nights",
+          "to": "Gunna - pushin P",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 14.194,
+            "clap_dist": 0.4727,
+            "vocal_tonal_diff": 0.2881,
+            "min_grid_conf": 0.6067,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.9613,
+            "vocal_gap_excess": 0.4613,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 5.148
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Trippie Redd - Taking A Walk",
+          "to": "Playboi Carti - Magnolia",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.68,
+            "clap_dist": 0.4663,
+            "vocal_tonal_diff": 0.3564,
+            "min_grid_conf": 0.9677,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.3038,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.665
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Juice WRLD - Lucid Dreams",
+          "to": "Lil Tecca - Ransom",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 7.519,
+            "clap_dist": 0.1314,
+            "vocal_tonal_diff": 0.343,
+            "min_grid_conf": 0.9222,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.1914,
+            "vocal_gap_bars": 1.3086,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 2.071
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Juice WRLD, Lil Uzi Vert - Wasted [574945270]",
+          "to": "Juice WRLD - All Girls Are The Same [1848224873]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 11.486,
+            "clap_dist": 0.1637,
+            "vocal_tonal_diff": 0.227,
+            "min_grid_conf": 0.9698,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.3203,
+            "vocal_gap_excess": 0.8203,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 3.405
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Juice WRLD - All Girls Are The Same [1848224873]",
+          "to": "Metro Boomin, Swae Lee, Nav - Calling [2052349049]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 13.45,
+            "clap_dist": 0.4192,
+            "vocal_tonal_diff": 0.0707,
+            "min_grid_conf": 0.7561,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.7618,
+            "vocal_gap_bars": 0.7382,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 1.404
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Tory Lanez - Wish I Never Met You (Prison Tapes) [2610841214]",
+          "to": "Lil Tjay - Scared 2 Be Lonely [2062751869]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 7.387,
+            "clap_dist": 0.1635,
+            "vocal_tonal_diff": 0.1053,
+            "min_grid_conf": 0.7145,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 1.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 3.18
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Kendrick Lamar, SZA - luther [2649423776]",
+          "to": "Kenny Mason - CHOSEN [2134654330]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 1.754,
+            "clap_dist": 0.1514,
+            "vocal_tonal_diff": 0.3953,
+            "min_grid_conf": 0.9057,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.3574,
+            "vocal_gap_bars": 0.9288,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.645
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Kenny Mason - CHOSEN [2134654330]",
+          "to": "Offset, JID - Bodies [2717597557]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 3.39,
+            "clap_dist": 0.2474,
+            "vocal_tonal_diff": 0.1276,
+            "min_grid_conf": 0.9565,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.3753,
+            "vocal_gap_excess": 0.8753,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.195
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Drake, Future, Young Thug - Way 2 Sexy [1875234104]",
+          "to": "Young Thug - Memo [407862140]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.297,
+            "clap_dist": 0.1711,
+            "vocal_tonal_diff": 0.2899,
+            "min_grid_conf": 0.803,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.529,
+            "vocal_gap_excess": 0.029,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.194
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Post Malone - Psycho",
+          "to": "tobi lou, FARADA - Meteor Shower [2056655358]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.867,
+            "clap_dist": 0.1434,
+            "vocal_tonal_diff": 0.0186,
+            "min_grid_conf": 0.7647,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.0572,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.377
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "tobi lou, FARADA - Meteor Shower [2056655358]",
+          "to": "Drake, 21 Savage - B’s On The Table [3382154260]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 1.705,
+            "clap_dist": 0.2405,
+            "vocal_tonal_diff": 0.0482,
+            "min_grid_conf": 0.7647,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.1839,
+            "vocal_gap_excess": 0.6839,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.401
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Drake, 21 Savage - B’s On The Table [3382154260]",
+          "to": "Internet Money - Lemonade",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 2.924,
+            "clap_dist": 0.2515,
+            "vocal_tonal_diff": 0.0523,
+            "min_grid_conf": 0.9717,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.3161,
+            "vocal_gap_excess": 0.8161,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.934
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Travis Scott - BUTTERFLY EFFECT",
+          "to": "Young Thug & Travis Scott - pick up the phone",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 2.857,
+            "clap_dist": 0.1104,
+            "vocal_tonal_diff": 0.443,
+            "min_grid_conf": 0.7889,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.304,
+            "vocal_gap_bars": 0.4592,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.372
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Post Malone, Young Thug - Goodbyes [1376091996]",
+          "to": "Juice WRLD - Wishing Well",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.1634,
+            "vocal_tonal_diff": 0.1821,
+            "min_grid_conf": 0.7764,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.1444,
+            "vocal_gap_bars": 0.5019,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.044
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "SEEZYN - Letter To X (Sad Remix) [1364977356]",
+          "to": "Lil Loski - Drowning In My Sorrows [1358003480]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.1657,
+            "vocal_tonal_diff": 0.0942,
+            "min_grid_conf": 0.8286,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.2266,
+            "vocal_gap_excess": 0.7266,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 3.157
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Lil Loski - Drowning In My Sorrows [1358003480]",
+          "to": "The Kid LAROI, Juice WRLD - GO [1454556038]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.235,
+            "clap_dist": 0.0994,
+            "vocal_tonal_diff": 0.0129,
+            "min_grid_conf": 0.8286,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 0.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 6.002
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "JACKBOYS, Travis Scott, Young Thug - OUT WEST [1412468947]",
+          "to": "Young Thug, Gunna - Surf [1384440291]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 0.588,
+            "clap_dist": 0.1243,
+            "vocal_tonal_diff": 0.0106,
+            "min_grid_conf": 0.9818,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.4476,
+            "vocal_gap_bars": 0.5524,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 3.159
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Gunna - hakuna matata [2154052887]",
+          "to": "DaniLeigh, Gunna, Yella Beezy - Diamonds On Me [1495018290]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 7.937,
+            "clap_dist": 0.2648,
+            "vocal_tonal_diff": 0.077,
+            "min_grid_conf": 0.9672,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0407,
+            "vocal_gap_bars": 1.4593,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 1.859
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-21",
+      "observations": [
+        {
+          "from": "Roddy Ricch - The Box",
+          "to": "NAV & Gunna - Turks",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.737,
+            "clap_dist": 0.0774,
+            "vocal_tonal_diff": 0.3054,
+            "min_grid_conf": 0.8089,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.5234,
+            "vocal_gap_bars": 1.2661,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.738
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Kenny Mason - CHOSEN [2134654330]",
+          "to": "Tommy Richman - THOUGHT YOU WERE THE ONE [2631160772]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.291,
+            "clap_dist": 0.4012,
+            "vocal_tonal_diff": 0.0134,
+            "min_grid_conf": 0.9811,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 3.9443,
+            "vocal_gap_excess": 2.4443,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.878
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "tobi lou, FARADA - Meteor Shower [2056655358]",
+          "to": "Drake, Future, Young Thug - Way 2 Sexy [1875234104]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.705,
+            "clap_dist": 0.4847,
+            "vocal_tonal_diff": 0.2832,
+            "min_grid_conf": 0.7647,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.9165,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.421
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future - Solo",
+          "to": "Roddy Ricch - The Box",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 4.854,
+            "clap_dist": 0.156,
+            "vocal_tonal_diff": 0.1996,
+            "min_grid_conf": 0.9389,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.3,
+            "vocal_gap_bars": 0.3458,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.45
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Roddy Ricch - The Box",
+          "to": "Yella Beezy, Chris Brown - Restroom Occupied [1403011721]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.485,
+            "clap_dist": 0.1291,
+            "vocal_tonal_diff": 0.116,
+            "min_grid_conf": 0.9389,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.3917,
+            "vocal_gap_bars": 1.1083,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 3.894
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Toosii - Proud of Me [3376820297]",
+          "to": "A.CHAL - Pink Dust [1429864793]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.1549,
+            "vocal_tonal_diff": 0.156,
+            "min_grid_conf": 0.8654,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.761
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future - Mask Off [460043667]",
+          "to": "Gunna - pushin P",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 3.226,
+            "clap_dist": 0.1065,
+            "vocal_tonal_diff": 0.1255,
+            "min_grid_conf": 0.9846,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.4613,
+            "vocal_gap_excess": 0.9613,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.852
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Pressa, Taliban Glizzy - Attachments [1500339213]",
+          "to": "Future, The Weeknd - Comin Out Strong [461544611]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ]
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future, The Weeknd - Comin Out Strong [461544611]",
+          "to": "Justin Bieber, Lil Wayne, Chance the Rapper - I'm the One [475207448]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 0.676,
+            "clap_dist": 0.1752,
+            "vocal_tonal_diff": 0.2672,
+            "min_grid_conf": 0.7845,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.4544,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 8.31
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Justin Bieber, Lil Wayne, Chance the Rapper - I'm the One [475207448]",
+          "to": "Lil Wayne, Wheezy, Young Thug - Bless [2142610981]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 3.497,
+            "clap_dist": 0.0566,
+            "vocal_tonal_diff": 0.1831,
+            "min_grid_conf": 0.7845,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.1245,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 1.618
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Lil Wayne, Wheezy, Young Thug - Bless [2142610981]",
+          "to": "The Kid LAROI, Justin Bieber - STAY [1859245776]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 1.418,
+            "clap_dist": 0.287,
+            "vocal_tonal_diff": 0.2395,
+            "min_grid_conf": 0.9655,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.9833,
+            "vocal_gap_excess": 1.4833,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.733
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "The Kid LAROI, Justin Bieber - STAY [1859245776]",
+          "to": "Reynard Silva - The Way I Still Love You [28718313]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 2.899,
+            "clap_dist": 0.2063,
+            "vocal_tonal_diff": 0.0939,
+            "min_grid_conf": 0.8913,
+            "has_clean_exit": 1.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.4094,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.237
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "SICKO MODE -Travis Scott and Drake   But why_",
+          "to": "Roddy Ricch - Intro [1407895556]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.333,
+            "clap_dist": 0.2292,
+            "vocal_tonal_diff": 0.0002,
+            "min_grid_conf": 0.7686,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.0057,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.443
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future - Mask Off [460043667]",
+          "to": "Future, Young Thug - All da Smoke [514172927]",
+          "comment": "live_dj_thumbs_down",
+          "issues": [
+            "pair_mismatch"
+          ],
+          "plan_features": {
+            "abs_speed_pct": 1.84,
+            "clap_dist": 0.0799,
+            "vocal_tonal_diff": 0.0018,
+            "min_grid_conf": 0.9846,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.6807,
+            "vocal_gap_bars": 0.8193,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.044
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future, Metro Boomin, Travis Scott - Type Shit [2137951066]",
+          "to": "Gucci Mane, Migos - I Get the Bag (feat. Migos) [500684076]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.509,
+            "clap_dist": 0.2094,
+            "vocal_tonal_diff": 0.3531,
+            "min_grid_conf": 0.9289,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.589
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Gucci Mane, Migos - I Get the Bag (feat. Migos) [500684076]",
+          "to": "Future - Life Is Good",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.775,
+            "clap_dist": 0.2171,
+            "vocal_tonal_diff": 0.2531,
+            "min_grid_conf": 0.823,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 1.0201,
+            "vocal_gap_bars": 0.4799,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.362
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future - Life Is Good",
+          "to": "Future, Young Thug - All da Smoke [514172927]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.681,
+            "clap_dist": 0.0731,
+            "vocal_tonal_diff": 0.2916,
+            "min_grid_conf": 0.823,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.6807,
+            "vocal_gap_bars": 0.3193,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.229
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future, Young Thug - All da Smoke [514172927]",
+          "to": "21 Savage, Yung Miami - a&t [1334809685]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.3756,
+            "vocal_tonal_diff": 0.0775,
+            "min_grid_conf": 1.0,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 3.0881,
+            "vocal_gap_excess": 1.5881,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 2.027
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "21 Savage, Yung Miami - a&t [1334809685]",
+          "to": "Future - Mask Off [460043667]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.875,
+            "clap_dist": 0.3161,
+            "vocal_tonal_diff": 0.0793,
+            "min_grid_conf": 0.9846,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.9191,
+            "vocal_gap_bars": 0.5809,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.685
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Lil Loski - Fiji [1374050752]",
+          "to": "The Kid LAROI - Thousand Miles [1939386743]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.709,
+            "clap_dist": 0.2423,
+            "vocal_tonal_diff": 0.1819,
+            "min_grid_conf": 0.918,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 2.5596,
+            "vocal_gap_excess": 1.0596,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 4.406
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Future, Drake, Tems - WAIT FOR U [1942540212]",
+          "to": "PARTYNEXTDOOR, Drake - Come and See Me (feat. Drake) [407862766]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.1491,
+            "vocal_tonal_diff": 0.1392,
+            "min_grid_conf": 0.9625,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 1.9738,
+            "vocal_gap_excess": 0.4738,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.012
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Gunna - DOLLAZ ON MY HEAD",
+          "to": "21 Savage - a lot",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.0,
+            "clap_dist": 0.2169,
+            "vocal_tonal_diff": 0.2804,
+            "min_grid_conf": 0.7226,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 4.0,
+            "vocal_gap_excess": 2.5,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.692
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "Pressa - Chocolate Audemars [1890858332]",
+          "to": "Lil Tecca - Ransom",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 0.752,
+            "clap_dist": 0.2535,
+            "vocal_tonal_diff": 0.0538,
+            "min_grid_conf": 0.9583,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.1914,
+            "vocal_gap_bars": 1.3086,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 0.015
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-22",
+      "observations": [
+        {
+          "from": "King Von, Fivio Foreign - Straight To It [1925027382]",
+          "to": "Fivio Foreign, Queen Naija, Coi Leray - What's My Name [1935165098]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 1.984,
+            "clap_dist": 0.2555,
+            "vocal_tonal_diff": 0.0485,
+            "min_grid_conf": 0.8405,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.5074,
+            "vocal_gap_bars": 0.9926,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 1.0,
+            "level_delta_db": 1.238
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-23",
+      "observations": [
+        {
+          "from": "Juice WRLD, The Weeknd - Smile [1468972695]",
+          "to": "Drama Relax - Dawg For Life [1434485141]",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 5.625,
+            "clap_dist": 0.1125,
+            "vocal_tonal_diff": 0.0778,
+            "min_grid_conf": 0.8974,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 1.0,
+            "pickup_ratio": 0.0606,
+            "vocal_gap_bars": 0.5967,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 0.0,
+            "is_hybrid_low": 1.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 0.48
+          }
+        }
+      ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-23",
+      "observations": [
+        {
+          "from": "Travis Scott-《goosebumps》",
+          "to": "Pop Smoke - For The Night",
+          "comment": "live_dj_thumbs_up",
+          "issues": [],
+          "verdict": "accepted",
+          "plan_features": {
+            "abs_speed_pct": 3.141,
+            "clap_dist": 0.1911,
+            "vocal_tonal_diff": 0.1787,
+            "min_grid_conf": 0.794,
+            "has_clean_exit": 0.0,
+            "has_clean_entry": 1.0,
+            "mid_sentence_cut": 0.0,
+            "pickup_ratio": 0.0,
+            "vocal_gap_bars": 0.75,
+            "vocal_gap_excess": 0.0,
+            "vocal_clash": 1.0,
+            "is_hybrid_low": 0.0,
+            "is_echo_out": 0.0,
+            "level_delta_db": 1.151
+          }
         }
       ]
     }

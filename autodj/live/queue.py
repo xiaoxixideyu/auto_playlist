@@ -50,6 +50,8 @@ class QueueItem:
     park_reason: str | None = None
     error: str | None = None
     force_keep: bool = False
+    auto_added: bool = False
+    replaces_id: str | None = None
 
     def to_dict(self) -> dict:
         t = self.track
@@ -65,6 +67,7 @@ class QueueItem:
             "clip": [round(self.clip.start, 2), round(self.clip.end, 2)] if self.clip else None,
             "park_reason": self.park_reason,
             "error": self.error,
+            "auto_added": self.auto_added,
         }
 
 
@@ -86,6 +89,7 @@ class LiveQueue:
         self.parked: list[QueueItem] = []
         self.history: list[QueueItem] = []
         self._items: dict[str, QueueItem] = {}
+        self.pinned_next_id: str | None = None
 
     def set_vibe_mode(self, mode: str) -> str:
         if mode not in VIBE_MODES:
@@ -107,12 +111,20 @@ class LiveQueue:
         from autodj.clip import target_energy
         return target_energy(u)
 
-    def add_pending(self, path: Path) -> QueueItem:
+    def add_pending(
+        self,
+        path: Path,
+        *,
+        auto_added: bool = False,
+        replaces_id: str | None = None,
+    ) -> QueueItem:
         item = QueueItem(
             id=uuid.uuid4().hex[:10],
             path=path,
             title=clean_name(path.stem),
             status=TrackStatus.ANALYZING,
+            auto_added=bool(auto_added),
+            replaces_id=replaces_id,
         )
         self._items[item.id] = item
         return item
@@ -160,9 +172,7 @@ class LiveQueue:
         if dists:
             best_d, best_p = min(dists, key=lambda x: x[0])
             if best_d >= GENRE_ISOLATION_THRESHOLD:
-                g_self = getattr(t, "genre_label", "?")
-                g_nb = getattr(best_p.track, "genre_label", "?")
-                return f"曲风与同速曲目不搭（{g_self} vs {g_nb}，曲风距离 {best_d:.2f}）"
+                return f"曲风与同速曲目差异较大（距离 {best_d:.2f}）"
         return None
 
     def _recheck_parked(self) -> int:
@@ -187,17 +197,30 @@ class LiveQueue:
                     it.park_reason = reason
         return woken
 
-    def register_analyzed(self, item: QueueItem, track: TrackAnalysis, *,
-                          is_first: bool = False) -> QueueItem:
-        """后台分析完成后将曲目注入队列，自动选段、算绝对增益并触发滚动重排。"""
+    def register_analyzed(
+        self,
+        item: QueueItem,
+        track: TrackAnalysis,
+        *,
+        is_first: bool = False,
+        clip: Clip | None = None,
+        gain: float | None = None,
+        balance: tuple[float, float] | None = None,
+    ) -> QueueItem:
+        """后台分析完成后将曲目注入队列，自动选段、算绝对增益并触发滚动重排。
+
+        调用方可在锁外提前算好 `clip / gain / balance` 并预热特征缓存，使锁内入队降至 <1ms。
+        """
         item.track = track
         populate_genre_features([track])
-        if is_first and self.playing is None:
+        if clip is not None:
+            item.clip = clip
+        elif is_first and self.playing is None:
             item.clip = _clip_from_start(track, self.clip_target_sec)
         else:
             item.clip = choose_clip(track, self.clip_target_sec)
-        item.gain = live_track_gain(track, item.clip)
-        item.balance = live_vocal_balance(track, item.clip)
+        item.gain = float(gain) if gain is not None else live_track_gain(track, item.clip)
+        item.balance = balance if balance is not None else live_vocal_balance(track, item.clip)
 
         reason = self._check_compatibility(item)
         if reason is not None:
@@ -238,9 +261,63 @@ class LiveQueue:
                 if it.id == item_id:
                     lst.pop(idx)
                     self._items.pop(item_id, None)
+                    if self.pinned_next_id == item_id:
+                        self.pinned_next_id = None
                     self.reorder_upcoming()
                     return True
         return False
+
+    def move_to_front(self, item_id: str) -> bool:
+        """将待播队列中指定曲目置顶为下一首并锁定（不被后续滚动重排移走，直到进 Deck B）。"""
+        for idx, it in enumerate(self.upcoming):
+            if it.id == item_id:
+                self.upcoming.pop(idx)
+                self.upcoming.insert(0, it)
+                self.pinned_next_id = item_id
+                self.reorder_upcoming()
+                return True
+        return False
+
+    def clear_upcoming(self) -> int:
+        """清空全部待播队列（不影响正在播放的 Deck A 与已锁定的 Deck B）。"""
+        n = len(self.upcoming)
+        for it in self.upcoming:
+            self._items.pop(it.id, None)
+        self.upcoming.clear()
+        self.pinned_next_id = None
+        return n
+
+    def weakest_replaceable_upcoming(
+        self,
+        *,
+        min_cost: float = 7.5,
+    ) -> tuple[QueueItem, QueueItem | None, float] | None:
+        """找出待播队列中衔接代价明显偏高的「自动续歌短板曲」，返回 `(短板项, 其前驱锚点, 综合代价)`。
+
+        规则：
+          - 绝不替换用户手动拖入/点播的歌（`auto_added=False`）；
+          - 绝不替换用户手动 `📌` 置顶的歌（`pinned_next_id`）；
+          - 当整条队列都已经处于高质量区（所有自动曲目代价 < `min_cost`）时返回 `None`，避免无效刷接口。
+        """
+        n = len(self.upcoming)
+        if n == 0:
+            return None
+        anchor = self.cued if (self.cued and self.cued.track) else self.playing
+        vibe_w = 1.6 if self.vibe_mode == "auto" else 2.6
+
+        worst: tuple[QueueItem, QueueItem | None, float] | None = None
+        for idx, it in enumerate(self.upcoming):
+            if not it.auto_added or it.id == self.pinned_next_id:
+                continue
+            if it.track is None or it.clip is None:
+                continue
+            prev = anchor if idx == 0 else self.upcoming[idx - 1]
+            edge = float(transition_cost(prev.track, it.track)) if (prev and prev.track) else 0.0
+            vibe_err = abs(float(it.clip.energy) - self._vibe_target(idx, n)) * vibe_w
+            slot_cost = edge + vibe_err
+            if slot_cost >= min_cost and (worst is None or slot_cost > worst[2]):
+                worst = (it, prev, slot_cost)
+        return worst
 
     def _refresh_pool_energies(self) -> None:
         """刷新当前活跃曲池（playing + cued + upcoming）的声学能量与片段特征。"""
@@ -255,13 +332,28 @@ class LiveQueue:
         _populate_clip_features(p_tracks, p_clips)
 
     def reorder_upcoming(self) -> None:
-        """锚定当前已锁定的尾曲（cued 或 playing），对 upcoming 做曲风+速度+能量贪心+2-opt 滚动优化。"""
+        """锚定当前已锁定的尾曲（cued 或 playing），对 upcoming 做曲风+速度+能量贪心+2-opt 滚动优化。
+
+        若用户手动置顶了某首下一曲（`pinned_next_id`），该曲固定在队首，其余曲目以它为新锚点重排。
+        """
         ready = [it for it in self.upcoming if it.track is not None and it.clip is not None]
         self._refresh_pool_energies()
         if len(ready) <= 1:
             return
 
-        anchor = self.cued if (self.cued and self.cued.track) else self.playing
+        pinned: QueueItem | None = None
+        if self.pinned_next_id is not None:
+            for idx, it in enumerate(ready):
+                if it.id == self.pinned_next_id:
+                    pinned = ready.pop(idx)
+                    break
+            if pinned is None:
+                self.pinned_next_id = None
+        if len(ready) <= 1:
+            self.upcoming = ([pinned] if pinned is not None else []) + ready
+            return
+
+        anchor = pinned if pinned is not None else (self.cued if (self.cued and self.cued.track) else self.playing)
         n = len(ready)
         tracks = [it.track for it in ready]
 
@@ -326,7 +418,7 @@ class LiveQueue:
                         best_seq, best_c = cand, c
                         improved = True
 
-        self.upcoming = [ready[i] for i in best_seq]
+        self.upcoming = ([pinned] if pinned is not None else []) + [ready[i] for i in best_seq]
 
     def cue_next(self) -> QueueItem | None:
         """锁定队列下一首为 Deck B（cued），准备预渲染交接。"""
@@ -335,20 +427,32 @@ class LiveQueue:
         if not self.upcoming:
             return None
         nxt = self.upcoming.pop(0)
+        if nxt.id == self.pinned_next_id:
+            self.pinned_next_id = None
         nxt.status = TrackStatus.CUED
         self.cued = nxt
         return nxt
 
-    def advance_to_cued(self) -> QueueItem | None:
-        """交接完成：旧 playing 进历史，cued 升为新的 playing。"""
+    def advance_to_cued(self) -> tuple[QueueItem | None, str | None]:
+        """交接完成：旧 playing 释放完整 PCM 音频内存后进历史，cued 升为新的 playing。
+
+        返回 `(新的 playing, 刚刚退休的 old_playing_id)`，供上层同步释放波形缩略图等缓存。
+        """
+        retired_id: str | None = None
         if self.playing is not None:
-            self.playing.status = TrackStatus.PLAYED
-            self.history.append(self.playing)
+            old = self.playing
+            retired_id = old.id
+            old.status = TrackStatus.PLAYED
+            # 释放已播完曲目的完整立体声 PCM（每首 ~40-60MB），保留轻量特征供历史去重与曲风舵手使用
+            if old.track is not None:
+                old.track.audio = None
+            self._items.pop(old.id, None)
+            self.history.append(old)
         self.playing = self.cued
         self.cued = None
         if self.playing is not None:
             self.playing.status = TrackStatus.PLAYING
-        return self.playing
+        return self.playing, retired_id
 
     def plan_mix_now(self, current_playhead_sec: float, a_floor: float,
                      recent_techs: list[str] | None = None) -> tuple[QueueItem, dict] | None:
@@ -381,7 +485,7 @@ class LiveQueue:
             "vibe_mode": self.vibe_mode,
             "playing": self.playing.to_dict() if self.playing else None,
             "cued": self.cued.to_dict() if self.cued else None,
-            "upcoming": [it.to_dict() for it in self.upcoming],
+            "upcoming": [{**it.to_dict(), "pinned": it.id == self.pinned_next_id} for it in self.upcoming],
             "parked": [it.to_dict() for it in self.parked],
             "history_count": len(self.history),
         }

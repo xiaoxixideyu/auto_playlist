@@ -434,10 +434,15 @@ def _populate_clip_features(analyses: list[TrackAnalysis],
 
     populate_genre_features(analyses)
 
-    need_style = any(not getattr(a, "_style_computed", False)
-                     and getattr(a, "source_path", None) is not None
-                     and a.sr == 44100 and a.timbre is not None
-                     for a in analyses)
+    need_style = any(
+        (
+            not getattr(a, "_style_computed", False)
+            or (len(analyses) >= 3 and getattr(a, "clip_style", None) is None and getattr(a, "_raw_style", None) is not None)
+        )
+        and getattr(a, "source_path", None) is not None
+        and a.sr == 44100 and a.timbre is not None
+        for a in analyses
+    )
     raw_styles: list[np.ndarray | None] = [None] * len(analyses)
     for idx, (a, c) in enumerate(zip(analyses, clips)):
         if a.audio is None or a.sr is None:
@@ -464,13 +469,17 @@ def _populate_clip_features(analyses: list[TrackAnalysis],
         # tempo 簇、再被 ramp 拉出全场最大的变速,v50 诊断 F9)。
         a.clip_bpm = a.grid.bpm_over(c.start, c.end)
         if need_style and getattr(a, "source_path", None) is not None and a.sr == 44100:
-            a._style_computed = True
-            try:
-                wins = sample_windows(a, c, 1.0)
-                if len(wins):
-                    raw_styles[idx] = np.median(wins, axis=0)
-            except Exception:
-                raw_styles[idx] = None
+            if getattr(a, "_style_computed", False):
+                raw_styles[idx] = getattr(a, "_raw_style", None)
+            else:
+                a._style_computed = True
+                try:
+                    wins = sample_windows(a, c, 1.0)
+                    vec = np.median(wins, axis=0) if len(wins) else None
+                except Exception:
+                    vec = None
+                a._raw_style = vec
+                raw_styles[idx] = vec
 
     if need_style:
         valid = [i for i, v in enumerate(raw_styles) if v is not None]

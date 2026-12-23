@@ -663,6 +663,18 @@ class TestPhaseOneRegression(unittest.TestCase):
         self.assertAlmostEqual(plan["a_fade_sec"] / plan["ratio"],
                                plan["fade"] * plan["b_bar"])
 
+    def test_ramp_bars_rounding_ping_pong_converges_to_longer_ramp(self):
+        """同一 fade 下若 ramp 小节数在相邻整数间乒乓（如 11↔12），必须锁定更长那一侧并验证稳定后收敛。"""
+        curves = mk_curves(60)
+        a = SimpleNamespace(name="A", grid=mk_grid(np.arange(61) * 3.0), curves=curves)
+        b = SimpleNamespace(name="B", grid=mk_grid(np.arange(61) * 3.0), curves=curves)
+        clip = _Clip(0.0, 180.0)
+        seq = iter([11, 12, 11, 12, 11, 12])
+        with patch("autodj.render._ramp_bars", side_effect=lambda _r: next(seq, 12)):
+            plan = plan_transition(a, b, clip, clip, 0.0, 0.0)
+        self.assertEqual(plan["bars"], 12)
+        self.assertEqual(plan["fade"], 4)
+
     def test_after_window_starts_at_crossfade_end_not_one_ramp_later(self):
         sr = 100
         audio = np.ones((9000, 2), dtype=np.float32) * 0.1

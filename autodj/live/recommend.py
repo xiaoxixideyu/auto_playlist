@@ -18,18 +18,24 @@ import json
 from pathlib import Path
 import re
 import time
+from typing import Any
 import urllib.parse
 import urllib.request
 
 import numpy as np
 
 from autodj import cache, io
+from autodj.analyze.genre import GENRE_ISOLATION_THRESHOLD
 from autodj.live.lx_source import DOWNLOAD_DIR, HEADERS, _BAD_WORDS
 from autodj.pipeline import _GRID_V
-from autodj.preferences import clean_name, pair_rejected
-from autodj.sequence import stretch_ratio, tempo_distance
+from autodj.preferences import clean_name, pair_accepted, pair_rejected
+from autodj.sequence import COMFORT_LOG2, stretch_ratio, tempo_distance
+
+_TIGHT_BPM_LOG2 = float(np.log2(1.035))   # ±3.5% 黄金无缝区（实测 82% 认可率）
+_MAX_REC_BPM_LOG2 = float(np.log2(1.095))  # 严控 ±9.5% 内，避开 >10% 拉伸听感劣化区
 
 ROOT = Path(__file__).resolve().parents[2]
+# 兼容旧调用的默认目录列表；实际在线 DJ 台优先从 LibraryManager 动态读取用户挂载的曲库。
 LOCAL_LIB_DIRS = (
     ROOT / "out/melodic_trap/tracks",
     ROOT / "out/hiphop_fresh/tracks",
@@ -37,6 +43,13 @@ LOCAL_LIB_DIRS = (
     ROOT / "music_sum_wav",
     DOWNLOAD_DIR,
 )
+
+_VIBE_TARGET_ENERGY = {
+    "peak": 0.85,
+    "chill": 0.38,
+    "warmup": 0.55,
+    "auto": 0.65,
+}
 
 _NETEASE_HEADERS = {**HEADERS, "Referer": "https://music.163.com/"}
 _TTL_SEC = 900.0
@@ -69,6 +82,20 @@ class RecommendAnchor:
     bpm: float | None = None
     genre: str | None = None
     vibe_mode: str = "auto"
+    genre_embedding: np.ndarray | None = None
+    vocal_tonal: float | None = None
+
+
+def _cosine_distance(a: np.ndarray | None, b: np.ndarray | None) -> float | None:
+    if a is None or b is None or len(a) != len(b):
+        return None
+    va = np.asarray(a, dtype=np.float64)
+    vb = np.asarray(b, dtype=np.float64)
+    na = float(np.linalg.norm(va))
+    nb = float(np.linalg.norm(vb))
+    if na < 1e-9 or nb < 1e-9:
+        return None
+    return float(np.clip(1.0 - float(np.dot(va, vb)) / (na * nb), 0.0, 2.0))
 
 
 def parse_artist_title(raw_title: str) -> tuple[str, str]:
@@ -102,6 +129,55 @@ def _song_name_only_key(title: str) -> str:
     _, song = parse_artist_title(title)
     song = re.sub(r"\s*[\(\[（【](?:feat\.?|ft\.?|with|prod\.?|official|explicit).*?[\)\]）】]", "", song, flags=re.I)
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", song.lower())
+
+
+def _compact_full_key(title: str) -> str:
+    s = re.sub(r"\s*\[\d+\]\s*$", "", clean_name(title or ""))
+    return re.sub(r"[^a-z0-9一-鿿]+", "", s.lower())
+
+
+def _song_candidate_tokens(title: str) -> tuple[str, ...]:
+    """提取可能作为真实歌名的紧凑串（兼容 `Artist - Song` 与 B 站倒装 `「昵称」Song - Artist【Hi-Res】`）。"""
+    s = re.sub(r"\s*\[\d+\]\s*$", "", clean_name(title or ""))
+    s = re.sub(r"[【「\[（\(][^】」\]）\)]*[】」\]）\)]", " ", s)
+    parts = [p.strip() for p in re.split(r"\s*[-–—|｜]\s*", s) if p.strip()]
+    out = []
+    for p in parts:
+        c = re.sub(r"[^a-z0-9一-鿿]+", "", p.lower())
+        if len(c) >= 4:
+            out.append(c)
+    sk = _song_name_only_key(title)
+    if len(sk) >= 4 and sk not in out:
+        out.append(sk)
+    return tuple(out)
+
+
+def is_same_song(title_a: str, title_b: str) -> bool:
+    """判断两条标题是否指向同一首歌（防倒装 B 站标题如 `「公鸭」God's Plan - Drake` 与 `Drake - God's Plan` 漏去重）。"""
+    if not title_a or not title_b:
+        return False
+    ka, kb = normalize_song_key(title_a), normalize_song_key(title_b)
+    if ka and ka == kb:
+        return True
+    sa, sb = _song_name_only_key(title_a), _song_name_only_key(title_b)
+    if sa and sa == sb:
+        return True
+    fa, fb = _compact_full_key(title_a), _compact_full_key(title_b)
+    if fa and fa == fb:
+        return True
+    art_a, _ = parse_artist_title(title_a)
+    art_b, _ = parse_artist_title(title_b)
+    aa = re.sub(r"[^a-z0-9一-鿿]+", "", art_a.lower())
+    ab = re.sub(r"[^a-z0-9一-鿿]+", "", art_b.lower())
+    if len(sa) >= 5 and sa in fb and (len(sa) >= 7 or (aa and aa in fb)):
+        return True
+    if len(sb) >= 5 and sb in fa and (len(sb) >= 7 or (ab and ab in fa)):
+        return True
+    ta_toks = _song_candidate_tokens(title_a)
+    tb_toks = _song_candidate_tokens(title_b)
+    if len(set(ta_toks) & set(tb_toks)) >= 2:
+        return True
+    return False
 
 
 _BAD_WORD_RE = re.compile(
@@ -248,75 +324,192 @@ def recommend_local(
     limit: int = 8,
     refresh: int = 0,
     lib_dirs: tuple[Path, ...] = LOCAL_LIB_DIRS,
+    library_manager: Any | None = None,
+    library_id: str | None = None,
 ) -> list[dict]:
-    """扫描本机曲库缓存，按真实倍速折叠 BPM 兼容度推荐可秒接曲目。"""
-    ex_keys = {normalize_song_key(t) for t in (exclude_titles or set())}
-    ex_songs = {_song_name_only_key(t) for t in (exclude_titles or set())} - {""}
+    """扫描本地曲库（优先 SQLite 轻量索引），联合 BPM + CLAP 曲风距离 + 情绪能量推荐可接曲目。"""
+    ex_titles_raw = set(exclude_titles or set())
+    if anchor.title:
+        ex_titles_raw.add(anchor.title)
+    ex_keys = {normalize_song_key(t) for t in ex_titles_raw}
+    ex_songs = {_song_name_only_key(t) for t in ex_titles_raw} - {""}
     ex_paths = {str(Path(p).resolve()) for p in (exclude_paths or set())}
 
     anchor_artist, _ = parse_artist_title(anchor.title)
     anchor_artist_low = anchor_artist.lower()
+    vibe_target_e = _VIBE_TARGET_ENERGY.get(anchor.vibe_mode, 0.65)
 
     candidates: list[tuple[float, dict]] = []
+    unindexed_fallbacks: list[tuple[float, dict]] = []
     seen_keys: set[str] = set()
 
-    for d in lib_dirs:
-        if not d.is_dir():
-            continue
-        for p in sorted(d.iterdir()):
-            if not p.is_file() or p.suffix.lower() not in io.AUDIO_SUFFIXES:
+    if library_manager is not None:
+        raw_tracks = library_manager.query_tracks(
+            library_id=library_id,
+            only_recommend_enabled=(library_id is None),
+            min_tier=0,
+        )
+        for tr in raw_tracks:
+            rp = tr.path
+            if rp in ex_paths or not Path(rp).is_file():
                 continue
-            rp = str(p.resolve())
-            if rp in ex_paths:
-                continue
-            title = clean_name(p.stem)
-            k = normalize_song_key(title)
-            sk = _song_name_only_key(title)
+            title = tr.title
+            k = tr.norm_key or normalize_song_key(title)
+            sk = tr.song_key or _song_name_only_key(title)
             if not k or k in seen_keys or k in ex_keys or (sk and sk in ex_songs):
+                continue
+            if any(is_same_song(title, ex_t) for ex_t in ex_titles_raw):
                 continue
             if anchor.title and pair_rejected(anchor.title, title):
                 continue
-            hit = cache.load(p, "grid", _GRID_V)
-            if hit is None:
-                continue
-            _, scalars = hit
-            bpm = float(scalars.get("bpm") or 0.0)
-            if bpm <= 0.0:
+
+            noisy_name = any(ch in title for ch in ("【", "「", "】", "」", "百万级"))
+            art = tr.artist
+            song = tr.song or title
+
+            # 尚未测速（Tier 0 且无预读 BPM）的曲目收集到弱兜底池，冷启动时不至于全空
+            if not tr.bpm or tr.bpm <= 0.0:
+                same_artist = bool(anchor_artist_low and art and art.lower() == anchor_artist_low)
+                if same_artist or not anchor.title:
+                    seen_keys.add(k)
+                    fb_score = (0.0 if same_artist else 0.5) + (0.2 if noisy_name else 0.0)
+                    unindexed_fallbacks.append((fb_score, {
+                        "kind": "local",
+                        "path": rp,
+                        "title": title,
+                        "name": title if noisy_name else song,
+                        "artist_text": "本地曲库" if noisy_name else (art or "本地曲库"),
+                        "bpm": None,
+                        "genre": tr.genre_label,
+                        "speed_pct": None,
+                        "duration_sec": tr.duration_sec,
+                        "ready_level": "unindexed",
+                        "reason": "本地同歌手 · 待测速" if same_artist else "本地曲库 · 后台建索引中",
+                    }))
                 continue
 
-            seen_keys.add(k)
-            art, song = parse_artist_title(title)
-            noisy_name = any(ch in title for ch in ("【", "「", "】", "」", "百万级"))
+            bpm = float(tr.bpm)
+            g_dist = _cosine_distance(anchor.genre_embedding, tr.clap_emb)
+            # 与 LiveQueue 曲风守门对齐：CLAP 曲风距离超阈值的绝不推荐，避免点进去被扔待定区
+            if g_dist is not None and g_dist > GENRE_ISOLATION_THRESHOLD:
+                continue
+
             if anchor.bpm and anchor.bpm > 0:
                 td = float(tempo_distance(anchor.bpm, bpm))
-                # 超过 ±15% 速度跨度的不主动推荐给当前曲目
-                if td > float(np.log2(1.15)):
+                if td > _MAX_REC_BPM_LOG2:
+                    continue
+                # 声学同曲防重：同 BPM（差 <0.3%）且 CLAP 向量几乎一致（<0.035）大概率是同一首歌的不同转码/B 站搬运版
+                if td < 0.005 and g_dist is not None and g_dist < 0.035:
                     continue
                 ratio = float(stretch_ratio(anchor.bpm, bpm))
                 speed_pct = round((ratio - 1.0) * 100.0, 1)
-                # 稍微偏好不同歌手以增加现场丰富度，同时优先干净录音室命名文件
+                # 分段速度惩罚：±3.5% 黄金区最平缓，3.5~6% 加倍，超 6% 陡增
+                if td <= _TIGHT_BPM_LOG2:
+                    td_term = td
+                elif td <= COMFORT_LOG2:
+                    td_term = _TIGHT_BPM_LOG2 + (td - _TIGHT_BPM_LOG2) * 2.0
+                else:
+                    td_term = _TIGHT_BPM_LOG2 + (COMFORT_LOG2 - _TIGHT_BPM_LOG2) * 2.0 + (td - COMFORT_LOG2) * 3.5
+                # 避开半速→倍速向上跳八度（如 70→140 BPM 会使 B 侧 4 小节交接被压到仅 6~7 秒）
+                upward_oct_pen = 0.08 if (anchor.bpm < 96.0 and bpm > 115.0) else 0.0
+                g_term = (g_dist * 0.55) if g_dist is not None else 0.08
+                vt_term = 0.0
+                if anchor.vocal_tonal is not None and tr.vocal_tonal is not None:
+                    vtd = abs(float(anchor.vocal_tonal) - float(tr.vocal_tonal))
+                    vt_term = vtd * 0.35 + max(0.0, vtd - 0.30) * 0.85
+                e_term = abs((tr.energy if tr.energy is not None else 0.5) - vibe_target_e) * 0.22
                 same_art_pen = 0.015 if (anchor_artist_low and art.lower() == anchor_artist_low) else 0.0
                 noisy_pen = 0.03 if noisy_name else 0.0
-                score = td + same_art_pen + noisy_pen
-                reason = f"本地秒接 · {bpm:.1f} BPM（变速 {speed_pct:+.1f}%）"
+                instant_bonus = -0.025 if tr.tier >= 2 else 0.0
+                conf_pen = max(0.0, 0.72 - float(tr.bpm_conf)) * 0.40 if tr.bpm_conf is not None else 0.0
+                liked_bonus = -0.08 if (anchor.title and pair_accepted(anchor.title, title)) else 0.0
+                score = td_term + upward_oct_pen + g_term + vt_term + e_term + same_art_pen + noisy_pen + instant_bonus + conf_pen + liked_bonus
+                prefix = "本地秒接" if tr.tier >= 2 else "本地匹配"
+                reason = f"{prefix} · {bpm:.1f} BPM（{speed_pct:+.1f}%）"
             else:
                 speed_pct = None
-                score = abs(bpm - 95.0) / 100.0 + (0.03 if noisy_name else 0.0)
-                reason = f"本地曲库 · {bpm:.1f} BPM（免下载秒开）"
+                e_term = abs((tr.energy if tr.energy is not None else 0.5) - vibe_target_e) * 0.45
+                bpm_term = abs(bpm - 95.0) / 140.0
+                instant_bonus = -0.03 if tr.tier >= 2 else 0.0
+                score = e_term + bpm_term + (0.03 if noisy_name else 0.0) + instant_bonus
+                prefix = "本地秒开" if tr.tier >= 2 else "本地曲库"
+                reason = f"{prefix} · {bpm:.1f} BPM"
 
+            seen_keys.add(k)
             candidates.append((score, {
                 "kind": "local",
                 "path": rp,
                 "title": title,
-                "name": title if noisy_name else (song or title),
+                "name": title if noisy_name else song,
                 "artist_text": "本地曲库" if noisy_name else (art or "本地曲库"),
                 "bpm": round(bpm, 1),
+                "genre": tr.genre_label,
                 "speed_pct": speed_pct,
+                "duration_sec": tr.duration_sec,
+                "ready_level": "instant" if tr.tier >= 2 else "indexed",
                 "reason": reason,
             }))
+    else:
+        for d in lib_dirs:
+            if not d.is_dir():
+                continue
+            for p in sorted(d.iterdir()):
+                if not p.is_file() or p.suffix.lower() not in io.AUDIO_SUFFIXES:
+                    continue
+                rp = str(p.resolve())
+                if rp in ex_paths:
+                    continue
+                title = clean_name(p.stem)
+                k = normalize_song_key(title)
+                sk = _song_name_only_key(title)
+                if not k or k in seen_keys or k in ex_keys or (sk and sk in ex_songs):
+                    continue
+                if anchor.title and pair_rejected(anchor.title, title):
+                    continue
+                hit = cache.load(p, "grid", _GRID_V)
+                if hit is None:
+                    continue
+                _, scalars = hit
+                bpm = float(scalars.get("bpm") or 0.0)
+                if bpm <= 0.0:
+                    continue
+
+                seen_keys.add(k)
+                art, song = parse_artist_title(title)
+                noisy_name = any(ch in title for ch in ("【", "「", "】", "」", "百万级"))
+                if anchor.bpm and anchor.bpm > 0:
+                    td = float(tempo_distance(anchor.bpm, bpm))
+                    if td > float(np.log2(1.15)):
+                        continue
+                    ratio = float(stretch_ratio(anchor.bpm, bpm))
+                    speed_pct = round((ratio - 1.0) * 100.0, 1)
+                    same_art_pen = 0.015 if (anchor_artist_low and art.lower() == anchor_artist_low) else 0.0
+                    noisy_pen = 0.03 if noisy_name else 0.0
+                    score = td + same_art_pen + noisy_pen
+                    reason = f"本地秒接 · {bpm:.1f} BPM（变速 {speed_pct:+.1f}%）"
+                else:
+                    speed_pct = None
+                    score = abs(bpm - 95.0) / 100.0 + (0.03 if noisy_name else 0.0)
+                    reason = f"本地曲库 · {bpm:.1f} BPM（免下载秒开）"
+
+                candidates.append((score, {
+                    "kind": "local",
+                    "path": rp,
+                    "title": title,
+                    "name": title if noisy_name else (song or title),
+                    "artist_text": "本地曲库" if noisy_name else (art or "本地曲库"),
+                    "bpm": round(bpm, 1),
+                    "speed_pct": speed_pct,
+                    "ready_level": "instant",
+                    "reason": reason,
+                }))
 
     candidates.sort(key=lambda x: x[0])
     ordered = [item for _, item in candidates]
+    if len(ordered) < limit and unindexed_fallbacks:
+        unindexed_fallbacks.sort(key=lambda x: x[0])
+        ordered.extend(item for _, item in unindexed_fallbacks)
+
     if refresh > 0 and len(ordered) > limit:
         shift = (refresh * max(3, limit // 2)) % len(ordered)
         ordered = ordered[shift:] + ordered[:shift]
@@ -325,7 +518,7 @@ def recommend_local(
     art_counts: dict[str, int] = {}
     for item in ordered:
         ak = item["artist_text"].lower()
-        if art_counts.get(ak, 0) >= 2:
+        if ak != "本地曲库" and art_counts.get(ak, 0) >= 2:
             continue
         art_counts[ak] = art_counts.get(ak, 0) + 1
         out.append(item)
@@ -340,10 +533,19 @@ def recommend_online(
     exclude_titles: set[str] | None = None,
     limit: int = 8,
     refresh: int = 0,
+    local_lookup: dict[str, Any] | None = None,
+    exclude_paths: set[str] | None = None,
 ) -> list[dict]:
-    """基于当前歌曲艺人、合作艺人网络与 CLAP 曲风歌单，在线推荐可一键点歌的新歌。"""
-    ex_keys = {normalize_song_key(t) for t in (exclude_titles or set())}
-    ex_songs = {_song_name_only_key(t) for t in (exclude_titles or set())} - {""}
+    """基于当前歌曲艺人、合作艺人网络与 CLAP 曲风歌单，在线推荐可一键点歌的新歌。
+
+    传入 `local_lookup` 时，若在线候选在本地曲库里已有实体文件，自动升级为本地直连条目，免重复下载。
+    """
+    ex_titles_raw = set(exclude_titles or set())
+    if anchor.title:
+        ex_titles_raw.add(anchor.title)
+    ex_keys = {normalize_song_key(t) for t in ex_titles_raw}
+    ex_songs = {_song_name_only_key(t) for t in ex_titles_raw} - {""}
+    ex_paths = {str(Path(p).resolve()) for p in (exclude_paths or set())}
 
     anchor_artist, _ = parse_artist_title(anchor.title)
     pool: list[dict] = []
@@ -361,10 +563,31 @@ def recommend_online(
         sk = _song_name_only_key(name)
         if k in seen_keys or k in ex_keys or (sk and sk in ex_songs):
             return
+        if any(is_same_song(full_title, ex_t) for ex_t in ex_titles_raw):
+            return
         if anchor.title and pair_rejected(anchor.title, full_title):
             return
         seen_ids.add(sid)
         seen_keys.add(k)
+
+        # 若本地曲库已有同一首歌，直接转为本地直连入队，免下载
+        hit_local = (local_lookup or {}).get(k)
+        if hit_local is not None and hit_local.path not in ex_paths and Path(hit_local.path).is_file():
+            pool.append({
+                "kind": "local",
+                "path": hit_local.path,
+                "name": name,
+                "title": hit_local.title,
+                "artist_text": atext or hit_local.artist or "本地曲库",
+                "bpm": round(hit_local.bpm, 1) if hit_local.bpm else None,
+                "genre": hit_local.genre_label,
+                "duration_sec": hit_local.duration_sec or song.get("duration_sec"),
+                "ready_level": "instant" if hit_local.tier >= 2 else ("indexed" if hit_local.tier >= 1 else "unindexed"),
+                "reason": f"本地已有 · {reason}",
+                "_prio": priority,
+            })
+            return
+
         pool.append({
             "kind": "online",
             "id": sid,
@@ -394,13 +617,23 @@ def recommend_online(
             return "", [], []
         aid, aname = resolved
         hot = _fetch_artist_hot_songs(aid)
-        collab_order: list[tuple[int, str]] = []
-        seen_collabs: set[int] = {aid}
-        for s in hot:
+        # 按合作频次排序（同圈常驻合作艺人优先于单次跨界流行客串，防止 Trap 漂移成 Pop）
+        collab_counts: dict[int, int] = {}
+        collab_first: dict[int, tuple[int, str]] = {}
+        for idx, s in enumerate(hot):
             for cid, cname in s.get("artist_ids", []):
-                if cid not in seen_collabs and not _has_bad_word(cname):
-                    seen_collabs.add(cid)
-                    collab_order.append((cid, cname))
+                if cid == aid or _has_bad_word(cname):
+                    continue
+                collab_counts[cid] = collab_counts.get(cid, 0) + 1
+                if cid not in collab_first:
+                    collab_first[cid] = (idx, cname)
+        collab_order = [
+            (cid, collab_first[cid][1])
+            for cid in sorted(
+                collab_counts.keys(),
+                key=lambda c: (-collab_counts[c], collab_first[c][0]),
+            )
+        ]
         collabs: list[tuple[str, list[dict]]] = []
         if collab_order:
             with ThreadPoolExecutor(max_workers=2) as sub:
@@ -431,12 +664,12 @@ def recommend_online(
         for s in hot[:12]:
             _add(s, f"同歌手热门 · {aname}", priority=2)
     for ps in pl_tracks:
-        _add(ps, f"同曲风精选 · {genre_tag}", priority=3)
+        _add(ps, "同风格精选", priority=3)
 
     # 若主查询结果偏少，补第二组歌单查询
     if len(pool) < limit and len(queries) > 1:
         for ps in _fetch_playlist_tracks(queries[1], max_playlists=2):
-            _add(ps, f"同曲风精选 · {genre_tag}", priority=3)
+            _add(ps, "同风格精选", priority=3)
 
     # 按来源分组轮转交错，避免全挤在同一个来源或歌手
     groups: dict[int, list[dict]] = {1: [], 2: [], 3: []}
@@ -476,14 +709,17 @@ def recommend_tracks(
     exclude_paths: set[str] | None = None,
     limit: int = 8,
     refresh: int = 0,
+    library_manager: Any | None = None,
+    library_id: str | None = None,
 ) -> list[dict]:
-    """统一推荐入口：支持 `all`（本地秒接 + 在线挖掘混排）、`online`、`local`。"""
+    """统一推荐入口：支持 `all`（本地匹配 + 在线挖掘混排）、`online`、`local`。"""
     mode = mode if mode in ("all", "online", "local") else "all"
     limit = max(1, min(int(limit), 20))
     if mode == "local":
         return recommend_local(
             anchor, exclude_titles=exclude_titles, exclude_paths=exclude_paths,
             limit=limit, refresh=refresh,
+            library_manager=library_manager, library_id=library_id,
         )
     if mode == "online":
         return recommend_online(
@@ -494,13 +730,18 @@ def recommend_tracks(
     local_items = recommend_local(
         anchor, exclude_titles=exclude_titles, exclude_paths=exclude_paths,
         limit=local_quota, refresh=refresh,
+        library_manager=library_manager, library_id=library_id,
     )
     local_titles = {it["title"] for it in local_items} | {it["name"] for it in local_items}
+    local_paths = {it["path"] for it in local_items if it.get("path")}
+    local_lookup = library_manager.build_local_lookup() if library_manager is not None else None
     online_items = recommend_online(
         anchor,
         exclude_titles=(exclude_titles or set()) | local_titles,
+        exclude_paths=(exclude_paths or set()) | local_paths,
         limit=max(1, limit - len(local_items)),
         refresh=refresh,
+        local_lookup=local_lookup,
     )
     # 交错呈现：首推 1 首本地秒接 + 在线合作/同风格佳作交替，既能秒接又能挖新歌
     merged: list[dict] = []

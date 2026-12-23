@@ -238,6 +238,377 @@ class TestLiveServer(unittest.TestCase):
         finally:
             ctrl.close()
 
+    def test_feedback_endpoint_updates_transition_state_and_clears_preference_cache(self):
+        """点 👍/👎 必须支持含单引号歌名，原子写盘，回填过渡记录状态并立即刷新偏好缓存。"""
+        import tempfile
+        from autodj import preferences
+        from autodj.live import controller as live_ctrl
+
+        with tempfile.TemporaryDirectory() as td:
+            fb_file = Path(td) / "listening-feedback.json"
+            ctrl = LiveDJController(use_rust_engine=False, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            ctrl.transitions.append({
+                "from": "Drake - God's Plan",
+                "to": "Metro Boomin - Creepin'",
+                "at": 102.5,
+                "tech": "bass_swap",
+                "speed_pct": 1.2,
+            })
+            try:
+                app = create_app(ctrl)
+                client = TestClient(app)
+                self.assertEqual(client.get("/static/style.css").status_code, 200)
+                self.assertEqual(client.get("/static/app.js").status_code, 200)
+                with (
+                    patch.object(live_ctrl, "FEEDBACK", fb_file),
+                    patch.object(preferences, "FEEDBACK", fb_file),
+                ):
+                    preferences.rejected_pairs.cache_clear()
+                    preferences.accepted_pairs.cache_clear()
+                    self.assertFalse(preferences.pair_rejected("Drake - God's Plan", "Metro Boomin - Creepin'"))
+
+                    res = client.post("/api/feedback", json={
+                        "from_track": "Drake - God's Plan",
+                        "to_track": "Metro Boomin - Creepin'",
+                        "liked": False,
+                    })
+                    self.assertEqual(res.status_code, 200)
+                    self.assertTrue(preferences.pair_rejected("Drake - God's Plan", "Metro Boomin - Creepin'"))
+                    self.assertFalse(fb_file.with_suffix(".json.tmp").exists())
+                    snap = client.get("/api/state").json()
+                    self.assertEqual(snap["transitions"][-1]["feedback"], "down")
+
+                    res_up = client.post("/api/feedback", json={
+                        "from_track": "Drake - God's Plan",
+                        "to_track": "Metro Boomin - Creepin'",
+                        "liked": True,
+                    })
+                    self.assertEqual(res_up.status_code, 200)
+                    self.assertFalse(preferences.pair_rejected("Drake - God's Plan", "Metro Boomin - Creepin'"))
+                    self.assertTrue(preferences.pair_accepted("Drake - God's Plan", "Metro Boomin - Creepin'"))
+                    snap2 = client.get("/api/state").json()
+                    self.assertEqual(snap2["transitions"][-1]["feedback"], "up")
+            finally:
+                preferences.rejected_pairs.cache_clear()
+                preferences.accepted_pairs.cache_clear()
+                ctrl.close()
+
+    def test_cued_track_never_strands_and_tight_deadline_skips_uncached_asr(self):
+        """cued 已锁定但 pending_handoff 为空且 upcoming 为空时必须继续渲染；余量不足时跳过慢 ASR 防止静音断播。"""
+        from test_live_engine import _synth_live_track
+        from autodj.live import controller as live_ctrl
+        from autodj.live.renderer import render_first_deck
+        from autodj.phrases import _ASR_AUTO
+
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        t_a = _synth_live_track("Track A", 80.0, emb, "MelodicTrap", dur=120.0)
+        t_b = _synth_live_track("Track B", 81.0, emb, "MelodicTrap", dur=120.0)
+
+        ctrl = LiveDJController(use_rust_engine=False, start_library_indexer=False)
+        ctrl._stop_flag.set()
+        seen_asr_flags: list[bool] = []
+        orig_plan = live_ctrl.plan_transition
+
+        def spy_plan(*args, **kwargs):
+            seen_asr_flags.append(_ASR_AUTO.get())
+            return orig_plan(*args, **kwargs)
+
+        def fake_slice_stems(_path, audio, sr, t0, t1):
+            i0 = max(0, int(t0 * sr))
+            i1 = min(len(audio), int(t1 * sr))
+            seg = audio[i0:i1]
+            z = np.zeros_like(seg)
+            return {"vocals": z, "bass": z, "drums": seg * 0.5, "other": seg * 0.5, "instrumental": seg}
+
+        try:
+            with (
+                patch("autodj.live.queue.populate_genre_features", return_value=[]),
+                patch("autodj.live.renderer.slice_stems", side_effect=fake_slice_stems),
+                patch.object(live_ctrl, "has_cached_asr_phrases", return_value=False),
+                patch.object(live_ctrl, "plan_transition", side_effect=spy_plan),
+            ):
+                ia = ctrl.queue.add_pending(Path("a.mp3"))
+                ctrl.queue.register_analyzed(ia, t_a, is_first=True)
+                ctrl.deck_a = render_first_deck(ia.track, ia.path, ia.clip, ia.gain, ia.balance)
+                ctrl.audio.splice(0, ctrl.deck_a.audio)
+                ctrl.audio.play()
+
+                # 把 B 直接放进 cued（模拟上次调度被中断），此时 upcoming 为空
+                ib = ctrl.queue.add_pending(Path("b.mp3"))
+                ctrl.queue.register_analyzed(ib, t_b)
+                ctrl.queue.cue_next()
+                self.assertIsNotNone(ctrl.queue.cued)
+                self.assertEqual(len(ctrl.queue.upcoming), 0)
+
+                # Deck A 只剩 35 秒且两首都无 ASR 缓存：必须跳过慢 ASR 并成功锁定交接
+                deck_a_end = len(ctrl.deck_a.audio)
+                ctrl.audio.seek(deck_a_end - int(35.0 * ctrl.sr))
+                ctrl._tick_schedule()
+                self.assertIsNotNone(ctrl.pending_handoff)
+                self.assertEqual(seen_asr_flags, [False])
+        finally:
+            ctrl.close()
+
+    def test_mix_now_fallback_replaces_pending_transition_and_advance_frees_pcm_and_dedup_enqueue(self):
+        """验证：Mix Now 规划失败自动降级且不重复写交接记录；晋升时释放旧曲 PCM/波形防内存泄漏；重复入队自动去重。"""
+        import tempfile
+        from test_live_engine import _synth_live_track
+        from autodj.live.renderer import render_first_deck
+
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        t_a = _synth_live_track("Track A", 80.0, emb, "MelodicTrap", dur=120.0)
+        t_b = _synth_live_track("Track B", 81.0, emb, "MelodicTrap", dur=120.0)
+
+        ctrl = LiveDJController(use_rust_engine=False, start_library_indexer=False)
+        ctrl._stop_flag.set()
+        try:
+            # 1. 重复 enqueue_paths 自动去重
+            with tempfile.TemporaryDirectory() as td:
+                f1 = Path(td) / "dup_song.mp3"
+                f1.write_bytes(b"RIFF" + b"\x00" * 1024)
+                first = ctrl.enqueue_paths([f1, f1])
+                second = ctrl.enqueue_paths([f1])
+                self.assertEqual(len(first), 1)
+                self.assertEqual(len(second), 0)
+                ctrl._analyze_queue.clear()
+
+            # 2. Mix Now 在 plan_mix_now 抛异常时自动降级，且覆盖原 pending 不重复追加 transitions
+            with patch("autodj.live.queue.populate_genre_features", return_value=[]):
+                ia = ctrl.queue.add_pending(Path("a.mp3"))
+                ctrl.queue.register_analyzed(ia, t_a, is_first=True)
+                ctrl._waveforms[ia.id] = [{"a": 0.5, "v": 0.5}]
+                ctrl.deck_a = render_first_deck(ia.track, ia.path, ia.clip, ia.gain, ia.balance)
+                ctrl.audio.splice(0, ctrl.deck_a.audio)
+                ctrl.audio.play()
+
+                ib = ctrl.queue.add_pending(Path("b.mp3"))
+                ctrl.queue.register_analyzed(ib, t_b)
+                ctrl.queue.cue_next()
+
+                # 预置一个尚未播到的原定交接记录（at=95.0s）
+                ctrl.transitions.append({
+                    "from": "Track A", "to": "Track B", "at": 95.0, "tech": "vocal_handoff", "speed_pct": 1.2,
+                })
+                ctrl.pending_handoff = type("Stub", (), {"replace_from_mix_sec": 85.0, "transition": type("T", (), {"at": 95.0})()})()
+                ctrl.audio.seek(int(20.0 * ctrl.sr))
+
+                with patch.object(ctrl.queue, "plan_mix_now", side_effect=ValueError("simulated unstable window")):
+                    res = ctrl.mix_now()
+                self.assertEqual(res["status"], "scheduled")
+                # 必须覆盖原记录，总条数仍为 1，绝不产生重复幽灵记录
+                self.assertEqual(len(ctrl.transitions), 1)
+                self.assertEqual(ctrl.transitions[0]["tech"], "tail_crossfade")
+
+                # 3. 播放头越过 crossfade_end 晋升 Deck B：旧曲 Track A 的 PCM 与波形缓存必须立刻释放
+                xf_end = ctrl.pending_handoff.transition.crossfade_end
+                ctrl.audio.seek(int((xf_end + 0.5) * ctrl.sr))
+                ctrl._tick_schedule()
+                self.assertEqual(ctrl.queue.playing.id, ib.id)
+                self.assertIsNone(ia.track.audio)
+                self.assertNotIn(ia.id, ctrl._waveforms)
+                # 但轻量特征必须保留供历史去重和曲风舵手使用
+                self.assertIsNotNone(ia.track.genre_embedding)
+        finally:
+            ctrl.close()
+
+    def test_unified_search_and_queue_pin_top_and_clear(self):
+        """统一搜索优先命中本地并去重在线重复项；置顶下一首跨重排锁定队首；清空待播不影响在播。"""
+        import tempfile
+        from test_live_engine import _synth_live_track
+        from autodj.live import lx_source
+        from autodj.live.library import LibraryManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music = root / "lib"
+            music.mkdir()
+            (music / "Travis Scott - BUTTERFLY EFFECT.mp3").write_bytes(b"RIFF" + b"\x00" * 16_384)
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            mgr.add_library(music, name="本地测试")
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            try:
+                client = TestClient(create_app(ctrl))
+                fake_online = [
+                    {"id": "1", "name": "BUTTERFLY EFFECT", "artist_text": "Travis Scott", "duration_sec": 190.0},
+                    {"id": "2", "name": "SICKO MODE", "artist_text": "Travis Scott", "duration_sec": 312.0},
+                ]
+                with patch.object(lx_source, "search_tracks", return_value=fake_online):
+                    items = client.get("/api/search?q=Travis").json()["items"]
+                self.assertEqual(len(items), 2)
+                # 本地优先且把在线重复的 BUTTERFLY EFFECT 去重
+                self.assertEqual(items[0]["kind"], "local")
+                self.assertIn("BUTTERFLY EFFECT", items[0]["name"])
+                self.assertEqual(items[1]["kind"], "online")
+                self.assertEqual(items[1]["name"], "SICKO MODE")
+
+                # 队列置顶与清空
+                emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                with patch("autodj.live.queue.populate_genre_features", return_value=[]):
+                    ia = ctrl.queue.add_pending(Path("a.mp3"))
+                    ctrl.queue.register_analyzed(ia, _synth_live_track("A", 80.0, emb, "MelodicTrap"), is_first=True)
+                    ib = ctrl.queue.add_pending(Path("b.mp3"))
+                    ctrl.queue.register_analyzed(ib, _synth_live_track("B", 80.5, emb, "MelodicTrap"))
+                    ic = ctrl.queue.add_pending(Path("c.mp3"))
+                    ctrl.queue.register_analyzed(ic, _synth_live_track("C", 86.0, emb, "MelodicTrap"))
+                    # 默认 B (80.5) 离 A (80.0) 更近排在首位
+                    self.assertEqual(ctrl.queue.upcoming[0].id, ib.id)
+                    # 手动置顶 C：即使后续重排仍锁定在队首
+                    self.assertEqual(client.post(f"/api/queue/{ic.id}/top").status_code, 200)
+                    ctrl.queue.reorder_upcoming()
+                    self.assertEqual(ctrl.queue.upcoming[0].id, ic.id)
+                    snap = client.get("/api/state").json()
+                    self.assertTrue(snap["upcoming"][0]["pinned"])
+                    # 清空待播不影响 playing
+                    clr = client.post("/api/queue/clear").json()
+                    self.assertEqual(clr["cleared"], 2)
+                    self.assertEqual(len(ctrl.queue.upcoming), 0)
+                    self.assertEqual(ctrl.queue.playing.id, ia.id)
+            finally:
+                ctrl.close()
+
+    def test_delayed_deck_b_lock_allows_better_track_takeover_and_weakest_audit_protects_manual_tracks(self):
+        """Deck A 早期保持 Deck B 动态开放（更搭新曲自动接管下一首）；临近切点才锁定；短板巡检绝不误删手动/置顶曲。"""
+        from test_live_engine import _synth_live_track
+        from autodj.live.renderer import render_first_deck
+
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        t_a = _synth_live_track("Track A", 80.0, emb, "MelodicTrap", dur=120.0)
+        t_weak = _synth_live_track("Weak Next", 87.5, emb, "MelodicTrap", dur=120.0)  # +9.4% 变速，偏弱
+        t_best = _synth_live_track("Best Next", 80.4, emb, "MelodicTrap", dur=120.0)  # +0.5% 变速，天作之合
+
+        ctrl = LiveDJController(use_rust_engine=False, start_library_indexer=False)
+        ctrl._stop_flag.set()
+
+        def fake_slice_stems(_path, audio, sr, t0, t1):
+            i0 = max(0, int(t0 * sr))
+            i1 = min(len(audio), int(t1 * sr))
+            seg = audio[i0:i1]
+            z = np.zeros_like(seg)
+            return {"vocals": z, "bass": z, "drums": seg * 0.5, "other": seg * 0.5, "instrumental": seg}
+
+        try:
+            with (
+                patch("autodj.live.queue.populate_genre_features", return_value=[]),
+                patch("autodj.live.renderer.slice_stems", side_effect=fake_slice_stems),
+            ):
+                ia = ctrl.queue.add_pending(Path("a.mp3"))
+                ctrl.queue.register_analyzed(ia, t_a, is_first=True)
+                ctrl.deck_a = render_first_deck(ia.track, ia.path, ia.clip, ia.gain, ia.balance)
+                ctrl.audio.splice(0, ctrl.deck_a.audio)
+                ctrl.audio.play()
+
+                # 1. Deck A 刚播到 10s（还剩 ~100s）：先来了偏弱的 Weak Next（auto_added=True）
+                ctrl.audio.seek(int(10.0 * ctrl.sr))
+                iw = ctrl.queue.add_pending(Path("weak.mp3"), auto_added=True)
+                ctrl.queue.register_analyzed(iw, t_weak)
+                ctrl._tick_schedule()
+                # 延迟锁定：此时不应锁死 Deck B，而是以 preview=True 动态预览
+                self.assertIsNone(ctrl.queue.cued)
+                self.assertIsNone(ctrl.pending_handoff)
+                snap1 = ctrl.state_snapshot()
+                self.assertTrue(snap1["deck_b"]["preview"])
+                self.assertEqual(snap1["deck_b"]["id"], iw.id)
+
+                # 短板巡检：Weak Next（自动加入、+9.4% 大变速）应被识别为可替换短板
+                weak_found = ctrl.queue.weakest_replaceable_upcoming(min_cost=6.0)
+                self.assertIsNotNone(weak_found)
+                self.assertEqual(weak_found[0].id, iw.id)
+
+                # 若用户手动置顶 Weak Next，则短板巡检必须严格保护，返回 None
+                ctrl.queue.move_to_front(iw.id)
+                self.assertIsNone(ctrl.queue.weakest_replaceable_upcoming(min_cost=6.0))
+                ctrl.queue.pinned_next_id = None
+
+                # 若改成手动点播曲（auto_added=False），同样受严格保护
+                iw.auto_added = False
+                self.assertIsNone(ctrl.queue.weakest_replaceable_upcoming(min_cost=6.0))
+                iw.auto_added = True
+
+                # 2. 20s 时更搭的 Best Next 到达 → 自动接管成为 Deck B 动态第 1 候选！
+                ctrl.audio.seek(int(20.0 * ctrl.sr))
+                ib = ctrl.queue.add_pending(Path("best.mp3"), auto_added=True)
+                ctrl.queue.register_analyzed(ib, t_best)
+                ctrl._tick_schedule()
+                self.assertIsNone(ctrl.queue.cued)
+                snap2 = ctrl.state_snapshot()
+                self.assertTrue(snap2["deck_b"]["preview"])
+                self.assertEqual(snap2["deck_b"]["id"], ib.id)
+
+                # 3. 进入锁定窗口（剩 40s）：正式锁定并预渲染 Best Next（而不是早先的 Weak Next）！
+                deck_a_end = len(ctrl.deck_a.audio)
+                ctrl.audio.seek(deck_a_end - int(40.0 * ctrl.sr))
+                ctrl._tick_schedule()
+                self.assertIsNotNone(ctrl.queue.cued)
+                self.assertEqual(ctrl.queue.cued.id, ib.id)
+                self.assertIsNotNone(ctrl.pending_handoff)
+                snap3 = ctrl.state_snapshot()
+                self.assertFalse(snap3["deck_b"]["preview"])
+        finally:
+            ctrl.close()
+
+    def test_asr_prewarm_before_safe_floor_prevents_tail_crossfade_fallback(self):
+        """未缓存 ASR 耗时推进播放头 20 秒时，必须先预热再取最新 safe_floor，避免错过 ramp_at 退化成 tail_crossfade。"""
+        from test_live_engine import _synth_live_track
+        from autodj.live import controller as live_ctrl
+        from autodj.live.renderer import render_first_deck
+
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        t_a = _synth_live_track("Track A", 80.0, emb, "MelodicTrap", dur=120.0)
+        t_b = _synth_live_track("Track B", 81.0, emb, "MelodicTrap", dur=120.0)
+
+        ctrl = LiveDJController(use_rust_engine=False, start_library_indexer=False)
+        ctrl._stop_flag.set()
+
+        def fake_slice_stems(_path, audio, sr, t0, t1):
+            i0 = max(0, int(t0 * sr))
+            i1 = min(len(audio), int(t1 * sr))
+            seg = audio[i0:i1]
+            z = np.zeros_like(seg)
+            return {"vocals": z, "bass": z, "drums": seg * 0.5, "other": seg * 0.5, "instrumental": seg}
+
+        warmed = set()
+
+        def fake_has_asr(tr):
+            return id(tr) in warmed
+
+        def fake_warm_asr(tr):
+            warmed.add(id(tr))
+            # 模拟 Whisper 跑了 10 秒，把播放头往前推 10 秒
+            cur = ctrl.audio.telemetry["sample"]
+            ctrl.audio.seek(cur + int(10.0 * ctrl.sr))
+            return {}
+
+        try:
+            with (
+                patch("autodj.live.queue.populate_genre_features", return_value=[]),
+                patch("autodj.live.renderer.slice_stems", side_effect=fake_slice_stems),
+                patch.object(live_ctrl, "has_cached_asr_phrases", side_effect=fake_has_asr),
+                patch.object(live_ctrl, "extract_track_asr_phrases", side_effect=fake_warm_asr),
+            ):
+                ia = ctrl.queue.add_pending(Path("a.mp3"))
+                ctrl.queue.register_analyzed(ia, t_a, is_first=True)
+                ctrl.deck_a = render_first_deck(ia.track, ia.path, ia.clip, ia.gain, ia.balance)
+                ctrl.audio.splice(0, ctrl.deck_a.audio)
+                ctrl.audio.play()
+
+                ib = ctrl.queue.add_pending(Path("b.mp3"))
+                ctrl.queue.register_analyzed(ib, t_b)
+
+                # 在剩余 76 秒（进入 78s 锁定窗口）触发调度，两首均未缓存 ASR（模拟总耗时 20 秒）
+                deck_a_end = len(ctrl.deck_a.audio)
+                ctrl.audio.seek(deck_a_end - int(76.0 * ctrl.sr))
+                ctrl._tick_schedule()
+                self.assertIsNotNone(ctrl.pending_handoff)
+                self.assertNotEqual(ctrl.pending_handoff.transition.tech, "tail_crossfade")
+                self.assertGreater(
+                    ctrl.pending_handoff.replace_from_mix_sec,
+                    ctrl.audio.telemetry["sample"] / ctrl.sr,
+                )
+        finally:
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

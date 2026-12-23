@@ -50,6 +50,28 @@ def pair_rejected(a: str, b: str) -> bool:
     return _ENABLED.get() and frozenset((clean_name(a), clean_name(b))) in rejected_pairs()
 
 
+@lru_cache(maxsize=1)
+def accepted_pairs() -> frozenset[tuple[str, str]]:
+    """用户明确 👍 认可且未被后续 👎 撤回的定向衔接曲对 `(from, to)`。"""
+    if not FEEDBACK.exists():
+        return frozenset()
+    meta = json.loads(FEEDBACK.read_text(encoding="utf-8"))
+    accepted: set[tuple[str, str]] = set()
+    for session in meta['sessions']:
+        for row in session.get('observations', []):
+            fr, to = clean_name(row['from']), clean_name(row['to'])
+            if 'pair_mismatch' in row.get('issues', ()):
+                accepted.discard((fr, to))
+                accepted.discard((to, fr))
+            elif row.get('verdict') == 'accepted':
+                accepted.add((fr, to))
+    return frozenset(accepted)
+
+
+def pair_accepted(a: str, b: str) -> bool:
+    return _ENABLED.get() and (clean_name(a), clean_name(b)) in accepted_pairs()
+
+
 def set_preferences(tracks) -> tuple[set[int], set[int]]:
     """按原下标返回本场点名排除与认可曲对成员。旧反馈没有指纹时按原曲名匹配。"""
     excluded, protected = set(), set()
