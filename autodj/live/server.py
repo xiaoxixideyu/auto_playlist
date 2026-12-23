@@ -12,12 +12,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import os
 from pathlib import Path
 import sys
 import threading
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -100,15 +101,34 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
 
     app = FastAPI(title="Auto-DJ Live Console", lifespan=lifespan)
     app.state.controller = ctrl
+
+    @app.middleware("http")
+    async def no_cache_static(request: Request, call_next):
+        resp = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+        return resp
+
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def _asset_version(name: str) -> str:
+        p = STATIC_DIR / name
+        if not p.is_file():
+            return "0"
+        return hashlib.sha1(p.read_bytes()).hexdigest()[:10]
 
     @app.get("/", response_class=HTMLResponse)
     def index():
         idx = STATIC_DIR / "index.html"
         if not idx.exists():
             return HTMLResponse("<h1>Auto-DJ Live Console</h1>")
-        return HTMLResponse(idx.read_text(encoding="utf-8"))
+        html = idx.read_text(encoding="utf-8")
+        # 注入静态资源内容指纹，彻底杜绝 WKWebView / 浏览器缓存旧版 CSS/JS 导致页面错乱
+        html = html.replace("/static/style.css", f"/static/style.css?v={_asset_version('style.css')}")
+        html = html.replace("/static/app.js", f"/static/app.js?v={_asset_version('app.js')}")
+        return HTMLResponse(html)
 
     @app.get("/favicon.png")
     def favicon():
