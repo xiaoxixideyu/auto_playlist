@@ -8,143 +8,262 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0">
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 12h3l3-8 5 16 3-8h6"/></symbol>
+  <symbol id="i-fire" viewBox="0 0 24 24"><path d="M12 22a8 8 0 0 1-7-12l2 3c3-4 1-7 5-11 0 6 7 7 7 13a7 7 0 0 1-7 7Z"/><path d="M9 19c0-2 2-3 3-6 1 3 3 4 3 6a3 3 0 0 1-6 0Z"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><path d="M2 17h20M6 21h12M6 17a6 6 0 1 1 12 0M12 3v4M4 7l2 2M20 7l-2 2"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-13h-8Z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m9 6 2.3 5.7L17 14l-5.7 2.3L9 22l-2.3-5.7L1 14l5.7-2.3ZM18 2v7m-3.5-3.5h7"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2ZM3 10h18"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 19a5 5 0 0 1-1-10 7 7 0 0 1 13 2 4 4 0 0 1-1 8Z"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-13v7h-7"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="i-thumb" viewBox="0 0 24 24"><path d="M3 10h4v11H3zM7 10l4-5V2h1a3 3 0 0 1 3 3l-1 4h5q3 0 2 4l-1.6 6Q19 21 17 21H7"/></symbol>
+</svg>
 <header>
   <div class="brand">
-    <div class="dot" id="statusDot"></div>
-    <h1>Auto-DJ 智能 DJ 台</h1>
-    <span class="badge" id="backendBadge">连接中…</span>
-    <span class="badge" id="criticBadge" style="display:none" title="基于你的 👍/👎 持续进化的多候选衔接 AI 裁判"></span>
-    <span class="badge" id="clockBadge" style="font-variant-numeric:tabular-nums">00:00</span>
-  </div>
-  <div class="controls">
-    <div class="vibe-group" title="情绪排歌模式（即时重排待播队列）">
-      <button class="vibe-btn active" data-vibe="auto" onclick="setVibe('auto')">🌊 智能波浪</button>
-      <button class="vibe-btn" data-vibe="peak" onclick="setVibe('peak')">🔥 炸场 Peak</button>
-      <button class="vibe-btn" data-vibe="chill" onclick="setVibe('chill')">🌙 氛围 Chill</button>
-      <button class="vibe-btn" data-vibe="warmup" onclick="setVibe('warmup')">🌅 热身</button>
+    <div class="status-dot" id="statusDot" title="引擎状态"></div>
+    <div class="brand-text">
+      <h1 aria-label="Auto-DJ 智能 DJ 台">Auto-DJ<span> 智能 DJ 台</span></h1>
     </div>
-    <button class="primary" onclick="api('/api/play')">▶ 播放</button>
-    <button onclick="api('/api/pause')">⏸ 暂停</button>
-    <button class="mix-now" onclick="mixNow()">⚡ Mix Now</button>
+    <span class="chip-status" id="backendBadge" title="音频引擎状态">连接中…</span>
+    <span class="chip-clock" id="clockBadge" title="本场累计播放时长">00:00</span>
+  </div>
+
+  <div class="controls">
+    <div class="vibe-group" role="group" aria-label="情绪排歌模式">
+      <button class="vibe-btn active" data-vibe="auto" onclick="setVibe('auto')">
+        <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg><span>智能波浪</span>
+        <span class="vibe-tip">
+          <strong>智能波浪（默认）</strong>
+          <span>起承转合的自然 Set 能量曲线（0.4 → 1.0 → 0.5），适合长时间连续听歌</span>
+        </span>
+      </button>
+      <button class="vibe-btn" data-vibe="peak" onclick="setVibe('peak')">
+        <svg class="icon" aria-hidden="true"><use href="#i-fire"/></svg><span>炸场</span>
+        <span class="vibe-tip">
+          <strong>炸场 Peak</strong>
+          <span>立刻把最高驱动力、重鼓猛曲顶到队首（0.95 → 0.80），快速拉满派对气氛</span>
+        </span>
+      </button>
+      <button class="vibe-btn" data-vibe="chill" onclick="setVibe('chill')">
+        <svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg><span>氛围</span>
+        <span class="vibe-tip">
+          <strong>氛围 Chill</strong>
+          <span>优先舒缓、高旋律演唱感的曲目（0.42 → 0.58），适合深夜放松与专注</span>
+        </span>
+      </button>
+      <button class="vibe-btn" data-vibe="warmup" onclick="setVibe('warmup')">
+        <svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg><span>热身</span>
+        <span class="vibe-tip">
+          <strong>热身 Warmup</strong>
+          <span>由舒缓到高能线性平滑递进（0.42 → 0.90），适合刚开场慢慢进入状态</span>
+        </span>
+      </button>
+    </div>
+
+    <div class="transport-group">
+      <button class="btn-play" id="playPauseBtn" onclick="togglePlayPause()" title="播放 / 暂停（空格键）">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+          <path class="play" d="m6 4 13 8-13 8Z"/><path class="pause" d="M6 5h3v14H6zM15 5h3v14h-3z"/>
+        </svg>
+        <span id="playPauseLabel">播放</span>
+      </button>
+      <button class="btn-mix" id="mixNowBtn" onclick="mixNow()" title="在最近的稳定乐句头立刻丝滑切进下一首">
+        <svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg>立即切歌
+      </button>
+    </div>
+
     <div class="vol-wrap">
-      <span>音量</span>
-      <input type="range" min="0" max="1.2" step="0.02" value="1" oninput="setVol(this.value)">
+      <button class="btn-icon" id="muteBtn" onclick="toggleMute()" title="静音 / 恢复音量（M 键）" aria-label="静音" aria-pressed="false">
+        <svg id="volIconSvg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path class="sound-wave-short" d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path class="sound-wave-long" d="M19.07 4.93a10 10 0 0 1 0 14.14"/><line class="sound-mute" x1="23" y1="9" x2="17" y2="15"/><line class="sound-mute" x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+      <input type="range" id="volSlider" aria-label="主音量" min="0" max="1.2" step="0.02" value="1" oninput="setVol(this.value)">
+      <span class="vol-pct" id="volPct">100%</span>
     </div>
   </div>
 </header>
 
 <main>
-  <div class="ingest-grid">
-    <div class="dropzone" id="dropzone">
-      <div>
-        <div class="drop-title">把本地歌曲 / 文件夹拖进窗口，或挂载个人曲库自动索引推荐</div>
-        <div class="drop-sub">空闲时自动建立 BPM 与 CLAP 曲风索引，支持智能精选开播、本地秒接推荐与自动续歌</div>
+  <!-- Top Row: Library / Autopilot + Unified Search & Recommendations -->
+  <section class="ingest-grid">
+    <div class="panel dropzone" id="dropzone">
+      <div class="drop-overlay" aria-hidden="true">
+        <div class="drop-overlay-inner">松开鼠标，将音乐加入队列</div>
       </div>
-      <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap">
-        <input type="file" id="filePicker" multiple accept=".mp3,.wav,.flac,.m4a,.ogg" style="display:none" onchange="uploadFiles(this.files)">
-        <button class="primary sm" onclick="document.getElementById('filePicker').click()">+ 选择单曲</button>
-        <button class="sm" onclick="addLibraryFlow()">📁 + 添加本地曲库</button>
-        <select class="autofill-select" id="autoFillSelect" onchange="setAutoFillMode(this.value)" title="选择自动续歌模式：支持本地曲库、智能混排（本地+在线新歌安检）或纯在线无线电台">
-          <option value="off">⚡ 自动续歌：关</option>
-          <option value="hybrid">✨ 自动续歌：智能混排</option>
-          <option value="online">🌐 自动续歌：纯在线电台</option>
-          <option value="local">📂 自动续歌：仅本地</option>
-        </select>
-        <span class="autopilot-pill" id="autopilotPill"></span>
-        <span class="indexer-pill" id="indexerPill" onclick="toggleIndexerPause()" title="点击暂停或恢复后台曲库索引"></span>
+      <div class="panel-top">
+        <h2 class="panel-title">个人曲库</h2>
+        <button class="indexer-pill" id="indexerPill" type="button" disabled onclick="toggleIndexerPause()">读取索引中…</button>
+      </div>
+      <div class="toolbar-row">
+        <input type="file" id="filePicker" multiple accept=".mp3,.wav,.flac,.m4a,.ogg" hidden onchange="uploadFiles(this.files)">
+        <button class="btn-accent sm" onclick="document.getElementById('filePicker').click()"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>选择单曲</button>
+        <button class="sm" onclick="addLibraryFlow()"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>添加曲库目录</button>
+        <label class="autofill-control">自动续歌
+          <select class="autofill-select" id="autoFillSelect" onchange="setAutoFillMode(this.value)" title="队列少于 4 首时自动补歌，推荐使用智能混排">
+            <option value="off">关闭</option>
+            <option value="hybrid">智能混排</option>
+            <option value="online">在线电台</option>
+            <option value="local">仅本地曲库</option>
+          </select>
+        </label>
       </div>
       <div class="presets" id="presets"></div>
+      <div class="library-status">
+        <span id="autopilotPill">拖入音频或文件夹即可开播，空闲时自动建立索引</span>
+      </div>
     </div>
 
-    <div class="search-card">
+    <div class="panel search-card">
       <div class="search-head">
         <div class="tab-group">
-          <button class="tab-btn active" id="tabSearch" onclick="switchRightTab('search')">🔍 搜歌点播</button>
-          <button class="tab-btn" id="tabRec" onclick="switchRightTab('rec')">✨ 推荐歌曲</button>
+          <button class="tab-btn active" id="tabSearch" onclick="switchRightTab('search')"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>搜歌点播</button>
+          <button class="tab-btn" id="tabRec" onclick="switchRightTab('rec')"><svg class="icon" aria-hidden="true"><use href="#i-spark"/></svg>推荐歌曲</button>
         </div>
-        <span class="rec-anchor" id="recAnchorHint">本地秒接 + 在线 320k</span>
+        <span class="rec-anchor" id="recAnchorHint">本地优先 · 在线 320k</span>
+        <select id="recLibFilter" class="rec-select" hidden onchange="onRecLibChange(this.value)" aria-label="筛选本地曲库" title="按指定本地曲库筛选"></select>
       </div>
+
       <div class="search-bar" id="lxSearchBar">
-        <input type="text" id="lxInput" placeholder="搜本地曲库或在线歌曲，如 Travis Scott / Wasted…" onkeydown="if(event.key==='Enter')searchLx()">
-        <button class="primary sm" onclick="searchLx()">搜索</button>
+        <input type="text" id="lxInput" aria-label="搜索歌曲或歌手" placeholder="输入歌名或歌手" onkeydown="if(event.key==='Enter' && !event.isComposing)searchLx()">
+        <button class="btn-accent sm" onclick="searchLx()">搜索</button>
       </div>
-      <div class="rec-bar" id="recToolBar">
+
+      <div class="rec-bar" id="recToolBar" hidden>
         <div class="rec-modes">
           <button class="pill-btn active" data-rmode="all" onclick="setRecMode('all')">全部</button>
           <button class="pill-btn" data-rmode="online" onclick="setRecMode('online')">在线新歌</button>
           <button class="pill-btn" data-rmode="local" onclick="setRecMode('local')">本地秒接</button>
-          <select id="recLibFilter" class="rec-select" style="display:none" onchange="onRecLibChange(this.value)" title="按指定本地曲库筛选"></select>
         </div>
-        <button class="sm primary" onclick="loadRecs(true)">↻ 换一批</button>
+        <button class="sm btn-accent" onclick="loadRecs(true)"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>换一批</button>
       </div>
-      <div class="search-results" id="lxResults"><div class="empty">输入歌名或歌手，优先匹配本地曲库，未命中自动搜在线音源</div></div>
-      <div class="search-results" id="recResults" style="display:none"><div class="empty">点击「推荐歌曲」按当前曲风、BPM 与合作艺人智能挖歌</div></div>
-    </div>
-  </div>
 
-  <div class="decks">
-    <div class="deck a">
+      <div class="search-results" id="lxResults"><div class="empty">搜索本地曲库和在线歌曲，点击结果右侧的按钮点播</div></div>
+      <div class="search-results" id="recResults" hidden><div class="empty">按当前歌曲 BPM、唱腔与合作艺人智能挖掘最搭歌曲</div></div>
+    </div>
+  </section>
+
+  <!-- Center Stage: Dual Decks + Mixer Bridge -->
+  <section class="decks">
+    <div class="deck a" id="deckACard">
       <div class="deck-head">
-        <span class="deck-tag">DECK A · 正在播放</span>
+        <span class="deck-tag" id="deckATag">DECK A · 待命</span>
+        <span class="deck-time" id="deckATime">00:00</span>
       </div>
-      <div class="track-title" id="deckATitle">等待拖入或点播歌曲…</div>
-      <div class="deck-meta" id="deckAMeta">BPM — · 能量 —</div>
-      <canvas class="wave" id="waveA" width="520" height="76"></canvas>
+      <div class="deck-title-block">
+        <div class="track-title" id="deckATitle">等待拖入或点播歌曲…</div>
+        <div class="track-artist" id="deckAArtist">点击上方曲库或搜歌即可自动 Mix</div>
+      </div>
+      <div class="deck-stats">
+        <span class="stat-pill"><span class="stat-k">BPM</span><span class="stat-v" id="deckABpm">—</span></span>
+        <span class="stat-pill energy-pill">
+          <span class="stat-k">能量</span>
+          <span class="energy-track"><span class="energy-fill a" id="deckAEnergyBar"></span></span>
+          <span class="stat-v" id="deckAEnergyVal">—</span>
+        </span>
+      </div>
+      <div class="wave-wrap">
+        <canvas class="wave" id="waveA"></canvas>
+      </div>
     </div>
 
-    <div class="mixer">
+    <div class="mixer" id="mixerCard">
       <div class="vu-row">
-        <div class="vu-label"><span>MASTER L</span><span id="vuLTxt">-∞ dB</span></div>
-        <div class="vu-bar"><div class="vu-fill" id="vuL"></div></div>
-        <div class="vu-label"><span>MASTER R</span><span id="vuRTxt">-∞ dB</span></div>
-        <div class="vu-bar"><div class="vu-fill" id="vuR"></div></div>
-        <div class="vu-label"><span>TRUE PEAK</span><span id="tpTxt">-1.0 dBTP · GR 0.0 dB</span></div>
+        <div class="vu-header">
+          <span class="vu-title">MASTER OUTPUT</span>
+          <span class="vu-tp" id="tpTxt">-1.0 dBTP · GR 0.0 dB</span>
+        </div>
+        <div class="vu-meter">
+          <span class="vu-ch">L</span>
+          <div class="vu-bar"><div class="vu-fill" id="vuL"></div></div>
+          <span class="vu-db" id="vuLTxt">-∞</span>
+        </div>
+        <div class="vu-meter">
+          <span class="vu-ch">R</span>
+          <div class="vu-bar"><div class="vu-fill" id="vuR"></div></div>
+          <span class="vu-db" id="vuRTxt">-∞</span>
+        </div>
       </div>
+
       <div class="transition-box" id="trBox">
-        <div style="color:var(--muted);font-size:11px">下一处自动衔接</div>
+        <div class="tr-head">
+          <span class="tr-label" id="trLabel">下一处自动衔接</span>
+          <span class="tr-speed" id="trSpeed"></span>
+        </div>
         <div class="countdown" id="trCountdown">--</div>
         <div class="tr-tech" id="trTech">等待队列就绪</div>
         <div class="lyric" id="trLyric"></div>
       </div>
     </div>
 
-    <div class="deck b">
+    <div class="deck b" id="deckBCard">
       <div class="deck-head">
-        <span class="deck-tag" id="deckBTag">DECK B · 即将丝滑接管</span>
+        <span class="deck-tag" id="deckBTag">DECK B · 下一首待命</span>
+        <span class="deck-time" id="deckBTime">--:--</span>
       </div>
-      <div class="track-title" id="deckBTitle">等待下一首锁定…</div>
-      <div class="deck-meta" id="deckBMeta">BPM — · 能量 —</div>
-      <canvas class="wave" id="waveB" width="520" height="76"></canvas>
-    </div>
-  </div>
-
-  <div class="lists">
-    <div class="card">
-      <h2>
-        <span>待播队列（曲风 + BPM + 情绪自动排歌）</span>
-        <span style="display:inline-flex;align-items:center;gap:6px">
-          <button class="sm" id="clearQueueBtn" style="display:none" onclick="clearUpcoming()" title="清空所有待播歌曲（不影响正在播放）">清空</button>
-          <span class="badge" id="qCount">0</span>
+      <div class="deck-title-block">
+        <div class="track-title" id="deckBTitle">等待下一首就绪…</div>
+        <div class="track-artist" id="deckBArtist">系统会自动寻找最搭的下一首歌</div>
+      </div>
+      <div class="deck-stats">
+        <span class="stat-pill"><span class="stat-k">BPM</span><span class="stat-v" id="deckBBpm">—</span></span>
+        <span class="stat-pill energy-pill">
+          <span class="stat-k">能量</span>
+          <span class="energy-track"><span class="energy-fill b" id="deckBEnergyBar"></span></span>
+          <span class="stat-v" id="deckBEnergyVal">—</span>
         </span>
-      </h2>
-      <div class="list-body" id="upcomingList"><div class="empty">拖入或点播歌曲后自动排歌</div></div>
+      </div>
+      <div class="wave-wrap">
+        <canvas class="wave" id="waveB"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <!-- Bottom Row: Spacious 2-Column Layout (Queue/Parked Tabs + Feedback/Activity) -->
+  <section class="bottom-grid">
+    <div class="card">
+      <div class="card-head">
+        <div class="tab-group">
+          <button class="tab-btn active" id="tabUpcoming" onclick="switchQueueTab('upcoming')">
+            待播队列 <span class="tab-count" id="qCount">0</span>
+          </button>
+          <button class="tab-btn" id="tabParked" onclick="switchQueueTab('parked')">
+            待定区 <span class="tab-count" id="pCount">0</span>
+          </button>
+        </div>
+        <div class="card-actions">
+          <span class="vibe-active-note" id="vibeActiveNote">按能量起伏排歌</span>
+          <button class="sm ghost" id="clearQueueBtn" onclick="clearUpcoming()" title="清空所有待播歌曲（不影响正在播放）" disabled>清空</button>
+        </div>
+      </div>
+      <div class="list-body" id="upcomingList"><div class="empty">拖入或点播歌曲后，系统会按节奏与情绪自动排歌</div></div>
+      <div class="list-body" id="parkedList" hidden><div class="empty">当前曲风和谐，没有被拦下的待定曲目</div></div>
     </div>
 
     <div class="card">
-      <h2><span>曲风 / 速度待定区</span><span class="badge" id="pCount">0</span></h2>
-      <div class="list-body" id="parkedList"><div class="empty">当前曲风和谐，无待定曲目</div></div>
+      <div class="card-head">
+        <div class="card-title-row">
+          <h2>衔接反馈</h2>
+          <span class="muted-hint">最近 2 次</span>
+        </div>
+        <span class="chip-ana" id="anaBadge">就绪</span>
+      </div>
+      <div id="historyList"><div class="empty">等待首次衔接</div></div>
+      <div class="event-title">实时动态</div>
+      <div class="list-body" id="eventList" tabindex="0" aria-label="实时动态"></div>
     </div>
-
-    <div class="card">
-      <h2><span>交接记录与实时日志</span><span class="badge" id="anaBadge">空闲</span></h2>
-      <div class="list-body" id="historyList"><div class="empty">等待首次过渡</div></div>
-    </div>
-  </div>
+  </section>
 </main>
 
-<div class="modal-backdrop" id="modalBackdrop" onclick="if(event.target===this)closeModal()">
+<dialog class="modal-backdrop" id="modalBackdrop" aria-labelledby="modalTitle" onclick="if(event.target===this)closeModal()">
   <div class="modal-box" id="modalBox"></div>
-</div>
+</dialog>
+
+<div class="toast-host" id="toastHost" aria-live="polite"></div>
 
 <script src="/static/app.js"></script>
 </body>

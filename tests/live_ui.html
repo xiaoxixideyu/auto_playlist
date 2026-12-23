@@ -1,0 +1,290 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Auto-DJ 控件稳定性回归</title>
+<!-- 在仓库根目录运行 python -m http.server 8000 --bind 127.0.0.1 后打开 /tests/live_ui.html。
+     使用真实页面与样式，隔离网络、播放器和听感反馈。 -->
+<style>body {font: 14px/1.6 monospace} iframe {border: 0} pre {white-space: pre-wrap}</style>
+<pre id="report">检查中…</pre>
+<iframe title="测试用 DJ 台" height="860"></iframe>
+<script type="module">
+const report = document.querySelector('#report');
+const frame = document.querySelector('iframe');
+const errors = new Set();
+const assert = (ok, what) => { if (!ok) errors.add(what); };
+const results = [];
+// Wait for response parsing and follow-up requests, which can span several paints.
+function untilIdle(button) {
+  if (!button.hasAttribute('aria-busy')) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (button.hasAttribute('aria-busy')) return;
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve();
+    });
+    const timer = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error(button.textContent + ' 未结束'));
+    }, 3000);
+    observer.observe(button, {attributes:true, attributeFilter:['aria-busy']});
+  });
+}
+const root = '../autodj/live/static/';
+async function run() {
+  const page = await fetch(root + 'index.html');
+  if (!page.ok) throw new Error('请在仓库根目录启动本地静态服务器');
+  const html = await page.text();
+  const loaded = new Promise(resolve => frame.onload = resolve);
+  frame.srcdoc = html.replaceAll('/static/', root).replace('<head>', `<head><script>
+    window.WebSocket = class {};
+    window.fetch = async () => Response.json({libraries:[]});
+  <\/script>`);
+  await loaded;
+  const app = frame.contentWindow;
+  const doc = frame.contentDocument;
+  const get = selector => doc.querySelector(selector);
+  const libraries = ['经典 Melodic Trap', '热门 Hip-Hop', '独立 Trap / Rap', '主曲库', '在线点歌缓存']
+    .map((name, i) => ({id: String(i), name, online: true, builtin: i === 4,
+      count: 14, indexed_count: 14, use_for_recommend: true, instant_count: 1, path: '/test/' + i}));
+  const track = {id: 'a', title: 'Artist - Test', energy: 0.88, bpm: 81.6, local_sec: 12};
+  const state = {
+    playhead_sec: 120, telemetry: {backend: 'rust-cpal', playing: true}, auto_fill_mode: 'hybrid',
+    deck_a: track, deck_b: {...track, id:'b', preview:true},
+    upcoming: [track], parked: [], events: [],
+    transitions: [{at: 30, from: 'Foals - Mountain', to: "Drake - God's Plan", tech:'blend', speed_pct: 1.2}],
+    library_indexer: {total: 70, indexed: 70, pending: 0},
+  };
+  app.fetch = async () => Response.json({libraries});
+  await app.refreshLibraries();
+  app.renderState(state);
+  await doc.fonts.ready;
+  const selectors = ['#indexerPill','#muteBtn','#playPauseBtn','#mixNowBtn','#volSlider','.toolbar-row button','.toolbar-row button + button',
+    '#autoFillSelect','#presets button','#presets button:nth-child(4)','#tabSearch','#tabRec','#lxSearchBar button','#deckACard','#tabParked',
+    '#clearQueueBtn','#upcomingList button:last-child','#historyList button'];
+  function rect(selector) {
+    const {x, y, width, height} = get(selector).getBoundingClientRect();
+    return [x,y,width,height];
+  }
+  const sizes = [[1512,949], [1320,860], [1110,860], [1024,768], [961,800], [920,640], [768,1024], [390,844], [320,640]];
+  for (const [width,height] of sizes) {
+    frame.width = width;
+    frame.height = height;
+    const before = selectors.map(rect);
+    assert(get('.brand h1').scrollWidth <= get('.brand h1').clientWidth, width + 'px 应用名被截断');
+    if (width >= 900 && height >= 768) assert(doc.documentElement.scrollHeight <= height, width + 'px 桌面布局需要纵向滚动');
+    const buttons = selectors.map(get);
+    const libButton = get('#presets button');
+    libButton.focus({preventScroll:true});
+    let delta = 0;
+    const moved = new Set();
+    function check() {
+      selectors.forEach((s, i) => {
+        const d = Math.max(...rect(s).map((x, j) => Math.abs(x - before[i][j])));
+        if (d > 0.1) moved.add(s);
+        delta = Math.max(delta,d);
+        assert(get(s) === buttons[i], '节点被替换 ' + s);
+      });
+      assert(doc.activeElement === libButton, '曲库失焦');
+      assert(doc.documentElement.scrollWidth <= width, width + 'px 页面横向溢出');
+    }
+    for (let i = 0; i < 6; i++) {
+      const busy = i % 3 !== 2;
+      const ix = {total: 70, indexed: busy ? 65 : 70, running: busy, pending: busy ? 5 : 0, paused:i % 2 === 1};
+      app.renderState({...state, playhead_sec: 6200, vibe_mode: busy ? 'warmup' : 'chill',
+        deck_a: busy ? {...track,title:'Artist'.repeat(50) + ' - ' + '歌名'.repeat(80)} : null,
+        deck_b: busy ? null : {...state.deck_b, mixing:true}, library_indexer: ix,
+        autopilot_status: i % 2 ? '声学安检 (1/3) · ' + 'Long artist name '.repeat(14) : '',
+        telemetry:{playing: busy, backend:'rust-cpal', tp_db: busy ? -9.9 : -60},
+        analyzing_count: busy ? 12 : 0, upcoming: busy ? Array.from({length:12}, (_, j) => ({...track, id:j || 'a'})) : [track],
+        upcoming_transition: busy ? {countdown_sec: i, tech:'blend', speed_pct:-2, first_line:'歌词'.repeat(80)} : null,
+        events:[{ts:i, level:'info', msg:'event '.repeat(100)}]});
+      check();
+      Object.assign(libraries[0], {count: busy ? 1000 : 14, indexed_count: busy ? 987 : 14});
+      await app.refreshLibraries();
+      check();
+    }
+    app.renderState(state);
+    check();
+    assert(!moved.size, width + 'px ' + [...moved].join(' '));
+    results.push(width + '×' + height + '   最大边界变化 ' + delta.toFixed(2) + 'px');
+  }
+  frame.width = 1320;
+  frame.height = 860;
+  app.fetch = async () => Response.json({libraries:[]});
+  await app.refreshLibraries();
+  assert(!get('#presets button'), '移除全部曲库后残留按钮');
+  app.fetch = async () => Response.json({libraries});
+  await app.refreshLibraries();
+  assert(get('#presets').children.length === libraries.length, '重新挂载后残留空状态');
+
+  const btn = get('#presets button');
+  btn.focus({preventScroll:true});
+  btn.click();
+  assert(get('dialog').open && get('#modalTitle').textContent.includes(libraries[0].name), '曲库详情打开失败');
+  app.renderState(state);
+  get('.modal-head button').click();
+  assert(!get('dialog').open && doc.activeElement === btn, '关闭曲库详情未返回原按钮');
+
+  let release;
+  const delayed = () => new Promise(resolve => { release = data => resolve(Response.json(data)); });
+  app.fetch = delayed;
+  const oldScan = app.refreshLibraries();
+  const extra = Array.from({length: 16}, (_, i) => ({...libraries[1], id:'more-' + i, name:'测试库 ' + i}));
+  app.fetch = async () => Response.json({libraries:[...libraries, ...extra]});
+  await app.refreshLibraries();
+  release({libraries:[]});
+  await oldScan;
+  const presets = get('#presets');
+  presets.scrollTop = 48;
+  const libraryOffset = presets.scrollTop;
+  await app.refreshLibraries();
+  assert(libraryOffset > 0 && presets.scrollTop === libraryOffset && presets.firstElementChild === btn,
+    '曲库滚动位置丢失或旧响应替换了新列表');
+  app.fetch = async () => Response.json({libraries});
+  await app.refreshLibraries();
+
+  app.fetch = delayed;
+  btn.click();
+  const scan = get('#rescan');
+  const scanRect = String(rect('#rescan'));
+  scan.click();
+  assert(scan.hasAttribute('aria-busy') && String(rect('#rescan')) === scanRect, '扫描中按钮移动');
+  get('.modal-head button').click();
+  app.fetch = async () => Response.json({libraries});
+  release({library:libraries[0]});
+  await untilIdle(scan);
+  assert(!get('dialog').open && doc.activeElement === btn, '扫描完成后重新打开了弹窗');
+
+  // Respond to two searches in reverse order, then verify the actual click target.
+  const recording = {name: "A's Test", kind:'local', ready_level:'instant', path:"/test/A's Test.wav", artist_text:'Alpha', duration_sec:190};
+  app.fetch = delayed;
+  get('#lxInput').value = 'old';
+  const oldSearch = app.searchLx();
+  app.fetch = async () => Response.json({items:[recording,{name:'B',kind:'online'}]});
+  get('#lxInput').value = 'new';
+  await app.searchLx();
+  release({items:[]});
+  await oldSearch;
+  assert(get('#lxResults .row-title').textContent === recording.name, '旧搜索覆盖了新搜索');
+  const add = get('#lxResults button');
+  let submissions = 0;
+  app.fetch = (url, options) => {
+    submissions++;
+    assert(url === '/api/enqueue_paths' && JSON.parse(options.body).paths[0] === recording.path, '入队目标错误');
+    return delayed();
+  };
+  add.focus({preventScroll:true});
+  const initial = String(rect('#lxResults button'));
+  add.click();
+  add.click();
+  assert(add.hasAttribute('aria-busy') && submissions === 1, '重复提交或缺少等待状态');
+  assert(String(rect('#lxResults button')) === initial, '提交时点歌按钮位移');
+  release({enqueued:[track]});
+  await untilIdle(add);
+  assert(add.textContent === '已入队' && doc.activeElement === add, '提交后状态或焦点错误');
+  assert(String(rect('#lxResults button')) === initial, '入队后点歌按钮位移');
+
+  const auto = get('#autoFillSelect');
+  auto.focus({preventScroll:true});
+  app.fetch = delayed;
+  const change = app.setAutoFillMode('online');
+  app.setAutoFillMode('local');
+  app.renderState(state);
+  assert(auto.value === 'local' && doc.activeElement === auto, '自动续歌选择被旧状态覆盖或失焦');
+  app.fetch = async (url, options) => Response.json({auto_fill_mode:JSON.parse(options.body).mode});
+  release({auto_fill_mode:'online'});
+  await change;
+  assert(auto.value === 'local' && !auto.hasAttribute('aria-busy'), '连续切换未保存最后选择');
+
+  let recUrl;
+  app.fetch = async url => {
+    if (url === '/api/libraries') return Response.json({libraries});
+    recUrl = url;
+    return Response.json({items:[recording],anchor:{title:'Artist - Title', bpm:88}});
+  };
+  await app.switchRightTab('rec');
+  const filter = get('#recLibFilter');
+  for (const [width] of sizes) {
+    frame.width = width;
+    await app.setRecMode('all');
+    const resultSpot = String(rect('#recResults button'));
+    await app.setRecMode('local');
+    assert(String(rect('#recResults button')) === resultSpot, width + 'px 推荐操作随筛选移动');
+    assert(!filter.hidden && filter.clientWidth > 40 && doc.documentElement.scrollWidth <= width, width + 'px 筛选溢出');
+  }
+  frame.width = 1320;
+  filter.value = '2';
+  filter.focus({preventScroll:true});
+  await app.onRecLibChange(filter.value);
+  const chosen = filter.selectedOptions[0];
+  libraries[2].count++;
+  await app.refreshLibraries();
+  assert(recUrl.includes('library_id=2') && filter.value === '2' && chosen === filter.selectedOptions[0] && doc.activeElement === filter,
+    '索引刷新后本地筛选改变或失焦');
+  const suggestion = get('#recResults button');
+  suggestion.focus({preventScroll:true});
+  app.renderState({...state, deck_a:{...track, id:'new-track'}});
+  assert(doc.activeElement === suggestion && suggestion.isConnected, '切歌时替换了正在操作的推荐');
+  app.switchRightTab('search');
+  assert(filter.hidden, '搜索模式残留曲库筛选');
+
+  const gains = [];
+  app.fetch = (url, options) => {
+    gains.push(JSON.parse(options.body).gain);
+    return gains.length === 1 ? delayed() : Response.json({ok:true});
+  };
+  const volume = app.setVol(0.5);
+  app.setVol(0.8);
+  app.toggleMute();
+  release({ok:true});
+  await volume;
+  assert(gains.join() === '0.5,0' && get('#volPct').textContent === '0%', '快速静音被较早的音量覆盖');
+  await app.toggleMute();
+  assert(gains.at(-1) === 0.8, '取消静音没有恢复最后选择');
+
+  const queue = Array.from({length:14}, (_,i) => ({...track, id:String(i), title:'Artist - Track ' + i}));
+  const events = queue.map((item,i) => ({ts:i,level:'info',msg:'日志 ' + i}));
+  const populated = {...state, upcoming:queue, parked:[track], events,
+    transitions:[...state.transitions, {at:90, from:'Second A', to:'Second B', tech:'tight', speed_pct:0}]};
+  app.renderState(populated);
+  const list = get('#upcomingList');
+  list.scrollTop = 140;
+  const scroll = list.scrollTop;
+  const focused = list.children[4].querySelector('.remove');
+  focused.focus({preventScroll:true});
+  const logs = get('#eventList');
+  logs.scrollTop = 80;
+  const log = logs.children[4];
+  const y = log.getBoundingClientRect().y;
+  const sorted = [...queue];
+  sorted.splice(3, 0, ...sorted.splice(4, 1));
+  app.renderState({...populated, upcoming:sorted, events:[...events.slice(1),{ts:15,level:'warn',msg:'新动态'.repeat(40)}]});
+  assert(doc.activeElement === focused && list.scrollTop === scroll && list.children[3].contains(focused), '重排待播列表时焦点或滚动位置丢失');
+  assert(Math.abs(log.getBoundingClientRect().y - y) < 1, '阅读历史消息时被新动态推走');
+  assert(get('#historyList').children.length === 2 && logs.clientHeight > 26, '两条反馈挤出动态列表');
+  let queued, feedback;
+  app.fetch = async (url, options) => {
+    if (url === '/api/feedback') feedback = JSON.parse(options.body);
+    else queued = [url, options.method];
+    return Response.json({ok:true});
+  };
+  focused.click();
+  assert(queued.join() === '/api/queue/4,DELETE', '重排后移除了错误的曲目');
+  get('#historyList .vote-up').click();
+  assert(feedback.from_track === 'Second A' && feedback.to_track === 'Second B' && feedback.liked, '反馈未绑定显示中的曲对');
+  get('#tabParked').click();
+  assert(!get('#parkedList').hidden && get('#clearQueueBtn').hidden && get('#parkedList button'), '待定区操作不正确');
+  get('#tabUpcoming').click();
+  app.renderState({...state,upcoming:[],transitions:[]});
+  assert(get('#clearQueueBtn').disabled && !get('#upcomingList button') && !get('#historyList button'), '空状态保留了旧操作');
+  app.renderState(populated);
+  app.fetch = async () => Response.json({libraries});
+  results.push('弹窗、扫描、搜索、入队、续歌、推荐筛选、音量、队列重排和日志滚动检查完毕');
+}
+try {
+  await run();
+} catch (e) {
+  errors.add(e.stack || e.message);
+}
+report.textContent = (errors.size ? 'FAIL' : 'PASS') + '\n' + results.join('\n') + '\n' + [...errors].join('\n');
+</script>
