@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -49,6 +50,17 @@ from autodj.phrases import asr_phrase_scope
 from autodj.pipeline import analyze_track
 from autodj.preferences import FEEDBACK, accepted_pairs, clean_name, rejected_pairs
 from autodj.render import plan_transition
+
+
+_UPGRADE_MAX_ATTEMPTS_LOCAL = 1
+_UPGRADE_MAX_ATTEMPTS_ONLINE = 2
+
+
+def _history_recycle_cooldown(history_len: int) -> int:
+    """历史曲目复用冷却窗：长场次保留最近 20 首不重复，小曲库至少避开最近一半历史。"""
+    if history_len <= 1:
+        return 0
+    return min(20, max(1, history_len // 2))
 
 
 def _waveform_peaks(track, clip, bins: int = 160) -> list[dict]:
@@ -105,17 +117,23 @@ class LiveDJController:
         self._user_paused = False
         self._analyze_queue: list[QueueItem] = []
         self._analyzing_item: QueueItem | None = None
-        self._analyze_cond = threading.Condition()
+        self._analyze_cond = threading.Condition(self._lock)
+        self._downloading_ids: set[str] = set()
         self._rendering_handoff = False
         self._analyzing_active = False
         self.auto_fill_mode = "off"  # off | local | hybrid | online
         self._last_autofill_ts = 0.0
+        self._last_autofill_empty_ts = 0.0
+        self._last_autofill_empty_log_ts = 0.0
         self._last_upgrade_ts = 0.0
+        self._upgrade_attempts: dict[tuple[str, str, str, str, int], int] = {}
+        self._upgrade_context_epoch = 0
         self._autofill_in_flight = False
         self._autopilot_status = ""
         self._session_seed_embs: list[np.ndarray] = []
 
         self.library = library_manager or LibraryManager(on_log=self._log)
+        self._downloads_dir = self.library.downloads_dir.resolve()
         self.critic = TransitionCritic()
         self.rl_policy = None
         # 仅在磁盘已存在训练好的路线 B 策略文件时才按需延迟加载 PyTorch，保持服务毫秒级冷启动
@@ -180,35 +198,15 @@ class LiveDJController:
             if len(self.events) > 80:
                 self.events = self.events[-80:]
 
-    def _active_paths_locked(self) -> set[str]:
-        active: list[QueueItem] = [
-            it for it in (
-                [self.queue.playing, self.queue.cued, self._analyzing_item]
-                + list(self.queue.upcoming)
-                + list(self.queue.parked)
-                + list(self._analyze_queue)
-            )
-            if it is not None
-        ]
-        out: set[str] = set()
-        for it in active:
-            try:
-                out.add(str(it.path.resolve()))
-            except OSError:
-                out.add(str(it.path))
-        return out
+    def _analysis_items_locked(self) -> list[QueueItem]:
+        current = self._analyzing_item
+        if current is not None and current.status == TrackStatus.ANALYZING:
+            return [current, *self._analyze_queue]
+        return list(self._analyze_queue)
 
-    def _active_titles_locked(self) -> list[str]:
-        active: list[QueueItem] = [
-            it for it in (
-                [self.queue.playing, self.queue.cued, self._analyzing_item]
-                + list(self.queue.upcoming)
-                + list(self.queue.parked)
-                + list(self._analyze_queue)
-            )
-            if it is not None
-        ]
-        return [it.title for it in active if it.title]
+    def _active_items_locked(self) -> list[QueueItem]:
+        decks = [it for it in (self.queue.playing, self.queue.cued) if it is not None]
+        return [*decks, *self.queue.upcoming, *self.queue.parked, *self._analysis_items_locked()]
 
     def enqueue_paths(
         self,
@@ -216,17 +214,26 @@ class LiveDJController:
         *,
         auto_added: bool = False,
         replaces_id: str | None = None,
+        history_cooldown: int | None = None,
     ) -> list[dict]:
         """将音频文件送入后台分析队列，自动过滤无效文件及同路径/同名（含不同版本搬运）的重复曲目。"""
         created = []
         skipped_dup = 0
-        with self._lock:
-            active_paths = self._active_paths_locked()
-            active_titles = self._active_titles_locked()
+        with self._analyze_cond:
+            active = self._active_items_locked()
+            # 异步选曲返回时原先的播放曲目可能已进历史。手动重播仍然允许；防断音回收早期历史时只排除近窗。
+            if auto_added:
+                if history_cooldown is None:
+                    active.extend(self.queue.history)
+                elif history_cooldown > 0:
+                    active.extend(self.queue.history[-history_cooldown:])
+            active_paths = {str(it.path) for it in active}
+            active_titles = [it.title for it in active if it.title]
             for idx, p in enumerate(paths):
                 if not p.is_file() or p.suffix.lower() not in io.AUDIO_SUFFIXES:
                     continue
-                rp = str(p.resolve())
+                p = p.resolve()
+                rp = str(p)
                 cand_title = clean_name(p.stem)
                 if rp in active_paths or any(recommend.is_same_song(cand_title, t) for t in active_titles):
                     skipped_dup += 1
@@ -237,11 +244,20 @@ class LiveDJController:
                     p,
                     auto_added=auto_added,
                     replaces_id=(replaces_id if idx == 0 else None),
+                    history_cooldown=history_cooldown,
                 )
+                if p.parent == self._downloads_dir:
+                    match = re.search(r"\[(\d+)\]$", p.stem)
+                    if match:
+                        item.lx_id = match[1]
                 created.append(item.to_dict())
-                with self._analyze_cond:
-                    self._analyze_queue.append(item)
-                    self._analyze_cond.notify_all()
+                self._analyze_queue.append(item)
+            if created:
+                self._last_autofill_empty_ts = 0.0
+                if not auto_added:
+                    self._last_autofill_ts = 0.0
+                    self._last_upgrade_ts = 0.0
+                self._analyze_cond.notify()
         if created and not auto_added:
             self._log(f"已拖入 {len(created)} 首歌曲，正在后台分析节拍、分轨、曲风与句界…")
         elif skipped_dup > 0 and not auto_added:
@@ -294,7 +310,7 @@ class LiveDJController:
                             balance = live_vocal_balance(track, clip)
                             waveform = _waveform_peaks(track, clip)
                             pre_first_deck = None
-                        self.queue.register_analyzed(
+                        registered = self.queue.register_analyzed(
                             item, track, is_first=was_empty,
                             clip=clip, gain=gain, balance=balance,
                         )
@@ -308,9 +324,16 @@ class LiveDJController:
                                     self._session_seed_embs.append(np.asarray(emb, dtype=np.float32))
                                     if len(self._session_seed_embs) > 3:
                                         self._session_seed_embs = self._session_seed_embs[-3:]
+                            self._last_autofill_ts = 0.0
+                            self._last_autofill_empty_ts = 0.0
+                            self._last_upgrade_ts = 0.0
+                            self._upgrade_context_epoch += 1
+                            self._upgrade_attempts.clear()
                         if item.clip is not None:
                             self._waveforms[item.id] = waveform
-                        if was_empty and self.queue.playing is item:
+                        if registered is None:
+                            self._log(f"自动续歌跳过重复音源：{item.title}")
+                        elif was_empty and self.queue.playing is item:
                             self.deck_a = pre_first_deck or render_first_deck(
                                 item.track, item.path, item.clip, item.gain, item.balance
                             )
@@ -339,7 +362,7 @@ class LiveDJController:
                                 self._log(f"✨ 队列优胜劣汰：用「{item.title}」替换掉偏弱曲目「{replaced_title}」")
                             else:
                                 self._log(f"就绪：{item.title}（{track.grid.bpm:.1f} BPM · {time.time()-t0:.1f}s）")
-                        clip_energy = float(item.clip.energy) if item.clip is not None else None
+                        clip_energy = float(clip.energy)
                     # 首曲 PCM 推入 Rust 声卡也在锁外执行，绝不卡住 WebSocket 推送
                     if need_first_splice is not None:
                         self.audio.splice(0, need_first_splice.audio)
@@ -405,7 +428,12 @@ class LiveDJController:
                 self._log(f"自动调度异常: {exc}", level="error")
             time.sleep(0.35)
 
-    def _build_autopilot_context_locked(self, *, anchor_override: QueueItem | None = None) -> AutopilotContext:
+    def _build_autopilot_context_locked(
+        self,
+        *,
+        anchor_override: QueueItem | None = None,
+        history_cooldown: int | None = None,
+    ) -> AutopilotContext:
         """为自动续歌构造双锚点上下文：指定锚点（默认队尾）控 BPM 衔接，最近 5 首均值向量防止曲风漂移。"""
         tail_item = (
             anchor_override
@@ -440,16 +468,13 @@ class LiveDJController:
         seed_emb = compute_centroid_embedding(self._session_seed_embs)
         recent_artists = [recommend.parse_artist_title(it.title)[0] for it in recent_chain[-6:]]
 
-        all_items = [
-            it for it in (
-                [self.queue.playing, self.queue.cued, self._analyzing_item]
-                + list(self.queue.upcoming)
-                + list(self.queue.parked)
-                + list(self.queue.history)
-                + list(self._analyze_queue)
-            )
-            if it is not None
-        ]
+        if history_cooldown is None:
+            hist = self.queue.history
+        elif history_cooldown <= 0:
+            hist = []
+        else:
+            hist = self.queue.history[-history_cooldown:]
+        all_items = self._active_items_locked() + hist
         return AutopilotContext(
             anchor=anchor,
             session_centroid_emb=centroid,
@@ -457,6 +482,7 @@ class LiveDJController:
             recent_artists=[a for a in recent_artists if a],
             exclude_titles={it.title for it in all_items},
             exclude_paths={str(it.path) for it in all_items},
+            exclude_audio=self.queue.audio_profiles(history_limit=history_cooldown),
         )
 
     @staticmethod
@@ -481,6 +507,75 @@ class LiveDJController:
             bpm_conf=float(getattr(t.grid, "confidence", 0.8)) if (t and getattr(t, "grid", None)) else None,
         )
 
+    def notify_queue_context_changed(self, *, bump_epoch: bool = False) -> None:
+        """用户切换情绪、置顶/插队/移除待播曲或点 👎 避开后，立即唤醒短板重评，不等 25 秒冷却。"""
+        with self._lock:
+            self._last_autofill_ts = 0.0
+            self._last_autofill_empty_ts = 0.0
+            self._last_upgrade_ts = 0.0
+            if bump_epoch:
+                self._upgrade_context_epoch += 1
+                self._upgrade_attempts.clear()
+
+    def set_vibe_mode(self, mode: str) -> str:
+        """切换情绪曲线模式，立即重排待播队列并触发事件驱动短板重评。"""
+        with self._lock:
+            new_mode = self.queue.set_vibe_mode(mode)
+            self.notify_queue_context_changed()
+            return new_mode
+
+    def pin_next_item(self, item_id: str) -> bool:
+        """置顶下一首待播曲目，并立即对后续新锚点链触发短板重评。"""
+        with self._lock:
+            ok = self.queue.move_to_front(item_id)
+            if ok:
+                self.notify_queue_context_changed()
+            return ok
+
+    def remove_queue_item(self, item_id: str) -> bool:
+        """移除待播或待定曲目，并立即触发缺口补歌或新前驱链短板重评。"""
+        with self._lock:
+            ok = self.queue.remove(item_id)
+            if ok:
+                self.notify_queue_context_changed()
+            return ok
+
+    def force_enqueue_parked(self, item_id: str) -> bool:
+        """将待定区曲目强制加入待播队列，并立即触发短板重评。"""
+        with self._lock:
+            ok = self.queue.force_enqueue(item_id)
+            if ok:
+                self.notify_queue_context_changed()
+            return ok
+
+    def _upgrade_attempt_key_locked(
+        self,
+        item: QueueItem,
+        prev_anchor: QueueItem | None,
+        mode: str,
+    ) -> tuple[str, str, str, str, int]:
+        return (
+            item.id,
+            prev_anchor.id if prev_anchor is not None else "",
+            self.queue.vibe_mode,
+            mode,
+            self._upgrade_context_epoch,
+        )
+
+    def _exhausted_upgrade_ids_locked(self, mode: str) -> set[str]:
+        """返回在当前 `(曲目, 前驱锚点, 情绪模式, 续歌模式, 上下文代数)` 下已用完换血预算的曲目 ID。"""
+        max_attempts = (
+            _UPGRADE_MAX_ATTEMPTS_LOCAL if mode == "local" else _UPGRADE_MAX_ATTEMPTS_ONLINE
+        )
+        anchor = self.queue.cued if (self.queue.cued and self.queue.cued.track) else self.queue.playing
+        exhausted: set[str] = set()
+        for idx, it in enumerate(self.queue.upcoming):
+            prev = anchor if idx == 0 else self.queue.upcoming[idx - 1]
+            key = self._upgrade_attempt_key_locked(it, prev, mode)
+            if self._upgrade_attempts.get(key, 0) >= max_attempts:
+                exhausted.add(it.id)
+        return exhausted
+
     def _maybe_autofill(self) -> None:
         """持续智能优化待播池（4 首高水位 + 短板优胜劣汰换血）：
           1. 水位不足 4 首：Deck B 未锁定时急补最优 1 首，之后按 2 首/批并发试音择优补齐；
@@ -503,51 +598,117 @@ class LiveDJController:
             urgent = self.queue.cued is None and len(self.queue.upcoming) == 0
             if urgent and self._analyzing_active:
                 return
+            if not urgent and (now - self._last_autofill_empty_ts) < 25.0:
+                return
             in_pipeline = len(self.queue.upcoming) + len(self._analyze_queue) + (1 if self._analyzing_active else 0)
             deficit = target_watermark - in_pipeline
 
             upgrade_target: tuple[QueueItem, QueueItem | None, float] | None = None
+            need_rescue = False
+            recycle_cooldown: int | None = None
+            recycled_ctx: AutopilotContext | None = None
             if deficit <= 0:
                 if self._analyzing_active or (now - self._last_upgrade_ts) < 25.0:
                     return
-                upgrade_target = self.queue.weakest_replaceable_upcoming(min_cost=7.5)
+                exhausted_ids = self._exhausted_upgrade_ids_locked(mode)
+                upgrade_target = self.queue.weakest_replaceable_upcoming(
+                    min_cost=7.5,
+                    exclude_ids=exhausted_ids,
+                )
                 if upgrade_target is None:
                     return
                 worst_item, prev_anchor, _ = upgrade_target
+                upgrade_key = self._upgrade_attempt_key_locked(worst_item, prev_anchor, mode)
+                self._upgrade_attempts[upgrade_key] = self._upgrade_attempts.get(upgrade_key, 0) + 1
+                live_ids = {u.id for u in self.queue.upcoming}
+                if len(self._upgrade_attempts) > len(live_ids) + 8:
+                    self._upgrade_attempts = {
+                        k: v for k, v in self._upgrade_attempts.items() if k[0] in live_ids
+                    }
                 self._autofill_in_flight = True
                 self._last_autofill_ts = now
                 self._last_upgrade_ts = now
                 ctx = self._build_autopilot_context_locked(anchor_override=prev_anchor)
-                worst_ok, worst_score, _ = audition_track(self._queue_item_as_indexed(worst_item), ctx)
+                worst_ok, worst_score, _ = audition_track(
+                    self._queue_item_as_indexed(worst_item), ctx, already_queued=True,
+                )
                 want = 1
             else:
                 want = 1 if urgent else min(2, deficit)
+                need_rescue = len(self.queue.upcoming) == 0 and not self._analyzing_active
                 self._autofill_in_flight = True
                 self._last_autofill_ts = now
                 ctx = self._build_autopilot_context_locked()
+                if need_rescue and self.queue.history:
+                    recycle_cooldown = _history_recycle_cooldown(len(self.queue.history))
+                    recycled_ctx = self._build_autopilot_context_locked(history_cooldown=recycle_cooldown)
                 worst_ok, worst_score = True, 99.0
 
         def _worker() -> None:
             try:
                 picks = self.autopilot.pick_batch(ctx, mode, want=want)
                 valid_picks = [p for p in picks if p.path.is_file()]
-                if not valid_picks or self.auto_fill_mode == "off":
+                if self.auto_fill_mode == "off":
                     return
                 if upgrade_target is not None:
+                    if not valid_picks:
+                        return
                     worst_item = upgrade_target[0]
                     cand = valid_picks[0]
                     # 严格择优门槛：只有新候选显著优于原短板曲（或原短板已不满足新情绪/门禁）才触发换血
                     if worst_ok and cand.score > worst_score - 0.04:
                         return
-                    self.enqueue_paths([cand.path], auto_added=True, replaces_id=worst_item.id)
+                    if not self.enqueue_paths([cand.path], auto_added=True, replaces_id=worst_item.id):
+                        return
                     self._log(
                         f"✨ 发现更搭替代曲：{cand.title}（{cand.reason}），分析完成后将自动替换「{worst_item.title}」"
                     )
                     return
 
-                self.enqueue_paths([p.path for p in valid_picks], auto_added=True)
+                rescue_tier = ""
+                if not valid_picks and need_rescue:
+                    rescue_picks, rescue_tier = self.autopilot.pick_rescue(
+                        ctx, mode, recycled_ctx=recycled_ctx,
+                    )
+                    valid_picks = [p for p in rescue_picks if p.path.is_file()]
+                    if self.auto_fill_mode == "off":
+                        return
+
+                if not valid_picks:
+                    now_empty = time.time()
+                    should_warn = False
+                    with self._lock:
+                        self._last_autofill_empty_ts = now_empty
+                        if need_rescue and (now_empty - self._last_autofill_empty_log_ts) >= 60.0:
+                            self._last_autofill_empty_log_ts = now_empty
+                            should_warn = True
+                    if should_warn:
+                        self._log(
+                            "自动续歌暂未找到可接曲目（曲库已播完或暂无可用音源），可手动点播新歌或添加曲库",
+                            level="warn",
+                        )
+                    return
+
+                use_cooldown = recycle_cooldown if rescue_tier.startswith("recycle_history") else None
+                added = self.enqueue_paths(
+                    [p.path for p in valid_picks],
+                    auto_added=True,
+                    history_cooldown=use_cooldown,
+                )
+                added_paths = {it["path"] for it in added}
+                rescue_labels = {
+                    "relax_seed": "🛡️ 自动续歌防断音（放宽开场风格限制）",
+                    "recycle_history": "🛡️ 自动续歌防断音（复用早期历史曲目）",
+                    "relax_all": "🛡️ 自动续歌保底续播（放宽速度与曲风限制）",
+                    "recycle_history_relaxed": "🛡️ 自动续歌保底续播（复用早期历史并放宽限制）",
+                }
                 for p in valid_picks:
-                    tag = "🌐 在线优选" if p.source == "online" else "⚡ 自动续歌"
+                    if str(p.path.resolve()) not in added_paths:
+                        continue
+                    if rescue_tier in rescue_labels:
+                        tag = rescue_labels[rescue_tier]
+                    else:
+                        tag = "🌐 在线优选" if p.source == "online" else "⚡ 自动续歌"
                     self._log(f"{tag}：{p.title}（{p.reason}）")
             except Exception as exc:
                 self._log(f"自动续歌异常：{exc}", level="warn")
@@ -909,6 +1070,11 @@ class LiveDJController:
                 except Exception:
                     pass
 
+        if not liked:
+            with self._lock:
+                self.queue.reorder_upcoming()
+            self.notify_queue_context_changed(bump_epoch=True)
+
         self._log(f"已记录偏好：{'👍 认可' if liked else '👎 避开'} {from_track} → {to_track}")
 
     def state_snapshot(self) -> dict[str, Any]:
@@ -918,6 +1084,7 @@ class LiveDJController:
             tel = dict(self.audio.telemetry)
             playhead_sec = float(tel.get("sample", 0)) / self.sr
             q_snap = self.queue.snapshot()
+            analyzing = self._analysis_items_locked()
             playing_id = q_snap["playing"]["id"] if q_snap["playing"] else None
             cued_id = q_snap["cued"]["id"] if q_snap["cued"] else None
 
@@ -1006,7 +1173,9 @@ class LiveDJController:
                 "upcoming_transition": upcoming_tr,
                 "upcoming": q_snap["upcoming"],
                 "parked": q_snap["parked"],
-                "analyzing_count": len(self._analyze_queue) + (1 if self._analyzing_active else 0),
+                "analyzing_count": len(analyzing),
+                "analyzing": [{"path": str(it.path), "lx_id": it.lx_id} for it in analyzing],
+                "downloading_ids": sorted(self._downloading_ids),
                 "transitions": [
                     {k: v for k, v in t.items() if k != "plan_features"}
                     for t in self.transitions[-20:]
@@ -1014,35 +1183,9 @@ class LiveDJController:
                 "events": self.events[-15:],
             }
 
-    def _build_recommend_context_locked(self) -> tuple[recommend.RecommendAnchor, set[str], set[str]]:
-        anchor_item = (
-            self.queue.playing
-            or self.queue.cued
-            or (self.queue.upcoming[-1] if self.queue.upcoming else None)
-        )
-        anchor = recommend.RecommendAnchor(
-            title=anchor_item.title if anchor_item else "",
-            bpm=float(anchor_item.track.grid.bpm) if (anchor_item and anchor_item.track) else None,
-            genre=getattr(anchor_item.track, "genre_label", None) if (anchor_item and anchor_item.track) else None,
-            vibe_mode=self.queue.vibe_mode,
-            genre_embedding=getattr(anchor_item.track, "genre_embedding", None)
-            if (anchor_item and anchor_item.track) else None,
-            vocal_tonal=getattr(anchor_item.track, "vocal_tonal", None)
-            if (anchor_item and anchor_item.track) else None,
-        )
-        all_items = [
-            it for it in (
-                [self.queue.playing, self.queue.cued, self._analyzing_item]
-                + list(self.queue.upcoming)
-                + list(self.queue.parked)
-                + list(self.queue.history)
-                + list(self._analyze_queue)
-            )
-            if it is not None
-        ]
-        ex_titles = {it.title for it in all_items}
-        ex_paths = {str(it.path) for it in all_items}
-        return anchor, ex_titles, ex_paths
+    def _build_recommend_context_locked(self) -> AutopilotContext:
+        # 面板展示以当前歌曲为准，和自动续歌共用全场的排除项。
+        return self._build_autopilot_context_locked(anchor_override=self.queue.playing or self.queue.cued)
 
     def play_smart_from_library(
         self,
@@ -1053,19 +1196,18 @@ class LiveDJController:
     ) -> dict[str, Any]:
         """从指定曲库智能精选一批最搭的曲目入队，避免大目录把分析队列塞爆。"""
         with self._lock:
-            anchor, _, ex_paths = self._build_recommend_context_locked()
-            vibe_mode = self.queue.vibe_mode
+            ctx = self._build_recommend_context_locked()
         lib = self.library.get_library(lib_id)
         if lib is None:
             raise KeyError(f"曲库不存在: {lib_id}")
         picked = self.library.pick_smart_batch(
             lib_id,
             count=count,
-            vibe_mode=vibe_mode,
+            vibe_mode=ctx.anchor.vibe_mode,
             genre=genre,
-            anchor_bpm=anchor.bpm,
-            anchor_emb=anchor.genre_embedding,
-            exclude_paths=ex_paths,
+            anchor_bpm=ctx.anchor.bpm,
+            anchor_emb=ctx.anchor.genre_embedding,
+            exclude_paths=ctx.exclude_paths,
         )
         enqueued = self.enqueue_paths(picked)
         if enqueued:
@@ -1074,6 +1216,10 @@ class LiveDJController:
 
     def enqueue_lx_async(self, track_id: str, name: str, artist: str) -> None:
         """后台从洛雪音源下载完整 320k MP3 并自动送入智能 DJ 分析与 Mix 队列。"""
+        with self._lock:
+            if track_id in self._downloading_ids or any(it.lx_id == track_id for it in self._active_items_locked()):
+                return
+            self._downloading_ids.add(track_id)
         label = f"{artist} - {name}" if artist else name
         self._log(f"正在从洛雪音源下载：{label}…")
 
@@ -1084,10 +1230,13 @@ class LiveDJController:
                     self.library.scan_library(BUILTIN_DOWNLOADS_ID)
                 except Exception:
                     pass
-                self._log(f"下载完成，开始分析入队：{label}")
-                self.enqueue_paths([path])
+                if self.enqueue_paths([path]):
+                    self._log(f"下载完成，开始分析入队：{label}")
             except Exception as exc:
                 self._log(f"在线点歌失败 {label}：{exc}", level="error")
+            finally:
+                with self._lock:
+                    self._downloading_ids.discard(track_id)
 
         threading.Thread(target=_job, daemon=True, name="dj-lx-download").start()
 
@@ -1101,13 +1250,15 @@ class LiveDJController:
     ) -> dict[str, Any]:
         """基于当前播发曲目、BPM、CLAP 曲风与情绪模式生成推荐列表（锁外请求网络）。"""
         with self._lock:
-            anchor, ex_titles, ex_paths = self._build_recommend_context_locked()
+            ctx = self._build_recommend_context_locked()
 
+        anchor = ctx.anchor
         items = recommend.recommend_tracks(
             anchor,
             mode=mode,
-            exclude_titles=ex_titles,
-            exclude_paths=ex_paths,
+            exclude_titles=ctx.exclude_titles,
+            exclude_paths=ctx.exclude_paths,
+            exclude_audio=ctx.exclude_audio,
             limit=limit,
             refresh=refresh,
             library_manager=self.library,

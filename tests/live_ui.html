@@ -160,7 +160,8 @@ async function run() {
   app.fetch = delayed;
   get('#lxInput').value = 'old';
   const oldSearch = app.searchLx();
-  app.fetch = async () => Response.json({items:[recording,{name:'B',kind:'online'}]});
+  const online = {name:'B', kind:'online', id:'1234'};
+  app.fetch = async () => Response.json({items:[recording,online]});
   get('#lxInput').value = 'new';
   await app.searchLx();
   release({items:[]});
@@ -176,6 +177,7 @@ async function run() {
   add.focus({preventScroll:true});
   const initial = String(rect('#lxResults button'));
   add.click();
+  app.renderState(state);
   add.click();
   assert(add.hasAttribute('aria-busy') && submissions === 1, '重复提交或缺少等待状态');
   assert(String(rect('#lxResults button')) === initial, '提交时点歌按钮位移');
@@ -183,6 +185,44 @@ async function run() {
   await untilIdle(add);
   assert(add.textContent === '已入队' && doc.activeElement === add, '提交后状态或焦点错误');
   assert(String(rect('#lxResults button')) === initial, '入队后点歌按钮位移');
+
+  const queuedTrack = {...track, id:'request', path:recording.path, title:recording.name, lx_id:online.id};
+  const onlineButton = get('#lxResults .row-item:last-child button');
+  const steps = [
+    [{analyzing:[queuedTrack]}, '分析中'],
+    [{parked:[queuedTrack]}, '待定区'],
+    [{upcoming:[queuedTrack], deck_b:{...queuedTrack, preview:true}}, '已入队'],
+    [{deck_b:queuedTrack}, '已锁定'],
+    [{deck_b:{...queuedTrack, mixing:true}}, '混入中'],
+    [{deck_a:queuedTrack}, '播放中'],
+    [{deck_a:queuedTrack, telemetry:{playing:false}}, '已暂停'],
+  ];
+  for (const [patch, text] of steps) {
+    app.renderState({...state, ...patch});
+    add.click();
+    assert(add.textContent === text && onlineButton.textContent === text && submissions === 1, text + '时出现重复点歌或状态错误');
+    assert(add.hasAttribute('aria-disabled') && get('#lxResults button') === add && doc.activeElement === add &&
+      String(rect('#lxResults button')) === initial, text + '时按钮移动、失焦或未禁用');
+  }
+  app.renderState({...state, transitions:[{at:90, from:recording.name, to:'Next', tech:'blend', speed_pct:0}]});
+  assert(add.textContent === '秒接' && !add.hasAttribute('aria-disabled') && !add.classList.contains('submitted') &&
+    onlineButton.textContent === '点歌', '播放结束后仍然显示已入队');
+  add.click();
+  assert(submissions === 2, '手动重播被拦截');
+  app.renderState({...state, deck_a:queuedTrack});
+  release({enqueued:[queuedTrack]});
+  await untilIdle(add);
+  assert(add.textContent === '播放中', '较迟的入队响应覆盖了播放状态');
+  app.renderState({...state, upcoming:[queuedTrack]});
+  app.renderState({...state, upcoming:[]});
+  assert(add.textContent === '秒接' && !add.hasAttribute('aria-disabled'), '清空队列后无法再次点歌');
+  app.fetch = async () => Response.json({ok:true});
+  onlineButton.click();
+  await untilIdle(onlineButton);
+  app.renderState({...state, downloading_ids:[online.id]});
+  assert(onlineButton.textContent === '下载中' && onlineButton.hasAttribute('aria-disabled'), '下载期间未保持在线点歌状态');
+  app.renderState(state);
+  assert(onlineButton.textContent === '点歌' && !onlineButton.hasAttribute('aria-disabled'), '在线下载失败后不能再点歌');
 
   const auto = get('#autoFillSelect');
   auto.focus({preventScroll:true});
@@ -223,7 +263,10 @@ async function run() {
     '索引刷新后本地筛选改变或失焦');
   const suggestion = get('#recResults button');
   suggestion.focus({preventScroll:true});
+  app.renderState({...state, upcoming:[queuedTrack]});
+  assert(suggestion.textContent === '已入队' && add.textContent === '已入队', '推荐和搜索按钮未同步');
   app.renderState({...state, deck_a:{...track, id:'new-track'}});
+  assert(suggestion.textContent === '秒接' && add.textContent === '秒接', '移除歌曲后推荐或搜索仍禁用');
   assert(doc.activeElement === suggestion && suggestion.isConnected, '切歌时替换了正在操作的推荐');
   app.switchRightTab('search');
   assert(filter.hidden, '搜索模式残留曲库筛选');

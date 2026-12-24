@@ -434,6 +434,42 @@ function updateRecLibFilterVisibility() {
   sel.hidden = _rightTab !== 'rec' || _recMode !== 'local' || sel.options.length <= 2;
 }
 
+// 搜索和推荐共享同一首录音的状态。只改按钮文字，保留焦点和点击目标。
+const activeResults = new Map();
+const pendingResults = new Map();
+
+function updateResultButton(button) {
+  const key = button.dataset.recording;
+  const pending = pendingResults.get(key);
+  const status = activeResults.get(key);
+  setTextIfChanged(button, pending || status || button.dataset.action);
+  button.classList.toggle('submitted', !!status && !pending);
+  if (pending || status) setAttr(button, 'aria-disabled', true);
+  else button.removeAttribute('aria-disabled');
+  if (pending) setAttr(button, 'aria-busy', true);
+  else button.removeAttribute('aria-busy');
+}
+
+function refreshResultButtons() {
+  document.querySelectorAll('.search-results button[data-recording]').forEach(updateResultButton);
+}
+
+function syncResultState(s) {
+  activeResults.clear();
+  function mark(track, label) {
+    if (track?.path) activeResults.set(track.path, label);
+    if (track?.lx_id) activeResults.set('lx:' + track.lx_id, label);
+  }
+  for (const id of s.downloading_ids || []) activeResults.set('lx:' + id, '下载中');
+  for (const item of s.analyzing || []) mark(item, '分析中');
+  for (const item of s.parked || []) mark(item, '待定区');
+  for (const item of s.upcoming || []) mark(item, '已入队');
+  const b = s.deck_b;
+  if (b) mark(b, b.preview ? '已入队' : b.mixing ? '混入中' : '已锁定');
+  mark(s.deck_a, _isPlaying ? '播放中' : '已暂停');
+  refreshResultButtons();
+}
+
 function renderResults(box, items, emptyText) {
   if (!items.length) {
     box.innerHTML = `<div class="empty">${esc(emptyText)}</div>`;
@@ -457,6 +493,9 @@ function renderResults(box, items, emptyText) {
       <div class="row-sub"><span class="badge tag-${tag}">${esc(reason)}</span><span>${esc(detail)}</span></div>
     </div><button class="sm btn-accent">${label}</button>`;
     const button = row.querySelector('button');
+    button.dataset.recording = local ? item.path : 'lx:' + item.id;
+    button.dataset.action = label;
+    updateResultButton(button);
     button.addEventListener('click', () => addResult(item, button));
     return row;
   });
@@ -465,12 +504,11 @@ function renderResults(box, items, emptyText) {
 }
 
 async function addResult(item, button) {
-  if (button.hasAttribute('aria-disabled')) return;
-  const label = button.textContent;
+  const key = button.dataset.recording;
+  if (pendingResults.has(key) || activeResults.has(key)) return;
   const local = item.kind === 'local';
-  button.setAttribute('aria-disabled', 'true');
-  button.setAttribute('aria-busy', 'true');
-  button.textContent = local ? '入队中…' : '提交中…';
+  pendingResults.set(key, local ? '入队中…' : '提交中…');
+  refreshResultButtons();
   try {
     if (local) {
       const {enqueued} = await api('/api/enqueue_paths', {paths: [item.path]});
@@ -478,14 +516,13 @@ async function addResult(item, button) {
     } else {
       await api('/api/lx/add', {id: item.id, name: item.name, artist: item.artist_text});
     }
-    button.textContent = local ? '已入队' : '已提交';
-    button.classList.add('submitted');
+    // 只在首个队列快照到达前显示回执，不能覆盖已开始播放等更新的状态。
+    if (!activeResults.has(key)) activeResults.set(key, local ? '已入队' : '已提交');
   } catch (e) {
-    button.removeAttribute('aria-disabled');
-    button.textContent = label;
     showToast(e.message || '点歌失败', 'warn');
   } finally {
-    button.removeAttribute('aria-busy');
+    pendingResults.delete(key);
+    refreshResultButtons();
   }
 }
 
@@ -1086,6 +1123,7 @@ function renderState(s) {
   renderDeck('A', a, !a ? '待命' : _isPlaying ? '正在播放' : '已暂停');
   renderDeck('B', b, !b ? '待命' : b.mixing ? '正在混入' : b.preview ? '候选曲目' : '已锁定接管');
   renderTransition(s.upcoming_transition, b);
+  syncResultState(s);
   renderQueue(s.upcoming || [], false);
   renderQueue(s.parked || [], true);
   renderHistory(s);

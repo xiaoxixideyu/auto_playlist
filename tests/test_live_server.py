@@ -412,6 +412,55 @@ class TestLiveServer(unittest.TestCase):
         finally:
             ctrl.close()
 
+    def test_song_request_status_through_download_analysis_and_replay(self):
+        """下载、分析与待播状态连续。失败或播放结束后可以重新点歌。"""
+        import tempfile
+        import threading
+        from autodj.live import lx_source
+        from autodj.live.library import LibraryManager
+        from autodj.live.queue import TrackStatus
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            self.addCleanup(ctrl.close)
+            path = mgr.downloads_dir / "Central Cee - Doja [1965392316].mp3"
+            request = ("1965392316", "Doja", "Central Cee")
+            # 单步驱动真实下载任务，确保两次点击都发生在第一次下载结束前。
+            for success in (False, True):
+                with patch.object(threading.Thread, "start", autospec=True) as start:
+                    ctrl.enqueue_lx_async(*request)
+                    ctrl.enqueue_lx_async(*request)
+                    self.assertEqual(start.call_count, 1)
+                    worker = start.call_args.args[0]
+                self.assertEqual(ctrl.state_snapshot()["downloading_ids"], [request[0]])
+                if success:
+                    path.write_bytes(b"RIFF" + bytes(16384))
+                with patch.object(lx_source, "download_track", return_value=path,
+                                  side_effect=None if success else RuntimeError("download failed")):
+                    worker.run()
+                state = ctrl.state_snapshot()
+                self.assertEqual(state["downloading_ids"], [])
+                self.assertEqual(state["analyzing_count"], int(success))
+
+            expected = [{"path": str(path.resolve()), "lx_id": request[0]}]
+            self.assertEqual(state["analyzing"], expected)
+            item = ctrl._analyzing_item = ctrl._analyze_queue.pop()
+            self.assertEqual(ctrl.state_snapshot()["analyzing"], expected)
+            item.status = TrackStatus.READY
+            ctrl.queue.upcoming.append(item)
+            snap = ctrl.state_snapshot()
+            self.assertEqual(snap["analyzing"], [])
+            self.assertEqual(snap["upcoming"][0]["lx_id"], request[0])
+            ctrl._analyzing_item = None
+            ctrl.queue.cue_next()
+            ctrl.queue.advance_to_cued()
+            ctrl.queue.advance_to_cued()
+            self.assertFalse(ctrl.enqueue_paths([path], auto_added=True))
+            self.assertEqual(len(ctrl.enqueue_paths([path])), 1)
+
     def test_unified_search_and_queue_pin_top_and_clear(self):
         """统一搜索优先命中本地并去重在线重复项；置顶下一首跨重排锁定队首；清空待播不影响在播。"""
         import tempfile

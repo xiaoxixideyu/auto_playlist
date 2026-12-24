@@ -19,6 +19,7 @@ import numpy as np
 from autodj.analyze.genre import GENRE_ISOLATION_THRESHOLD, genre_distance, populate_genre_features
 from autodj.clip import Clip, _clip_from_start, _populate_clip_features, choose_clip
 from autodj.energy import score_batch_energies
+from autodj.live import recommend
 from autodj.live.levels import live_track_gain, live_vocal_balance
 from autodj.preferences import clean_name
 from autodj.render import plan_transition
@@ -52,6 +53,8 @@ class QueueItem:
     force_keep: bool = False
     auto_added: bool = False
     replaces_id: str | None = None
+    lx_id: str | None = None
+    history_cooldown: int | None = None
 
     def to_dict(self) -> dict:
         t = self.track
@@ -59,6 +62,7 @@ class QueueItem:
             "id": self.id,
             "title": self.title,
             "path": str(self.path),
+            "lx_id": self.lx_id,
             "status": self.status.value,
             "bpm": round(float(t.grid.bpm), 1) if t else None,
             "genre": getattr(t, "genre_label", None) if t else None,
@@ -117,6 +121,7 @@ class LiveQueue:
         *,
         auto_added: bool = False,
         replaces_id: str | None = None,
+        history_cooldown: int | None = None,
     ) -> QueueItem:
         item = QueueItem(
             id=uuid.uuid4().hex[:10],
@@ -125,6 +130,7 @@ class LiveQueue:
             status=TrackStatus.ANALYZING,
             auto_added=bool(auto_added),
             replaces_id=replaces_id,
+            history_cooldown=history_cooldown,
         )
         self._items[item.id] = item
         return item
@@ -137,6 +143,20 @@ class LiveQueue:
             pool.append(self.cued)
         pool.extend(it for it in self.upcoming if it.track is not None)
         return pool
+
+    def audio_profiles(self, *, history_limit: int | None = None) -> tuple[recommend.AudioProfile, ...]:
+        """快照只引用轻量特征，队列重排或晋升后仍能识别同曲。"""
+        if history_limit is None:
+            hist = self.history
+        elif history_limit <= 0:
+            hist = []
+        else:
+            hist = self.history[-history_limit:]
+        return tuple(
+            (it.track.grid.bpm, it.track.genre_embedding)
+            for it in (*self._active_ready_pool(), *self.parked, *hist)
+            if it.track is not None and getattr(it.track, "genre_embedding", None) is not None
+        )
 
     def _check_compatibility(self, item: QueueItem,
                              extra_pool: list[QueueItem] | None = None) -> str | None:
@@ -206,13 +226,21 @@ class LiveQueue:
         clip: Clip | None = None,
         gain: float | None = None,
         balance: tuple[float, float] | None = None,
-    ) -> QueueItem:
+    ) -> QueueItem | None:
         """后台分析完成后将曲目注入队列，自动选段、算绝对增益并触发滚动重排。
 
         调用方可在锁外提前算好 `clip / gain / balance` 并预热特征缓存，使锁内入队降至 <1ms。
+        自动续歌分析期间队列可能已变动，复查发现同曲时返回 None，保留现有队列。
         """
-        item.track = track
         populate_genre_features([track])
+        if item.auto_added and recommend.matches_audio(
+            track.grid.bpm,
+            getattr(track, "genre_embedding", None),
+            self.audio_profiles(history_limit=item.history_cooldown),
+        ):
+            self._items.pop(item.id, None)
+            return None
+        item.track = track
         if clip is not None:
             item.clip = clip
         elif is_first and self.playing is None:
@@ -291,12 +319,14 @@ class LiveQueue:
         self,
         *,
         min_cost: float = 7.5,
+        exclude_ids: set[str] | frozenset[str] | None = None,
     ) -> tuple[QueueItem, QueueItem | None, float] | None:
         """找出待播队列中衔接代价明显偏高的「自动续歌短板曲」，返回 `(短板项, 其前驱锚点, 综合代价)`。
 
         规则：
           - 绝不替换用户手动拖入/点播的歌（`auto_added=False`）；
           - 绝不替换用户手动 `📌` 置顶的歌（`pinned_next_id`）；
+          - 跳过已用完当前上下文换血尝试预算的曲目（`exclude_ids`），避免无解短板饿死后续可改进位置；
           - 当整条队列都已经处于高质量区（所有自动曲目代价 < `min_cost`）时返回 `None`，避免无效刷接口。
         """
         n = len(self.upcoming)
@@ -308,6 +338,8 @@ class LiveQueue:
         worst: tuple[QueueItem, QueueItem | None, float] | None = None
         for idx, it in enumerate(self.upcoming):
             if not it.auto_added or it.id == self.pinned_next_id:
+                continue
+            if exclude_ids and it.id in exclude_ids:
                 continue
             if it.track is None or it.clip is None:
                 continue

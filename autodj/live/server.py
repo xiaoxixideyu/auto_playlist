@@ -263,7 +263,10 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
         else:
             mode = "off" if ctrl.auto_fill else "hybrid"
         ctrl.auto_fill_mode = mode
-        ctrl._last_autofill_ts = 0.0
+        if mode != "off":
+            ctrl.notify_queue_context_changed()
+        else:
+            ctrl._last_autofill_ts = 0.0
         labels = {
             "off": "已关闭自动续歌",
             "local": "📂 已开启自动续歌（仅本地）：优先从本地曲库挑最搭曲目",
@@ -354,24 +357,20 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
 
     @app.post("/api/parked/{item_id}/force")
     def force_enqueue(item_id: str):
-        if not ctrl.queue.force_enqueue(item_id):
+        if not ctrl.force_enqueue_parked(item_id):
             raise HTTPException(status_code=404, detail="待定曲目不存在")
         ctrl._log("已手动将待定区曲目加入队列并重新排歌")
         return {"ok": True}
 
     @app.delete("/api/queue/{item_id}")
     def remove_item(item_id: str):
-        with ctrl._lock:
-            ok = ctrl.queue.remove(item_id)
-        if not ok:
+        if not ctrl.remove_queue_item(item_id):
             raise HTTPException(status_code=404, detail="曲目不在可移除队列中")
         return {"ok": True}
 
     @app.post("/api/queue/{item_id}/top")
     def pin_next_item(item_id: str):
-        with ctrl._lock:
-            ok = ctrl.queue.move_to_front(item_id)
-        if not ok:
+        if not ctrl.pin_next_item(item_id):
             raise HTTPException(status_code=404, detail="曲目不在待播队列中")
         ctrl._log("已置顶下一首待播曲目")
         return {"ok": True}
@@ -392,9 +391,7 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
     @app.post("/api/vibe")
     def set_vibe(body: VibeBody):
         try:
-            with ctrl._lock:
-                mode = ctrl.queue.set_vibe_mode(body.mode)
-                ctrl._last_upgrade_ts = 0.0
+            mode = ctrl.set_vibe_mode(body.mode)
             labels = {"auto": "智能波浪", "peak": "炸场 Peak", "chill": "氛围 Chill", "warmup": "热身 Warmup"}
             ctrl._log(f"情绪模式已切换为：{labels.get(mode, mode)}，待播队列已自动重排")
             return {"ok": True, "vibe_mode": mode}

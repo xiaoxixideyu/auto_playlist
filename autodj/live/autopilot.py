@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import threading
@@ -88,6 +88,17 @@ class AutopilotContext:
     recent_artists: list[str] = field(default_factory=list)
     exclude_titles: set[str] = field(default_factory=set)
     exclude_paths: set[str] = field(default_factory=set)
+    exclude_audio: tuple[recommend.AudioProfile, ...] = ()
+
+    def after_picks(self, picks: list[AutopilotPick]) -> AutopilotContext:
+        """同一批跨本地、在线和补位三步选曲时保留之前的全部排除项。"""
+        return replace(
+            self,
+            recent_artists=self.recent_artists + [recommend.parse_artist_title(p.title)[0] for p in picks],
+            exclude_titles=self.exclude_titles | {p.title for p in picks},
+            exclude_paths=self.exclude_paths | {str(p.path.resolve()) for p in picks},
+            exclude_audio=self.exclude_audio + tuple((p.bpm, p.clap_emb) for p in picks),
+        )
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,7 @@ class AutopilotPick:
     bpm: float | None = None
     genre: str | None = None
     score: float = 0.0
+    clap_emb: np.ndarray | None = field(default=None, repr=False, compare=False)
 
 
 def audition_track(
@@ -106,6 +118,9 @@ def audition_track(
     ctx: AutopilotContext,
     *,
     strict_online: bool = False,
+    already_queued: bool = False,
+    relax_seed: bool = False,
+    relax_gates: bool = False,
 ) -> tuple[bool, float, str]:
     """用真实 BPM + 三锚点 CLAP 门禁（当前/近5首/开场种子）+ 唱腔连贯 + 节拍置信度做声学安检。"""
     if not tr.bpm or tr.bpm <= 0.0:
@@ -113,7 +128,8 @@ def audition_track(
 
     if ctx.anchor.title and recommend.is_same_song(ctx.anchor.title, tr.title):
         return False, 99.0, "与当前曲目为同一首歌"
-    if any(recommend.is_same_song(tr.title, ex_t) for ex_t in ctx.exclude_titles):
+    # 复评已在待播池的曲目时仍检查前驱，不能因它自己在排除名单中就判不合格。
+    if not already_queued and any(recommend.is_same_song(tr.title, ex_t) for ex_t in ctx.exclude_titles):
         return False, 99.0, "已在播放队列或历史中"
     if ctx.anchor.title and pair_rejected(ctx.anchor.title, tr.title):
         return False, 99.0, "用户已点 👎 避开此配对"
@@ -122,25 +138,27 @@ def audition_track(
     speed_note = f"{tr.bpm:.1f} BPM"
     if ctx.anchor.bpm and ctx.anchor.bpm > 0:
         td = float(tempo_distance(ctx.anchor.bpm, tr.bpm))
-        if td > _MAX_BPM_LOG2:
-            pct = (float(stretch_ratio(ctx.anchor.bpm, tr.bpm)) - 1.0) * 100.0
-            return False, 99.0, f"速度跨度过大 ({tr.bpm:.1f} BPM, 需变速 {pct:+.1f}%)"
         pct = (float(stretch_ratio(ctx.anchor.bpm, tr.bpm)) - 1.0) * 100.0
+        if not relax_gates and td > _MAX_BPM_LOG2:
+            return False, 99.0, f"速度跨度过大 ({tr.bpm:.1f} BPM, 需变速 {pct:+.1f}%)"
         speed_note = f"{tr.bpm:.1f} BPM（{pct:+.1f}%）"
 
-    g_cur = recommend._cosine_distance(ctx.anchor.genre_embedding, tr.clap_emb)
-    if td < 0.005 and g_cur is not None and g_cur < 0.035:
+    profiles = ((ctx.anchor.bpm, ctx.anchor.genre_embedding),)
+    if not already_queued:
+        profiles += ctx.exclude_audio
+    if recommend.matches_audio(tr.bpm, tr.clap_emb, profiles):
         return False, 99.0, "疑似同一首歌的不同音源版本"
+    g_cur = recommend._cosine_distance(ctx.anchor.genre_embedding, tr.clap_emb)
     cur_limit = _ONLINE_CUR_GENRE_LIMIT if strict_online else GENRE_ISOLATION_THRESHOLD
-    if g_cur is not None and g_cur > cur_limit:
+    if not relax_gates and g_cur is not None and g_cur > cur_limit:
         return False, 99.0, f"曲风差异较大（距离 {g_cur:.2f}）"
 
     g_cen = recommend._cosine_distance(ctx.session_centroid_emb, tr.clap_emb)
-    if g_cen is not None and g_cen > _CENTROID_GENRE_LIMIT:
+    if not relax_gates and g_cen is not None and g_cen > _CENTROID_GENRE_LIMIT:
         return False, 99.0, f"偏离本场主曲风（漂移 {g_cen:.2f}）"
 
     g_seed = recommend._cosine_distance(ctx.session_seed_emb, tr.clap_emb)
-    if g_seed is not None and g_seed > _SEED_GENRE_LIMIT:
+    if not relax_seed and not relax_gates and g_seed is not None and g_seed > _SEED_GENRE_LIMIT:
         return False, 99.0, f"偏离初始开场风格（种子距离 {g_seed:.2f}）"
 
     vibe_target = recommend._VIBE_TARGET_ENERGY.get(ctx.anchor.vibe_mode, 0.65)
@@ -149,15 +167,23 @@ def audition_track(
         td_pen = td
     elif td <= COMFORT_LOG2:
         td_pen = _TIGHT_BPM_LOG2 + (td - _TIGHT_BPM_LOG2) * 2.0
-    else:
+    elif td <= _MAX_BPM_LOG2:
         td_pen = _TIGHT_BPM_LOG2 + (COMFORT_LOG2 - _TIGHT_BPM_LOG2) * 2.0 + (td - COMFORT_LOG2) * 3.5
+    else:
+        td_pen = (
+            _TIGHT_BPM_LOG2
+            + (COMFORT_LOG2 - _TIGHT_BPM_LOG2) * 2.0
+            + (_MAX_BPM_LOG2 - COMFORT_LOG2) * 3.5
+            + (td - _MAX_BPM_LOG2) * 5.0
+        )
     # 避开半速→倍速向上跳八度（如 70→140 BPM 会使 B 侧 4 小节交接被压到 6~7 秒）
     upward_oct_pen = 0.08 if (ctx.anchor.bpm and ctx.anchor.bpm < 96.0 and tr.bpm > 115.0) else 0.0
     e_pen = abs((tr.energy if tr.energy is not None else 0.5) - vibe_target) * 0.22
+    seed_w = 0.45 if (relax_seed and not relax_gates) else 0.30
     g_pen = (
         (g_cur * 0.55 if g_cur is not None else 0.08)
         + (g_cen * 0.25 if g_cen is not None else 0.0)
-        + (g_seed * 0.30 if g_seed is not None else 0.0)
+        + (g_seed * seed_w if g_seed is not None else 0.0)
     )
     vt_pen = 0.0
     if ctx.anchor.vocal_tonal is not None and tr.vocal_tonal is not None:
@@ -199,9 +225,14 @@ def _select_chain_best(
             continue
 
         prev_tr = chosen[-1][0]
-        best_idx = 0
+        profiles = tuple((t.bpm, t.clap_emb) for t, _ in chosen)
+        best_idx = None
         best_val = float("inf")
         for idx, (base_score, tr, _) in enumerate(remaining):
+            if any(recommend.is_same_song(tr.title, t.title) for t, _ in chosen):
+                continue
+            if recommend.matches_audio(tr.bpm, tr.clap_emb, profiles):
+                continue
             step_bpm = float(tempo_distance(prev_tr.bpm, tr.bpm)) if (prev_tr.bpm and tr.bpm) else 0.0
             step_clap = recommend._cosine_distance(prev_tr.clap_emb, tr.clap_emb) or 0.0
             art_low = (tr.artist or "").strip().lower()
@@ -211,6 +242,8 @@ def _select_chain_best(
                 best_val = val
                 best_idx = idx
 
+        if best_idx is None:
+            break
         _, tr, pick = remaining.pop(best_idx)
         chosen.append((tr, pick))
         if tr.artist:
@@ -288,7 +321,9 @@ class AutopilotEngine:
         self._local_streak = 0
         self._online_refresh = 0
         self._failed_online_ids: set[str] = set()
-        self._audition_skip_ids: dict[str, float] = {}  # id -> skip_until_ts
+        self._audition_skip_ids: dict[str, float] = {}  # id -> skip_until_ts（非种子类安检跳过）
+        self._seed_skip_ids: dict[str, float] = {}      # id -> skip_until_ts（仅因开场种子距离跳过）
+        self._last_online_anchor = ""
         self._online_backoff_until = 0.0
         self._consecutive_dl_errors = 0
 
@@ -300,38 +335,56 @@ class AutopilotEngine:
         if self._on_status is not None:
             self._on_status(text)
 
-    def _pick_local_batch(self, ctx: AutopilotContext, *, want: int = 1) -> list[AutopilotPick]:
+    def _record_online_skip(self, sid: str, detail: str, *, ttl_sec: float = 1200.0) -> None:
+        if not sid:
+            return
+        until = time.time() + ttl_sec
+        with self._lock:
+            if "开场风格" in detail:
+                self._seed_skip_ids[sid] = until
+            else:
+                self._audition_skip_ids[sid] = until
+
+    def _pick_local_batch(
+        self,
+        ctx: AutopilotContext,
+        *,
+        want: int = 1,
+        relax_seed: bool = False,
+        relax_gates: bool = False,
+    ) -> list[AutopilotPick]:
+        """全量扫描本地曲库做声学安检择优，避免先按单锚点 `limit=16` 截断导致合法候选被裁掉。"""
         if want <= 0:
             return []
         self._set_status("正在从本地曲库全局择优匹配…")
-        recs = recommend.recommend_local(
-            ctx.anchor,
-            exclude_titles=ctx.exclude_titles,
-            exclude_paths=ctx.exclude_paths,
-            limit=max(16, want * 6),
-            library_manager=self.library,
-        )
-        if not recs:
+        all_tracks = self.library.query_tracks(only_recommend_enabled=True, min_tier=0)
+        if not all_tracks:
             return []
 
-        track_map = {
-            t.path: t
-            for t in self.library.query_tracks(only_recommend_enabled=True, min_tier=0)
-        }
-        scored: list[tuple[float, IndexedTrack, AutopilotPick]] = []
-        fallbacks: list[AutopilotPick] = []
+        ex_paths = {str(Path(p).resolve()) for p in ctx.exclude_paths}
+        ex_titles = set(ctx.exclude_titles)
+        if ctx.anchor.title:
+            ex_titles.add(ctx.anchor.title)
+        anchor_artist_low = recommend.parse_artist_title(ctx.anchor.title)[0].lower()
 
-        for it in recs:
-            rp = it.get("path")
-            if not rp or not Path(rp).is_file():
+        scored: list[tuple[float, IndexedTrack, AutopilotPick]] = []
+        fallbacks: list[tuple[float, AutopilotPick]] = []
+
+        for tr in all_tracks:
+            rp = tr.path
+            if not rp or rp in ex_paths or not Path(rp).is_file():
                 continue
-            tr = track_map.get(rp)
-            if tr is not None and tr.bpm and tr.bpm > 0:
-                ok, score, detail = audition_track(tr, ctx)
+            noisy_name = any(ch in tr.title for ch in ("【", "「", "】", "」", "百万级"))
+            if tr.bpm and tr.bpm > 0:
+                ok, score, detail = audition_track(
+                    tr, ctx, relax_seed=relax_seed, relax_gates=relax_gates,
+                )
                 if not ok:
                     continue
                 if tr.tier >= 2:
                     score -= 0.03  # 奖励已有完整分轨缓存的歌
+                if noisy_name:
+                    score += 0.03
                 pick = AutopilotPick(
                     path=Path(rp),
                     title=tr.title,
@@ -340,21 +393,40 @@ class AutopilotEngine:
                     bpm=tr.bpm,
                     genre=tr.genre_label,
                     score=round(score, 4),
+                    clap_emb=tr.clap_emb,
                 )
                 scored.append((score, tr, pick))
-            elif len(fallbacks) < want:
-                fallbacks.append(
-                    AutopilotPick(
-                        path=Path(rp),
-                        title=it.get("title") or Path(rp).stem,
-                        source="local",
-                        reason=it.get("reason") or "本地曲库",
-                    )
-                )
+            else:
+                if any(recommend.is_same_song(tr.title, ex_t) for ex_t in ex_titles):
+                    continue
+                if ctx.anchor.title and pair_rejected(ctx.anchor.title, tr.title):
+                    continue
+                same_artist = bool(anchor_artist_low and tr.artist and tr.artist.lower() == anchor_artist_low)
+                if same_artist or not ctx.anchor.title or relax_gates:
+                    fb_score = (0.0 if same_artist else 0.5) + (0.2 if noisy_name else 0.0)
+                    fallbacks.append((
+                        fb_score,
+                        AutopilotPick(
+                            path=Path(rp),
+                            title=tr.title,
+                            source="local",
+                            reason="本地同歌手 · 待测速" if same_artist else "本地曲库 · 后台建索引中",
+                        ),
+                    ))
 
         if scored:
             return _select_chain_best(scored, want)
-        return fallbacks[:want]
+        if not fallbacks:
+            return []
+        fallbacks.sort(key=lambda x: x[0])
+        chosen_fb: list[AutopilotPick] = []
+        for _, fb in fallbacks:
+            if any(recommend.is_same_song(fb.title, p.title) for p in chosen_fb):
+                continue
+            chosen_fb.append(fb)
+            if len(chosen_fb) >= want:
+                break
+        return chosen_fb
 
     def _pick_online_batch(
         self,
@@ -362,6 +434,7 @@ class AutopilotEngine:
         *,
         want: int = 1,
         allow_existing_local: bool = True,
+        relax_seed: bool = False,
     ) -> list[AutopilotPick]:
         """批量并发下载（默认 4 并发）+ 流水线 GPU 声学安检 + 优中选优挑出 `want` 首。"""
         if want <= 0:
@@ -370,10 +443,19 @@ class AutopilotEngine:
         with self._lock:
             if now < self._online_backoff_until:
                 return []
+            # 试音跳过记录与当前锚点强相关；切到新锚点后清空，避免上一首的 BPM/曲风拒单锁死后续选曲
+            anchor_key = recommend.normalize_song_key(ctx.anchor.title) if ctx.anchor.title else ""
+            if anchor_key and anchor_key != self._last_online_anchor:
+                self._last_online_anchor = anchor_key
+                self._audition_skip_ids.clear()
+                self._seed_skip_ids.clear()
             refresh = self._online_refresh
             self._online_refresh += 1
             self._audition_skip_ids = {k: ts for k, ts in self._audition_skip_ids.items() if ts > now}
+            self._seed_skip_ids = {k: ts for k, ts in self._seed_skip_ids.items() if ts > now}
             skip_ids = set(self._failed_online_ids) | set(self._audition_skip_ids.keys())
+            if not relax_seed:
+                skip_ids |= set(self._seed_skip_ids.keys())
 
         self._set_status("正在在线挖掘同风格候选池…")
         try:
@@ -430,7 +512,7 @@ class AutopilotEngine:
                 and Path(existing_tr.path).is_file()
             ):
                 if existing_tr.bpm and existing_tr.bpm > 0:
-                    ok, score, detail = audition_track(existing_tr, ctx)
+                    ok, score, detail = audition_track(existing_tr, ctx, relax_seed=relax_seed)
                     if ok:
                         seen_paths.add(existing_tr.path)
                         passing.append((
@@ -444,11 +526,11 @@ class AutopilotEngine:
                                 bpm=existing_tr.bpm,
                                 genre=existing_tr.genre_label,
                                 score=round(score, 4),
+                                clap_emb=existing_tr.clap_emb,
                             ),
                         ))
                     else:
-                        with self._lock:
-                            self._audition_skip_ids[sid] = time.time() + 1200.0
+                        self._record_online_skip(sid, detail)
                     continue
             dl_queue.append(cand)
 
@@ -547,7 +629,9 @@ class AutopilotEngine:
 
                     total_audited += 1
                     if tr is not None and tr.bpm and tr.bpm > 0:
-                        ok, score, detail = audition_track(tr, ctx, strict_online=True)
+                        ok, score, detail = audition_track(
+                            tr, ctx, strict_online=True, relax_seed=relax_seed,
+                        )
                         if ok:
                             seen_paths.add(rp)
                             passing.append((
@@ -561,16 +645,15 @@ class AutopilotEngine:
                                     bpm=tr.bpm,
                                     genre=tr.genre_label,
                                     score=round(score, 4),
+                                    clap_emb=tr.clap_emb,
                                 ),
                             ))
                         else:
-                            with self._lock:
-                                self._audition_skip_ids[sid] = time.time() + 1200.0
+                            self._record_online_skip(sid, detail)
                             label = f"{artist} - {name}" if artist else name
                             self._log(f"试音跳过 {label}（{detail}，已沉淀进本地库）")
                     else:
-                        with self._lock:
-                            self._audition_skip_ids[sid] = time.time() + 1200.0
+                        self._record_online_skip(sid, "未测出有效 BPM")
 
                     self._set_status(f"并发试音 {n_wave} 首 ({done_cnt}/{n_wave}，{len(passing)} 首合格)…")
 
@@ -629,29 +712,9 @@ class AutopilotEngine:
                         self._local_streak = 0
                 if len(picks) < want:
                     # 在线音源限流或合格不足时，用本地曲库补位不断音
-                    ex_p = ctx.exclude_paths | {str(p.path.resolve()) for p in picks}
-                    ex_t = ctx.exclude_titles | {p.title for p in picks}
-                    sub_ctx = AutopilotContext(
-                        anchor=ctx.anchor,
-                        session_centroid_emb=ctx.session_centroid_emb,
-                        session_seed_emb=ctx.session_seed_emb,
-                        recent_artists=ctx.recent_artists,
-                        exclude_titles=ex_t,
-                        exclude_paths=ex_p,
-                    )
-                    fb_list = self._pick_local_batch(sub_ctx, want=want - len(picks))
+                    fb_list = self._pick_local_batch(ctx.after_picks(picks), want=want - len(picks))
                     for fb in fb_list:
-                        picks.append(
-                            AutopilotPick(
-                                path=fb.path,
-                                title=fb.title,
-                                source="local_fallback",
-                                reason=f"在线暂不可用 · 本地垫场（{fb.reason}）",
-                                bpm=fb.bpm,
-                                genre=fb.genre,
-                                score=fb.score,
-                            )
-                        )
+                        picks.append(replace(fb, source="local_fallback", reason=f"在线暂不可用 · 本地垫场（{fb.reason}）"))
                 return picks
 
             # mode == "hybrid"（智能混排）
@@ -690,35 +753,15 @@ class AutopilotEngine:
             local_picks = self._pick_local_batch(ctx, want=local_quota)
             results.extend(local_picks)
 
-            ex_p = ctx.exclude_paths | {str(p.path.resolve()) for p in results}
-            ex_t = ctx.exclude_titles | {p.title for p in results}
             rem = want - len(results)
             if rem > 0:
-                sub_ctx = AutopilotContext(
-                    anchor=ctx.anchor,
-                    session_centroid_emb=ctx.session_centroid_emb,
-                    session_seed_emb=ctx.session_seed_emb,
-                    recent_artists=ctx.recent_artists + [recommend.parse_artist_title(p.title)[0] for p in results],
-                    exclude_titles=ex_t,
-                    exclude_paths=ex_p,
-                )
-                online_picks = self._pick_online_batch(sub_ctx, want=rem, allow_existing_local=True)
+                online_picks = self._pick_online_batch(ctx.after_picks(results), want=rem, allow_existing_local=True)
                 results.extend(online_picks)
 
             # 若在线侧受限未凑满，再用本地库补齐
             rem2 = want - len(results)
             if rem2 > 0:
-                ex_p2 = ctx.exclude_paths | {str(p.path.resolve()) for p in results}
-                ex_t2 = ctx.exclude_titles | {p.title for p in results}
-                sub_ctx2 = AutopilotContext(
-                    anchor=ctx.anchor,
-                    session_centroid_emb=ctx.session_centroid_emb,
-                    session_seed_emb=ctx.session_seed_emb,
-                    recent_artists=ctx.recent_artists + [recommend.parse_artist_title(p.title)[0] for p in results],
-                    exclude_titles=ex_t2,
-                    exclude_paths=ex_p2,
-                )
-                results.extend(self._pick_local_batch(sub_ctx2, want=rem2))
+                results.extend(self._pick_local_batch(ctx.after_picks(results), want=rem2))
 
             with self._lock:
                 if any(p.source == "online" for p in results):
@@ -726,6 +769,55 @@ class AutopilotEngine:
                 elif results:
                     self._local_streak += len(results)
             return results[:want]
+        finally:
+            self._set_status("")
+
+    def pick_rescue(
+        self,
+        ctx: AutopilotContext,
+        mode: str,
+        *,
+        recycled_ctx: AutopilotContext | None = None,
+    ) -> tuple[list[AutopilotPick], str]:
+        """待播队列见底且严格安检返回空时的分级防断音保底。
+
+        返回 `(picks, tier)`：
+          - `relax_seed`              : 保留速度与近场曲风门禁，仅将过严的开场种子硬门禁降级为打分引导；
+          - `recycle_history`         : 允许复用冷却窗之外的早期历史曲目，仍保持速度与近场曲风门禁；
+          - `relax_all`               : 放宽速度与曲风硬门禁（仍按最接近的 BPM+曲风择优）；
+          - `recycle_history_relaxed` : 复用早期历史并放宽硬门禁，确保开着自动续歌不会静默停机。
+        """
+        if mode not in AUTOPILOT_MODES or mode == "off":
+            return [], ""
+        try:
+            if ctx.session_seed_emb is not None:
+                if mode == "online":
+                    picks = self._pick_online_batch(ctx, want=1, allow_existing_local=False, relax_seed=True)
+                    if not picks:
+                        picks = self._pick_local_batch(ctx, want=1, relax_seed=True)
+                elif mode == "hybrid":
+                    picks = self._pick_local_batch(ctx, want=1, relax_seed=True)
+                    if not picks:
+                        picks = self._pick_online_batch(ctx, want=1, allow_existing_local=True, relax_seed=True)
+                else:
+                    picks = self._pick_local_batch(ctx, want=1, relax_seed=True)
+                if picks:
+                    return picks, "relax_seed"
+
+            if recycled_ctx is not None:
+                picks = self._pick_local_batch(recycled_ctx, want=1, relax_seed=True)
+                if picks:
+                    return picks, "recycle_history"
+
+            picks = self._pick_local_batch(ctx, want=1, relax_seed=True, relax_gates=True)
+            if picks:
+                return picks, "relax_all"
+
+            if recycled_ctx is not None:
+                picks = self._pick_local_batch(recycled_ctx, want=1, relax_seed=True, relax_gates=True)
+                if picks:
+                    return picks, "recycle_history_relaxed"
+            return [], ""
         finally:
             self._set_status("")
 

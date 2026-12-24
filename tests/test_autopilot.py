@@ -4,8 +4,10 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -14,6 +16,8 @@ from autodj.live import recommend
 from autodj.live.autopilot import (
     AutopilotContext,
     AutopilotEngine,
+    AutopilotPick,
+    _select_chain_best,
     audition_track,
     compute_centroid_embedding,
     prune_download_cache,
@@ -28,6 +32,102 @@ def _write_fake_audio(path: Path, size: int = 20_000) -> None:
 
 
 class TestAutopilotEngine(unittest.TestCase):
+    def test_body_remix_matches_reordered_credits_and_truncated_guest_list(self):
+        original = "Russ Millions, Tion Wayne - Body [1832221007]"
+        for other in (
+            "Tion Wayne, Russ Millions, ArrDee - Body (Remix) [feat. ArrDee, E1 (3x3), ZT (3x3), Bugzy  [1838935382]",
+            "Tion Wayne, Russ Millions - Body (Remix) [feat. ArrDee, E1 (3x3)]",
+            "Tion Wayne - Body (Drill Remix)",
+            "Tion Wayne - Body ft. ArrDee",
+        ):
+            with self.subTest(other=other):
+                self.assertTrue(recommend.is_same_song(original, other))
+                self.assertTrue(recommend.is_same_song(other, original))
+        for other in ("Unrelated - Body", "Unrelated - Body (Remix)", "Tion Wayne - Body Language",
+                      "Russ Millions - Body (Part 2)", "Russ Millions - Somebody"):
+            with self.subTest(other=other):
+                self.assertFalse(recommend.is_same_song(original, other))
+
+    def test_title_fragment_or_hyphenated_artist_is_not_enough_to_mark_a_duplicate(self):
+        for a, b in (
+            ("Lil Tjay, 6LACK - Calling My Phone", "Metro Boomin, Swae Lee, Nav - Calling"),
+            ("Kay Flock, B-Lovee - Opp Spotter (Bonus)", "Kay Flock, B-Lovee - Speed Racin' (Bonus)"),
+            ("Fred again.., Skepta - Victory Lap", "Fred again.., Skepta - Victory Lap Five"),
+            ("Artist - Another Night", "Artist - Another Night (Part 2)"),
+            ("Kendrick Lamar - Not Like Us", "HUMBLE. - Kendrick Lamar"),
+        ):
+            with self.subTest(a=a, b=b):
+                self.assertFalse(recommend.is_same_song(a, b))
+        self.assertTrue(recommend.is_same_song("Kendrick Lamar - HUMBLE.", "HUMBLE. - Kendrick Lamar"))
+        self.assertTrue(recommend.is_same_song(
+            "Kay Flock, C Blu - Power (What Yall Wanna Do)", "Kay Flock, C Blu - What Yall Wanna Do",
+        ))
+
+    def test_autofill_excludes_non_anchor_audio_before_and_after_handoff(self):
+        """曲尾负责匹配速度，去重需同时看到当前曲、完整队列和已播放的录音。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            self.addCleanup(ctrl.close)
+
+            def track(bpm, vector):
+                return SimpleNamespace(grid=SimpleNamespace(bpm=bpm), genre_embedding=np.array(vector, dtype=np.float32),
+                                       genre_label="Drill", audio=None, sr=44100)
+
+            playing = ctrl.queue.add_pending(root / "Tion Wayne, Russ Millions - Body (Remix).mp3")
+            playing.track = track(70.59, [1, 0])
+            ctrl.queue.playing = playing
+            tail = ctrl.queue.add_pending(root / "Central Cee - Doja.mp3")
+            tail.track = track(70.18, [0.9, 0.45])
+            ctrl.queue.upcoming = [tail]
+            # 故意掩盖原版的标题，令本例只能通过声学特征识别。
+            near_copy = track(70.59, [0.9733, 0.2295])
+            for stem, tr in [("Unknown - Another File", near_copy), ("New Artist - Different", track(70.59, [0.83, 0.56]))]:
+                path = mgr.downloads_dir / (stem + ".mp3")
+                _write_fake_audio(path)
+                mgr.record_analyzed_track(path, tr, energy=0.65)
+
+            for stage in ("playing", "history"):
+                with self.subTest(stage=stage):
+                    with ctrl._lock:
+                        ctx = ctrl._build_autopilot_context_locked()
+                    self.assertEqual(ctx.anchor.title, tail.title)
+                    picks = ctrl.autopilot.pick_batch(ctx, "local", want=2)
+                    self.assertEqual([p.title for p in picks], ["New Artist - Different"])
+                    recs = ctrl.recommendations(mode="local")["items"]
+                    self.assertEqual([it["title"] for it in recs], ["New Artist - Different"])
+                    if stage == "playing":
+                        ctrl.queue.cue_next()
+                        ctrl.queue.advance_to_cued()
+            # 选歌时没有轻量特征，真正完成分析时也不得把同曲放回待播池。
+            late = ctrl.queue.add_pending(root / "Unknown - Late.mp3", auto_added=True)
+            with patch("autodj.live.queue.populate_genre_features"):
+                self.assertIsNone(ctrl.queue.register_analyzed(late, near_copy))
+            self.assertEqual(ctrl.queue.upcoming, [])
+            self.assertIs(ctrl.queue.playing, tail)
+            self.assertNotIn(late.id, ctrl.queue._items)
+
+    def test_batch_skips_same_song_and_same_audio_across_sources(self):
+        emb = np.array([1., 0.])
+        base = IndexedTrack(path="/a", library_id="lib", title="A, B - Body", artist="A", song="Body",
+                            norm_key="a:body", song_key="body", duration_sec=170, bpm=70.6,
+                            genre_label="Drill", energy=0.8, clap_emb=emb, tier=1)
+        tracks = [base, replace(base, title="B, A - Body (Remix)", clap_emb=None),
+                  replace(base, title="C - Unmarked Copy", bpm=141.2),
+                  replace(base, title="D - Next", bpm=72.0)]
+        pool = [(i, t, AutopilotPick(Path(str(i)), t.title, "local", "", bpm=t.bpm, clap_emb=t.clap_emb))
+                for i, t in enumerate(tracks)]
+        self.assertEqual([p.title for p in _select_chain_best(pool, 4)], [base.title, "D - Next"])
+        ctx = AutopilotContext(anchor=recommend.RecommendAnchor(title="Different - Anchor", bpm=71.3))
+        self.assertTrue(audition_track(tracks[2], ctx)[0])
+        follow = ctx.after_picks([pool[0][2]])
+        self.assertFalse(audition_track(tracks[2], follow, strict_online=True)[0])
+        self.assertTrue(audition_track(tracks[3], follow, strict_online=True)[0])
+        self.assertTrue(audition_track(base, follow, already_queued=True)[0])
+        self.assertTrue(audition_track(replace(tracks[2], clap_emb=None), follow)[0])
+
     def test_online_audition_skips_genre_and_bpm_mismatches_and_picks_clean_match(self):
         """在线续歌必须先下载并做 Tier 1 声学安检：跳过曲风/BPM 不搭的候选，选中合格曲目。"""
         with tempfile.TemporaryDirectory() as td:
@@ -433,6 +533,563 @@ class TestAutopilotEngine(unittest.TestCase):
             recommend.recommend_online(recommend.RecommendAnchor(title="Anchor - Seed"), limit=6)
         self.assertEqual(set(fetched_collabs), {2, 3})
         self.assertNotIn(99, fetched_collabs)
+
+    def test_local_batch_scans_full_library_without_truncating_seed_valid_track(self):
+        """本地续歌必须全量过三锚点安检，不能先按单锚点 limit=16 截断而裁掉唯一满足种子门禁的曲目。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music = root / "music"
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            try:
+                e_seed = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                # 当前锚点卡在 0.34 种子边界内（angle=48° -> dist=0.331）
+                e_cur = np.array([np.cos(np.deg2rad(48)), np.sin(np.deg2rad(48)), 0.0], dtype=np.float32)
+                # 20 首离当前极近（56° -> g_cur=0.01），但离种子超限（g_seed=0.44 > 0.34）
+                e_far_seed = np.array([np.cos(np.deg2rad(56)), np.sin(np.deg2rad(56)), 0.0], dtype=np.float32)
+                # 1 首离当前稍远（20° -> g_cur=0.12），但离种子很近（g_seed=0.06 <= 0.34）
+                e_valid = np.array([np.cos(np.deg2rad(20)), np.sin(np.deg2rad(20)), 0.0], dtype=np.float32)
+
+                for i in range(20):
+                    p = music / f"TrapArt{i} - CloseButDrift {i}.mp3"
+                    _write_fake_audio(p)
+                p_valid = music / "Uzi - Money Longer.mp3"
+                _write_fake_audio(p_valid)
+                mgr.add_library(music, name="测试库")
+
+                for i in range(20):
+                    p = music / f"TrapArt{i} - CloseButDrift {i}.mp3"
+                    mgr.record_analyzed_track(
+                        p,
+                        SimpleNamespace(
+                            grid=SimpleNamespace(bpm=128.0 + i * 0.05),
+                            genre_label="MelodicTrap",
+                            genre_embedding=e_far_seed,
+                            audio=None, sr=44100,
+                        ),
+                        energy=0.80,
+                    )
+                mgr.record_analyzed_track(
+                    p_valid,
+                    SimpleNamespace(
+                        grid=SimpleNamespace(bpm=134.0),
+                        genre_label="MelodicTrap",
+                        genre_embedding=e_valid,
+                        audio=None, sr=44100,
+                    ),
+                    energy=0.75,
+                )
+
+                eng = AutopilotEngine(mgr)
+                ctx = AutopilotContext(
+                    anchor=recommend.RecommendAnchor(
+                        title="Don Toliver - No Idea", bpm=128.0, genre="MelodicTrap",
+                        vibe_mode="peak", genre_embedding=e_cur,
+                    ),
+                    session_centroid_emb=e_cur,
+                    session_seed_emb=e_seed,
+                )
+                picks = eng.pick_batch(ctx, "local", want=2)
+                self.assertEqual([p.title for p in picks], ["Uzi - Money Longer"])
+            finally:
+                mgr.close()
+
+    def test_pick_rescue_ladders_relax_seed_recycle_history_and_relax_gates(self):
+        """队列见底且严格安检返回空时，必须按 relax_seed → recycle_history → relax_all 分级保底不断音。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music = root / "music"
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            self.addCleanup(ctrl.close)
+
+            e_seed = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            e_cur = np.array([0.661, 0.750, 0.0], dtype=np.float32)
+            # 距当前曲 g_cur≈0.17（正常同曲风非同曲），距开场种子 g_seed=0.43 > 0.34
+            e_peer = np.array([0.570, 0.600, 0.561], dtype=np.float32)
+            e_old = np.array([0.820, 0.450, 0.354], dtype=np.float32)
+            e_recent = np.array([0.820, 0.450, -0.354], dtype=np.float32)
+            e_wild = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+            p_peer = music / "Travis Scott - YOSEMITE.mp3"
+            p_old = music / "Nav - Recap.mp3"
+            p_recent = music / "Recent - Track.mp3"
+            p_wild = music / "Wild - OutOfBpm.mp3"
+            for p in (p_peer, p_old, p_recent, p_wild):
+                _write_fake_audio(p)
+            mgr.add_library(music, name="保底库")
+
+            def _rec(path: Path, bpm: float, emb: np.ndarray, genre: str = "MelodicTrap"):
+                tr = SimpleNamespace(
+                    grid=SimpleNamespace(bpm=bpm), genre_label=genre,
+                    genre_embedding=emb, audio=None, sr=44100,
+                )
+                mgr.record_analyzed_track(path, tr, energy=0.8)
+                return tr
+
+            _rec(p_peer, 127.7, e_peer)
+            tr_old = _rec(p_old, 128.0, e_old)
+            tr_recent = _rec(p_recent, 128.0, e_recent)
+            _rec(p_wild, 96.0, e_wild, genre="R&B-Slow")
+
+            # 1) 第 1 级：严格模式因 g_seed > 0.34 返回空，pick_rescue 放宽种子门禁选中同风格 YOSEMITE
+            ctx_seed = AutopilotContext(
+                anchor=recommend.RecommendAnchor(
+                    title="Don Toliver - No Idea", bpm=128.0, genre="MelodicTrap", genre_embedding=e_cur,
+                ),
+                session_centroid_emb=e_cur,
+                session_seed_emb=e_seed,
+                exclude_titles={"Nav - Recap", "Recent - Track"},
+                exclude_paths={str(p_old.resolve()), str(p_recent.resolve())},
+            )
+            self.assertEqual(ctrl.autopilot.pick_batch(ctx_seed, "local", want=1), [])
+            picks1, tier1 = ctrl.autopilot.pick_rescue(ctx_seed, "local")
+            self.assertEqual(tier1, "relax_seed")
+            self.assertEqual([p.title for p in picks1], ["Travis Scott - YOSEMITE"])
+
+            # 2) 第 2 级：未播曲全耗尽 → 复用冷却窗外的早期历史曲目 Nav - Recap，且 enqueue + register_analyzed 放行
+            old_item = ctrl.queue.add_pending(p_old.resolve())
+            old_item.track = tr_old
+            recent_item = ctrl.queue.add_pending(p_recent.resolve())
+            recent_item.track = tr_recent
+            playing_item = ctrl.queue.add_pending(root / "Don Toliver - No Idea.mp3")
+            playing_item.track = SimpleNamespace(
+                grid=SimpleNamespace(bpm=128.0), genre_label="MelodicTrap",
+                genre_embedding=e_cur, audio=None, sr=44100,
+            )
+            ctrl.queue.playing = playing_item
+            ctrl.queue.history = [old_item, recent_item]
+
+            ctx_dry = replace(
+                ctx_seed,
+                exclude_titles={"Travis Scott - YOSEMITE", "Nav - Recap", "Recent - Track", "Wild - OutOfBpm"},
+                exclude_paths={str(p.resolve()) for p in (p_peer, p_old, p_recent, p_wild)},
+            )
+            with ctrl._lock:
+                recycled_ctx = ctrl._build_autopilot_context_locked(history_cooldown=1)
+            recycled_ctx = replace(
+                recycled_ctx,
+                exclude_titles=recycled_ctx.exclude_titles | {"Travis Scott - YOSEMITE", "Wild - OutOfBpm"},
+                exclude_paths=recycled_ctx.exclude_paths | {str(p_peer.resolve()), str(p_wild.resolve())},
+            )
+            picks2, tier2 = ctrl.autopilot.pick_rescue(ctx_dry, "local", recycled_ctx=recycled_ctx)
+            self.assertEqual(tier2, "recycle_history")
+            self.assertEqual([p.title for p in picks2], ["Nav - Recap"])
+
+            # 验证回收的早期历史曲目不会被 enqueue_paths / register_analyzed 误杀，而冷却窗内的近期曲目仍被拦截
+            self.assertEqual(ctrl.enqueue_paths([p_recent], auto_added=True, history_cooldown=1), [])
+            created = ctrl.enqueue_paths([p_old], auto_added=True, history_cooldown=1)
+            self.assertEqual(len(created), 1)
+            q_item = ctrl._analyze_queue.pop(0)
+            with (
+                patch("autodj.live.queue.populate_genre_features"),
+                patch("autodj.live.queue.choose_clip", return_value=SimpleNamespace(start=0.0, end=60.0, energy=0.8)),
+                patch("autodj.live.queue.live_track_gain", return_value=1.0),
+                patch("autodj.live.queue.live_vocal_balance", return_value=(0.0, 0.0)),
+                patch.object(ctrl.queue, "_refresh_pool_energies"),
+                patch.object(ctrl.queue, "reorder_upcoming"),
+            ):
+                self.assertIsNotNone(ctrl.queue.register_analyzed(q_item, tr_old))
+
+            # 3) 第 3 级：仅剩大跨度 BPM/曲风曲目时仍能极限保底续播，不静音停机
+            ctx_wild_only = AutopilotContext(
+                anchor=recommend.RecommendAnchor(
+                    title="Don Toliver - No Idea", bpm=128.0, genre="MelodicTrap", genre_embedding=e_cur,
+                ),
+                session_centroid_emb=e_cur,
+                session_seed_emb=e_seed,
+                exclude_titles={"Travis Scott - YOSEMITE", "Nav - Recap", "Recent - Track"},
+                exclude_paths={str(p_peer.resolve()), str(p_old.resolve()), str(p_recent.resolve())},
+            )
+            picks3, tier3 = ctrl.autopilot.pick_rescue(ctx_wild_only, "local")
+            self.assertEqual(tier3, "relax_all")
+            self.assertEqual([p.title for p in picks3], ["Wild - OutOfBpm"])
+
+    def test_online_seed_skip_does_not_block_relax_seed_rescue_and_resets_on_new_anchor(self):
+        """仅因种子门禁被跳过的在线曲目在 relax_seed 保底时可被重评；切换锚点后清空旧锚点试音跳过记录。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            try:
+                e_seed = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                e_cur = np.array([0.661, 0.750, 0.0], dtype=np.float32)
+                e_peer = np.array([0.570, 0.600, 0.561], dtype=np.float32)
+                e_other = np.array([0.800, 0.400, 0.447], dtype=np.float32)
+
+                dl_calls: list[str] = []
+
+                def fake_dl(sid: str, name: str, artist: str) -> Path:
+                    dl_calls.append(sid)
+                    p = mgr.downloads_dir / f"{artist} - {name} [{sid}].mp3"
+                    _write_fake_audio(p)
+                    return p
+
+                def fake_idx(path_str: str) -> bool:
+                    p = Path(path_str)
+                    bpm = 128.0 if "YOSEMITE" in p.name else 80.0
+                    mgr.record_analyzed_track(
+                        p,
+                        SimpleNamespace(
+                            grid=SimpleNamespace(bpm=bpm),
+                            genre_label="MelodicTrap",
+                            genre_embedding=e_peer,
+                            audio=None, sr=44100,
+                        ),
+                        energy=0.8,
+                    )
+                    return True
+
+                cands = [
+                    {"id": "701", "name": "YOSEMITE", "artist_text": "Travis Scott", "reason": "合作艺人"},
+                    {"id": "702", "name": "SlowCut", "artist_text": "Other", "reason": "歌单"},
+                ]
+                eng = AutopilotEngine(
+                    mgr,
+                    download_fn=fake_dl,
+                    online_rec_fn=lambda *_a, **_kw: cands,
+                    index_fn=fake_idx,
+                )
+                ctx = AutopilotContext(
+                    anchor=recommend.RecommendAnchor(
+                        title="Don Toliver - No Idea", bpm=128.0, genre="MelodicTrap", genre_embedding=e_cur,
+                    ),
+                    session_centroid_emb=e_cur,
+                    session_seed_emb=e_seed,
+                )
+                # 首次严格在线试音：701 因开场种子拒掉进 _seed_skip_ids，702 因速度拒掉进 _audition_skip_ids
+                self.assertEqual(eng.pick_batch(ctx, "online", want=1), [])
+                self.assertIn("701", eng._seed_skip_ids)
+                self.assertIn("702", eng._audition_skip_ids)
+                # 同一锚点再次严格调用不再重复下载
+                self.assertEqual(eng.pick_batch(ctx, "online", want=1), [])
+                self.assertEqual(len(dl_calls), 2)
+
+                # relax_seed 保底时 701 不被 _seed_skip_ids 锁死，能够顺利救场
+                rescue_picks, tier = eng.pick_rescue(ctx, "online")
+                self.assertEqual(tier, "relax_seed")
+                self.assertEqual(len(rescue_picks), 1)
+                self.assertIn("YOSEMITE", rescue_picks[0].title)
+
+                # 切换到新锚点（80 BPM）时自动清空旧锚点跳过记录，702 可以重新通过安检
+                ctx_new = AutopilotContext(
+                    anchor=recommend.RecommendAnchor(
+                        title="New - Ballad", bpm=80.0, genre="MelodicTrap", genre_embedding=e_other,
+                    ),
+                    session_centroid_emb=e_other,
+                )
+                picks_new = eng.pick_batch(ctx_new, "online", want=1)
+                self.assertEqual(len(picks_new), 1)
+                self.assertIn("SlowCut", picks_new[0].title)
+            finally:
+                mgr.close()
+
+    def test_controller_autofill_rescues_seed_dead_end_and_warns_when_exhausted(self):
+        """队列见底且严格模式撞上开场种子死胡同时，控制器自动触发防断音保底入队；彻底无歌时写入节流告警。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music = root / "music"
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            self.addCleanup(ctrl.close)
+
+            e_seed = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            e_cur = np.array([0.661, 0.750, 0.0], dtype=np.float32)
+            e_peer = np.array([0.570, 0.600, 0.561], dtype=np.float32)
+
+            p_peer = music / "Travis Scott - YOSEMITE.mp3"
+            _write_fake_audio(p_peer)
+            mgr.add_library(music, name="救场库")
+            mgr.record_analyzed_track(
+                p_peer,
+                SimpleNamespace(
+                    grid=SimpleNamespace(bpm=127.7), genre_label="MelodicTrap",
+                    genre_embedding=e_peer, audio=None, sr=44100,
+                ),
+                energy=0.82,
+            )
+
+            playing = ctrl.queue.add_pending(root / "Don Toliver - No Idea.mp3")
+            playing.track = SimpleNamespace(
+                grid=SimpleNamespace(bpm=128.0), genre_label="MelodicTrap",
+                genre_embedding=e_cur, audio=None, sr=44100,
+            )
+            ctrl.queue.playing = playing
+            ctrl.deck_a = SimpleNamespace(track=playing.track)
+            ctrl._session_seed_embs = [e_seed]
+            ctrl.auto_fill_mode = "local"
+            ctrl._last_autofill_ts = 0.0
+
+            ctrl._maybe_autofill()
+            deadline = time.time() + 3.0
+            while ctrl._autofill_in_flight and time.time() < deadline:
+                time.sleep(0.02)
+
+            self.assertEqual([it.title for it in ctrl._analyze_queue], ["Travis Scott - YOSEMITE"])
+            self.assertTrue(any("放宽开场风格限制" in e["msg"] for e in ctrl.events), ctrl.events)
+
+            # 清空所有曲目后再次触发 → 必须写入告警日志，不再静默失败
+            ctrl._analyze_queue.clear()
+            p_peer.unlink()
+            ctrl._last_autofill_ts = 0.0
+            ctrl._maybe_autofill()
+            deadline = time.time() + 3.0
+            while ctrl._autofill_in_flight and time.time() < deadline:
+                time.sleep(0.02)
+
+            warn_msgs = [e["msg"] for e in ctrl.events if e["level"] == "warn"]
+            self.assertTrue(any("暂未找到可接曲目" in m for m in warn_msgs), ctrl.events)
+
+    def test_upgrade_budget_stops_polling_and_prevents_weak_slot_starvation(self):
+        """无更优解的短板曲达到预算后应停止无效轮询，并让位给队列中其余可改进短板曲。"""
+        import math
+        from autodj.clip import Clip
+        from autodj.live.autopilot import AutopilotPick
+        from autodj.live.queue import QueueItem, TrackStatus
+
+        def _emb(deg: float) -> np.ndarray:
+            rad = math.radians(deg)
+            v = np.zeros(16, dtype=np.float32)
+            v[0], v[1] = math.cos(rad), math.sin(rad)
+            return v
+
+        def _mk(name: str, bpm: float, deg: float, timbre: float, energy: float = 0.65):
+            tr = SimpleNamespace(
+                name=name,
+                grid=SimpleNamespace(bpm=bpm, confidence=0.9),
+                loudness=-12.0,
+                timbre=np.full(13, timbre, dtype=np.float32),
+                clip_timbre=np.full(13, timbre, dtype=np.float32),
+                clip_stem_ratio=np.array([0.3, 0.3, 0.4], dtype=np.float32),
+                clip_style=np.zeros(9, dtype=np.float32),
+                genre_embedding=_emb(deg),
+                genre_label="HipHop",
+                vocal_tonal=0.5,
+                audio=None,
+                curves=None,
+                sr=44100,
+            )
+            return tr, Clip(start=0.0, end=90.0, bars=32, energy=energy)
+
+        def _sync_autofill(ctrl: LiveDJController, sim_now: float) -> bool:
+            ran = []
+
+            class _SyncThread:
+                def __init__(self, target, daemon=True, name=""):
+                    self._target = target
+
+                def start(self):
+                    ran.append(True)
+                    self._target()
+
+            with patch("autodj.live.controller.time.time", return_value=sim_now), \
+                 patch("autodj.live.controller.threading.Thread", _SyncThread):
+                ctrl._maybe_autofill()
+            return bool(ran)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            self.addCleanup(ctrl.close)
+            ctrl.auto_fill_mode = "local"
+            ctrl.deck_a = SimpleNamespace(track=None)
+            ctrl.queue._refresh_pool_energies = lambda: None
+
+            anchor_tr, anchor_cl = _mk("Anchor", 90.0, 0.0, 0.0)
+            w0_tr, w0_cl = _mk("W0_Unimprovable", 91.0, 25.0, 2.8)
+            w1_tr, w1_cl = _mk("W1_Improvable", 95.0, 48.0, 0.5)
+            g2_tr, g2_cl = _mk("G2_Good", 91.4, 28.0, 2.8)
+            g3_tr, g3_cl = _mk("G3_Good", 91.6, 30.0, 2.8)
+            rep_tr, rep_cl = _mk("Rep1_Great", 91.2, 27.0, 2.8)
+
+            def _item(fname: str, tr, cl, auto_added: bool = True) -> QueueItem:
+                p = root / fname
+                _write_fake_audio(p)
+                it = QueueItem(
+                    id=fname.split(".")[0], path=p, title=p.stem,
+                    status=TrackStatus.READY, auto_added=auto_added,
+                )
+                it.track, it.clip = tr, cl
+                return it
+
+            ctrl.queue.playing = _item("Anchor.wav", anchor_tr, anchor_cl, auto_added=False)
+            ctrl.queue.upcoming = [
+                _item("W0_Unimprovable.wav", w0_tr, w0_cl),
+                _item("W1_Improvable.wav", w1_tr, w1_cl),
+                _item("G2_Good.wav", g2_tr, g2_cl),
+                _item("G3_Good.wav", g3_tr, g3_cl),
+            ]
+            for it in ctrl.queue.upcoming:
+                ctrl.queue._items[it.id] = it
+
+            rep_path = root / "Rep1_Great.wav"
+            _write_fake_audio(rep_path)
+
+            def _fast_enqueue(paths, *, auto_added=False, replaces_id=None, history_cooldown=None):
+                new_it = _item("Rep1_Great.wav", rep_tr, rep_cl, auto_added=auto_added)
+                pos = next(i for i, u in enumerate(ctrl.queue.upcoming) if u.id == replaces_id)
+                old_it = ctrl.queue.upcoming.pop(pos)
+                ctrl.queue._items.pop(old_it.id, None)
+                ctrl.queue._items[new_it.id] = new_it
+                ctrl.queue.upcoming.insert(pos, new_it)
+                return [{"id": new_it.id, "path": str(rep_path.resolve())}]
+
+            ctrl.enqueue_paths = _fast_enqueue
+
+            polled_anchors: list[str] = []
+
+            def _pick(ctx, mode, want=1):
+                polled_anchors.append(ctx.anchor.title)
+                if ctx.anchor.title == "Anchor":
+                    # W0 无法被更优替代
+                    return [AutopilotPick(path=rep_path, title="Rep1_Great", source="local", reason="same", score=0.25)]
+                # W1 可以被 Rep1_Great 显著优化
+                return [AutopilotPick(path=rep_path, title="Rep1_Great", source="local", reason="great", score=0.04)]
+
+            ctrl.autopilot.pick_batch = _pick
+
+            # 模拟 5 分钟调度，每 1 秒 tick 一次
+            for t in range(100, 400):
+                _sync_autofill(ctrl, float(t))
+
+            # local 模式下 W0 只尝试 1 次即让位给 W1，之后 W1 被替换且整条队列不再空转
+            self.assertEqual(polled_anchors, ["Anchor", "W0_Unimprovable"])
+            self.assertEqual(
+                [it.title for it in ctrl.queue.upcoming],
+                ["W0_Unimprovable", "Rep1_Great", "G2_Good", "G3_Good"],
+            )
+
+            # 切换到 hybrid（在线模式）后允许最多 2 次尝试（因在线搜索具探索性），但同样不会无限轮询
+            polled_anchors.clear()
+            ctrl.auto_fill_mode = "hybrid"
+            ctrl.notify_queue_context_changed()
+            for t in range(500, 800):
+                _sync_autofill(ctrl, float(t))
+            self.assertEqual(polled_anchors, ["Anchor", "Anchor"])
+
+    def test_upgrade_event_driven_wakes_immediately_and_unlocks_budget_on_context_change(self):
+        """切情绪/置顶/点 👎 后应立即唤醒短板重评（不等待 25s 冷却），且新上下文自动解锁旧预算。"""
+        import math
+        from autodj.clip import Clip
+        from autodj.live.autopilot import AutopilotPick
+        from autodj.live.queue import QueueItem, TrackStatus
+
+        def _emb(deg: float) -> np.ndarray:
+            rad = math.radians(deg)
+            v = np.zeros(16, dtype=np.float32)
+            v[0], v[1] = math.cos(rad), math.sin(rad)
+            return v
+
+        def _mk(name: str, bpm: float, deg: float, timbre: float, energy: float):
+            tr = SimpleNamespace(
+                name=name,
+                grid=SimpleNamespace(bpm=bpm, confidence=0.9),
+                loudness=-12.0,
+                timbre=np.full(13, timbre, dtype=np.float32),
+                clip_timbre=np.full(13, timbre, dtype=np.float32),
+                clip_stem_ratio=np.array([0.3, 0.3, 0.4], dtype=np.float32),
+                clip_style=np.zeros(9, dtype=np.float32),
+                genre_embedding=_emb(deg),
+                genre_label="HipHop",
+                vocal_tonal=0.5,
+                audio=None,
+                curves=None,
+                sr=44100,
+            )
+            return tr, Clip(start=0.0, end=90.0, bars=32, energy=energy)
+
+        def _sync_autofill(ctrl: LiveDJController, sim_now: float) -> bool:
+            ran = []
+
+            class _SyncThread:
+                def __init__(self, target, daemon=True, name=""):
+                    self._target = target
+
+                def start(self):
+                    ran.append(True)
+                    self._target()
+
+            with patch("autodj.live.controller.time.time", return_value=sim_now), \
+                 patch("autodj.live.controller.threading.Thread", _SyncThread):
+                ctrl._maybe_autofill()
+            return bool(ran)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+            ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+            ctrl._stop_flag.set()
+            self.addCleanup(ctrl.close)
+            ctrl.auto_fill_mode = "local"
+            ctrl.deck_a = SimpleNamespace(track=None)
+            ctrl.queue._refresh_pool_energies = lambda: None
+
+            anchor_tr, anchor_cl = _mk("Anchor", 90.0, 0.0, 0.0, 0.5)
+            u0_tr, u0_cl = _mk("U0_Chill", 91.5, 25.0, 2.5, 0.1)
+            u1_tr, u1_cl = _mk("U1_Ok", 90.5, 28.0, 0.2, 0.65)
+            u2_tr, u2_cl = _mk("U2_Ok", 91.0, 30.0, 0.2, 0.65)
+            u3_tr, u3_cl = _mk("U3_Ok", 91.5, 32.0, 0.2, 0.65)
+            cand_path = root / "Cand_Peak.wav"
+            _write_fake_audio(cand_path)
+
+            def _item(fname: str, tr, cl, auto_added: bool = True) -> QueueItem:
+                p = root / fname
+                _write_fake_audio(p)
+                it = QueueItem(
+                    id=fname.split(".")[0], path=p, title=p.stem,
+                    status=TrackStatus.READY, auto_added=auto_added,
+                )
+                it.track, it.clip = tr, cl
+                return it
+
+            ctrl.queue.playing = _item("Anchor.wav", anchor_tr, anchor_cl, auto_added=False)
+            ctrl.queue.upcoming = [
+                _item("U0_Chill.wav", u0_tr, u0_cl),
+                _item("U1_Ok.wav", u1_tr, u1_cl),
+                _item("U2_Ok.wav", u2_tr, u2_cl),
+                _item("U3_Ok.wav", u3_tr, u3_cl),
+            ]
+            for it in ctrl.queue.upcoming:
+                ctrl.queue._items[it.id] = it
+
+            # 先在 auto 模式下耗尽 U0_Chill 的换血预算
+            ctrl.autopilot.pick_batch = lambda ctx, mode, want=1: [
+                AutopilotPick(path=cand_path, title="Cand_NotBetter", source="local", reason="same", score=0.50)
+            ]
+            self.assertTrue(_sync_autofill(ctrl, 100.0))
+            ctrl._last_autofill_empty_ts = 100.0
+
+            # 2 秒后用户切换到 peak 模式：即使刚过 2 秒且曾有 empty 退避，也必须立刻唤醒并解锁预算
+            enqueued = []
+            ctrl.enqueue_paths = lambda paths, **kw: (enqueued.append((paths, kw)), [{"id": "new", "path": str(paths[0])}])[1]
+            ctrl.autopilot.pick_batch = lambda ctx, mode, want=1: [
+                AutopilotPick(path=cand_path, title="Cand_Peak", source="local", reason="peak", score=0.04)
+            ]
+            ctrl.set_vibe_mode("peak")
+            self.assertTrue(_sync_autofill(ctrl, 102.0))
+            self.assertEqual(len(enqueued), 1)
+
+            # 置顶另一首歌改变弱项前驱后应立即唤醒（不必等 25s 冷却）
+            ctrl._last_autofill_ts = 200.0
+            ctrl._last_upgrade_ts = 200.0
+            # 把当前倒数第二首（U0_Chill 的前驱）置顶到队首，改变 U0_Chill 的前驱锚点
+            u0_idx = next(i for i, u in enumerate(ctrl.queue.upcoming) if u.title == "U0_Chill")
+            prev_before_pin = ctrl.queue.upcoming[u0_idx - 1]
+            self.assertTrue(ctrl.pin_next_item(prev_before_pin.id))
+            self.assertTrue(_sync_autofill(ctrl, 202.0))
+
+            # 点 👎 避开后立即重置冷却并递增上下文代数，同时自动重排待播队列
+            ctrl._last_autofill_ts = 300.0
+            ctrl._last_upgrade_ts = 300.0
+            old_epoch = ctrl._upgrade_context_epoch
+            fake_fb = root / "feedback.json"
+            with patch("autodj.live.controller.FEEDBACK", fake_fb):
+                ctrl.record_feedback("Anchor", "U1_Ok", liked=False)
+            self.assertEqual(ctrl._upgrade_context_epoch, old_epoch + 1)
+            self.assertEqual(ctrl._last_upgrade_ts, 0.0)
+            self.assertEqual(ctrl._last_autofill_ts, 0.0)
 
 
 if __name__ == "__main__":

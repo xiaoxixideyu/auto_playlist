@@ -428,12 +428,9 @@ main {
 .presets, .search-results, .list-body {
   min-height: 0;
   min-width: 0;
-  overflow: hidden auto;
-  scrollbar-gutter: stable;
+  /* WebKit 自定义滚动条出现时仍会挤动按钮，始终预留同样的宽度。 */
+  overflow: hidden scroll;
   overscroll-behavior: contain;
-}
-@supports not (scrollbar-gutter: stable) {
-  .presets, .search-results, .list-body { overflow-y: scroll; }
 }
 .presets {
   display: grid;
