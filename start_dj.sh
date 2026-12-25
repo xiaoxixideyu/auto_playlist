@@ -7,5 +7,5 @@ if [ ! -x "engine/target/release/autodj-engine" ]; then
   (cd engine && cargo build --release)
 fi
 
-echo "Starting Auto-DJ Live Console at http://127.0.0.1:8765 ..."
+echo "Starting Elision Live Console at http://127.0.0.1:8765 ..."
 exec .venv/bin/python -m autodj.live.server --port 8765 --open

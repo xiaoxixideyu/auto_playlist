@@ -22,11 +22,12 @@ import numpy as np
 from scipy import signal
 
 from autodj import cache
+from autodj.analyze import sentences
 from autodj.analyze.stems import STEM_VERSION, slice_stems
 
 ASR_RAW_VERSION = 1
-ASR_PHRASE_VERSION = 2
-_MEM_CACHE: dict[tuple[str, str], dict] = {}
+ASR_PHRASE_VERSION = 3
+_MEM_CACHE: dict[tuple[str, str, str | int], dict] = {}
 _ASR_LOCK = threading.Lock()
 
 _HALLUCINATION_RE = re.compile(
@@ -52,7 +53,8 @@ def _clean_text(text: str) -> str:
     return " ".join(text.strip().split())
 
 
-def _is_valid_phrase_text(text: str) -> bool:
+def _legacy_timing_text(text: str) -> bool:
+    """仅复现旧音乐规划的时序锚点，不能用此判断中文或句意。"""
     t = _clean_text(text)
     if len(t) < 6 or _HALLUCINATION_RE.match(t):
         return False
@@ -86,8 +88,25 @@ def _vocal_fine_envelope(vocals: np.ndarray, sr: int) -> tuple[np.ndarray, float
 
 def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
                         duration: float) -> dict:
-    """用 5ms 人声分轨包络精修 ASR 语义句段，产出高置信度 starts 与 exits。"""
-    v_db, hop, p95 = _vocal_fine_envelope(vocals, sr)
+    """先合并同一句的相邻转写，再在原录音上精修两端。两路共用一次 5ms 包络。"""
+    envelope = _vocal_fine_envelope(vocals, sr)
+    timing = [s for s in segments if sentences.confident(s)
+              and _legacy_timing_text(s.get("text", ""))]
+    spans = []
+    for i, j, entry, exit_ok in sentences.sentence_spans(segments):
+        spans.append({"start": segments[i]["start"], "end": segments[j]["end"],
+                      "prev_end": segments[i-1]["end"] if i else 0.,
+                      "next_start": segments[j+1]["start"] if j+1 < len(segments) else duration,
+                      "entry": entry, "exit": exit_ok,
+                      "text": " ".join(s["text"].strip() for s in segments[i:j+1])})
+    result = _mark_segments(spans, envelope, duration)
+    # 旧锚点用于确定伴奏和音量。实时主唱在这些参数锁定后单独选句。
+    result["timing"] = _mark_segments(timing, envelope, duration)
+    return result
+
+
+def _mark_segments(segments, envelope, duration):
+    v_db, hop, p95 = envelope
     if len(v_db) < 20 or p95 < -42.0:
         return {"starts": [], "exits": [], "source": "asr_whisper"}
 
@@ -98,22 +117,48 @@ def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
     def _sec_to_f(t: float) -> int:
         return int(np.clip(round(t / hop), 0, n_f - 1))
 
+    quiet = int(np.ceil(.12 / hop))
+
+    def _pause_onset(seg, f_e, onset_f, lead):
+        # 轻读的首音可能早于高能元音几百毫秒。仅在上句结束后有持续
+        # 空隙、随后确实唱起来时补回弱起。每帧约 5 ms。
+        left = max(quiet, _sec_to_f(max(seg["prev_end"], seg["start"] - .5)))
+        right = min(f_e - 50, _sec_to_f(seg["start"] + .25))
+        if onset_f is not None and lead >= .025:
+            # 现有低谷可能在一个轻读音节内部。仅在更早的气口到此处
+            # 连续发声时，才允许提前 40–250 ms 补回这一音节。
+            left = max(left, onset_f - 50)
+            right = min(right, onset_f - 8)
+        for k in range(left, right):
+            if (v_db[k] > quiet_thr and np.max(v_db[k-quiet:k]) <= quiet_thr
+                    and (lead < .025 or np.min(v_db[k:onset_f]) > quiet_thr)
+                    and np.mean(v_db[k:k+24] > quiet_thr) >= .5
+                    and np.count_nonzero(v_db[k:k+50] > hi_thr) >= 6
+                    and np.mean(v_db[k:k+80] > quiet_thr) >= .4):
+                return k, .12
+        return onset_f, lead
+
+    def _pause_release(seg, onset_f, f_e, end_f, tail):
+        # 若现有气口后在同一句内还有 80 ms 发声，找更靠近末词的停顿。
+        stop = min(f_e, _sec_to_f(seg["next_start"]))
+        if tail >= .04 and np.count_nonzero(v_db[end_f:stop] > hi_thr) < 16:
+            return end_f, tail
+        # 长气口的最深点可能离尾字很远。只在下一段转写之前找贴近人声
+        # 的持续静音。提前收声时，静音必须一直延续到转写末尾。
+        left = max(_sec_to_f(seg["end"] - .5), onset_f + 100)
+        limit = _sec_to_f(min(seg["next_start"], seg["end"] + .55))
+        for k in range(left, limit - quiet + 1):
+            if (v_db[k-1] > quiet_thr and v_db[k] <= quiet_thr
+                    and np.max(v_db[k:max(f_e, k+quiet)]) <= quiet_thr
+                    and np.max(v_db[k-40:k]) >= hi_thr):
+                return k, .12
+        return end_f, tail
+
     starts: list[dict] = []
     exits: list[dict] = []
 
     for seg in segments:
-        nsp = float(seg.get("no_speech_prob", 0.0))
-        lp = float(seg.get("avg_logprob", 0.0))
-        # Melodic Trap 的重 Auto-Tune / 混响唱腔在 Whisper 里常报高 no_speech_prob(0.75~0.88)，
-        # 但 avg_logprob 置信度高(>= -0.75)且后续还会经过真实 5ms Demucs 人声波形门槛检验；
-        # 仅拒绝极高 no_speech_prob(>0.92) 或低置信高静音概率的真幻觉。
-        if (nsp > 0.92 or (nsp > 0.70 and lp < -0.75)
-                or lp < -1.15
-                or seg.get("compression_ratio", 1.0) > 2.45):
-            continue
-        text = _clean_text(seg.get("text", ""))
-        if not _is_valid_phrase_text(text):
-            continue
+        text = _clean_text(seg["text"])
         t_start = float(seg["start"])
         t_end = float(seg["end"])
         if t_end - t_start < 0.55 or t_start < 0.05 or t_end > duration - 0.05:
@@ -173,6 +218,9 @@ def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
                         clean += 1
                     lead_sec = float(np.clip(min(clean * hop, onset_f * hop - 0.01), 0.0, 0.12))
 
+        if "prev_end" in seg:
+            onset_f, lead_sec = _pause_onset(seg, f_e, onset_f, lead_sec)
+
         # --- 2. 精修句尾收声 ---
         end_f = None
         tail_sec = 0.0
@@ -194,6 +242,8 @@ def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
                     while end_f + clean < n_f and clean < 32 and v_db[end_f + clean] <= val_e_db + 4.0:
                         clean += 1
                     tail_sec = float(np.clip(clean * hop, 0.0, 0.16))
+            if "next_start" in seg:
+                end_f, tail_sec = _pause_release(seg, onset_f, f_e, end_f, tail_sec)
             if end_f is None:
                 # 兜底用 ASR 终点供 starts 的 end 字段参考（但不作为 exit 收录）
                 end_f = max(onset_f + 100, f_e)
@@ -205,7 +255,7 @@ def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
         if end <= at + 0.5:
             continue
 
-        if lead_sec >= 0.025:
+        if lead_sec >= 0.025 and seg.get("entry", True):
             if not starts or abs(at - starts[-1]["at"]) > 0.30:
                 starts.append({
                     "at": round(float(at), 3),
@@ -215,7 +265,7 @@ def refine_asr_segments(segments: list[dict], vocals: np.ndarray, sr: int,
                     "boundary": "sentence",
                     "source": "asr_whisper",
                 })
-        if tail_sec >= 0.04:
+        if tail_sec >= 0.04 and seg.get("exit", True):
             if not exits or abs(end - exits[-1]["end"]) > 0.30:
                 exits.append({
                     "at": round(float(at), 3),
@@ -279,19 +329,25 @@ def _cached_raw_asr(path, audio: np.ndarray, sr: int, pcm_sha: str,
         return segs
 
 
+@lru_cache(maxsize=1)
+def _phrase_version():
+    from autodj.pipeline import _algo_version
+    return _algo_version(ASR_PHRASE_VERSION, sentences, _legacy_timing_text, _clean_text,
+                         _vocal_fine_envelope, _mark_segments, refine_asr_segments,
+                         transcribe_vocal_stem)
+
+
 def extract_track_asr_phrases(track, *, model_size: str = "base",
                               language: str | None = None) -> dict:
     """带两级磁盘缓存（raw ASR + 波形精修）的单曲语义句界提取。"""
-    from autodj.pipeline import _algo_version
-
     path = getattr(track, "source_path", None)
     audio = getattr(track, "audio", None)
     sr = getattr(track, "sr", None)
     if path is None or audio is None or sr != 44100:
         return {}
-    version = _algo_version(ASR_PHRASE_VERSION, refine_asr_segments, transcribe_vocal_stem)
+    version = _phrase_version()
     salt = f"s{STEM_VERSION}:{model_size}:{language or 'auto'}:{track.pcm_sha256[:16]}"
-    mem_key = (track.pcm_sha256, salt)
+    mem_key = (track.pcm_sha256, salt, version)
     if mem_key in _MEM_CACHE:
         return _MEM_CACHE[mem_key]
     hit = cache.load(path, "asr_phrases", version, salt)
@@ -311,15 +367,13 @@ def extract_track_asr_phrases(track, *, model_size: str = "base",
 def has_cached_asr_phrases(track, *, model_size: str = "base",
                            language: str | None = None) -> bool:
     """毫秒级判断单曲是否已有现成 ASR 句界缓存（或无需跑 Whisper），供实时调度决定是否跳过慢转写。"""
-    from autodj.pipeline import _algo_version
-
     path = getattr(track, "source_path", None)
     sr = getattr(track, "sr", None)
     sha = getattr(track, "pcm_sha256", None)
     if path is None or sr != 44100 or not sha:
         return True
-    version = _algo_version(ASR_PHRASE_VERSION, refine_asr_segments, transcribe_vocal_stem)
+    version = _phrase_version()
     salt = f"s{STEM_VERSION}:{model_size}:{language or 'auto'}:{sha[:16]}"
-    if (sha, salt) in _MEM_CACHE:
+    if (sha, salt, version) in _MEM_CACHE:
         return True
     return cache.load(path, "asr_phrases", version, salt) is not None

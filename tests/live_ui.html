@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Auto-DJ 控件稳定性回归</title>
+<title>Elision 控件稳定性回归</title>
 <!-- 在仓库根目录运行 python -m http.server 8000 --bind 127.0.0.1 后打开 /tests/live_ui.html。
      使用真实页面与样式，隔离网络、播放器和听感反馈。 -->
 <style>body {font: 14px/1.6 monospace} iframe {border: 0} pre {white-space: pre-wrap}</style>
@@ -320,6 +320,13 @@ async function run() {
   get('#tabUpcoming').click();
   app.renderState({...state,upcoming:[],transitions:[]});
   assert(get('#clearQueueBtn').disabled && !get('#upcomingList button') && !get('#historyList button'), '空状态保留了旧操作');
+  const empty = {...state, upcoming:[], deck_b:{...state.deck_b, preview:false}, autopilot_status:'并发试音'};
+  app.renderState(empty);
+  assert(get('#qCount').textContent === '0' && list.textContent.includes('已锁定在 Deck B') && list.textContent.includes('正在挑选'), '已锁定的下一首与正在选歌的状态不清楚');
+  app.renderState({...empty, analyzing_count:3});
+  assert(list.textContent.includes('正在分析 3 首') && !list.textContent.includes('正在挑选'), '队列仍为空时，分析进度没有更新');
+  app.renderState({...empty, deck_b:null, auto_fill_mode:'off'});
+  assert(!list.textContent.includes('Deck B') && list.textContent.includes('拖入或点播'), '关闭自动续歌后仍显示正在补歌');
   app.renderState(populated);
   app.fetch = async () => Response.json({libraries});
   results.push('弹窗、扫描、搜索、入队、续歌、推荐筛选、音量、队列重排和日志滚动检查完毕');

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import subprocess
+import time
 
 import numpy as np
 
@@ -18,6 +20,7 @@ from autodj.analyze.rhythm import beat_shift
 from autodj.analyze.stems import slice_stems
 from autodj.clip import Clip
 from autodj.handoff import entry_gain, restrain_rendered_entry, rhythm_handoff
+from autodj.live.lyrics import phrase_pair, safe_levels
 from autodj.phrases import exit_gain, protect_entry, select_exit, vocal_gain
 from autodj.render import (
     SEG_GAIN_BARS,
@@ -123,8 +126,10 @@ def render_handoff_segment(
     *,
     preserve_accepted: bool = False,
     pre_refined: bool = False,
+    playhead_sec: float | None = None,
 ) -> HandoffChunk:
     """增量渲染单次 A → B 交接（ramp + crossfade + B 主体），逐项保持与 render.py 同一口径。"""
+    began = time.monotonic()
     a, b = a_state.track, b_track
     sr = a.sr
     b_gain_db = float(20.0 * np.log10(max(b_gain, 1e-12)))
@@ -248,14 +253,22 @@ def render_handoff_segment(
     n_delay = int(round(b_delay * sr))
     if n_delay:
         sb = {kk: np.pad(vv, ((n_delay, 0), (0, 0))) for kk, vv in sb.items()}
-    if b_vocal_pickup > 0.0:
-        pickup = slice_stems(b_path, b.audio, sr, b_start - b_vocal_pickup, b_start)["vocals"]
+
+    initial_trim = entry_trim
+
+    def add_pickup(vocals, seconds):
+        pickup = slice_stems(b_path, b.audio, sr, b_start - seconds, b_start)["vocals"]
         n_pickup = min(len(pickup), n_delay)
+        if not n_pickup:
+            return
         offset = -n_pickup / sr
-        sb["vocals"][n_delay - n_pickup:n_delay] = (
+        vocals[n_delay - n_pickup:n_delay] = (
             pickup[-n_pickup:] * gb_lin * _g(b_balance, "vocals")
-            * entry_gain(n_pickup, sr, entry_trim, b_bar, offset=offset)[:, None]
+            * entry_gain(n_pickup, sr, initial_trim, b_bar, offset=offset)[:, None]
         )
+
+    if b_vocal_pickup > 0.0:
+        add_pickup(sb["vocals"], b_vocal_pickup)
     if tech in ("bass_swap", "vocal_handoff", "vocal_over_beat", "vocal_echo_out") and not hybrid_low:
         sb["drums"] = blend.drums_open(sb["drums"], sr, handoff=rhythm_swap)
 
@@ -289,8 +302,10 @@ def render_handoff_segment(
     if tech == "filter_swap":
         a_mix = blend.sweep_filter(a_mix, sr, "highpass", 60.0, 1200.0)
 
+    stretch_start = time.monotonic()
     seg, a_mix = _outgoing(ramp, a_mix * carry_gain, sr, ratio,
                            n_fade + round(echo_tail_sec * sr), frozen=frozen, shift_sec=shift_sec)
+    stretch_cost = time.monotonic() - stretch_start
     if extension:
         diff = exit_gain(exit_gate, int(t_exit * sr) / sr, n_a, sr) - env_a["a_vocal"]
         extra = sa["vocals"][:n_a] * (diff * carry_gain)[:, None]
@@ -333,6 +348,43 @@ def render_handoff_segment(
             )
     region = (a_mix[:n] + b_mix).astype(np.float32)
 
+    # 伴奏、变速和整曲增益到这里才全部确定。只替换人声差值，不能重跑换鼓或入口压低。
+    replace_from_mix_sec = a_state.mix_body_start_sec + i_ramp / sr
+    remaining = (float('inf') if playhead_sec is None else
+                 replace_from_mix_sec - playhead_sec - (time.monotonic() - began))
+    alternative = None
+    if not pre_refined and not a_state.mute_outgoing and remaining > 1.:
+        alternative = phrase_pair(a, b, b_clip, p, a_state.vocal_entry,
+                                  allow_stretch=remaining > 2. + 1.5 * stretch_cost)
+    if alternative:
+        new_b = sb["vocals"].copy()
+        pickup = alternative["b_vocal_pickup_sec"]
+        if pickup > b_vocal_pickup:
+            add_pickup(new_b, pickup)
+        delta = (new_b[:n] * vocal_gain(alternative, n, sr)[:, None]
+                 - sb["vocals"][:n] * env_b["b_vocal"][:n, None])
+        if extra_trim < -0.01:
+            delta *= entry_gain(n, sr, extra_trim, b_bar, offset=-b_delay)[:, None]
+        if alternative.get("vocal_exit") != exit_gate:
+            new_a = exit_gain(alternative["vocal_exit"], int(t_exit * sr) / sr, n_a, sr)
+            extra = sa["vocals"][:n_a] * ((new_a - env_a["a_vocal"]) * carry_gain)[:, None]
+            # 与已有的尾句延长共用时间映射。原速时 _outgoing 直接返回原样本。
+            try:
+                _, voice = _outgoing(np.zeros_like(ramp), extra.astype(np.float32), sr,
+                                     ratio, n_fade, shift_sec=shift_sec)
+                delta += voice[:n]
+            except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+                # 已有可播放版本，额外的人声变速失败时不跳歌。
+                alternative = None
+        changed = (region + delta).astype(np.float32)
+        if alternative and safe_levels(region, changed, sr):
+            region = changed
+            p = alternative
+            gate, exit_gate = p["vocal_entry"], p.get("vocal_exit")
+            b_vocal_start, b_vocal_pickup = p["b_vocal_start_sec"], pickup
+            if exit_gate:
+                a_vocal_end = (exit_gate["phrase_end_sec"] - t_exit) / ratio
+
     # ---- B 侧主体 b_tail ----
     mute_next = bool(gate and gate["evidence"] == "instrumental")
     b_tail = _lift_span(b.audio, b_path, sr, b_source_end, b_clip.end, b_balance)
@@ -364,7 +416,6 @@ def render_handoff_segment(
         b_tail[:carry_len] += echo_carry[:carry_len]
 
     # ---- 全局混音时间轴坐标 ----
-    replace_from_mix_sec = a_state.mix_body_start_sec + i_ramp / sr
     a_at = replace_from_mix_sec + len(seg) / sr
     crossfade_end = a_at + n / sr
     if gate and not mute_next:

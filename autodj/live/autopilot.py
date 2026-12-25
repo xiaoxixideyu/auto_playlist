@@ -777,9 +777,11 @@ class AutopilotEngine:
         ctx: AutopilotContext,
         mode: str,
         *,
+        want: int = 1,
         recycled_ctx: AutopilotContext | None = None,
+        allow_relax_gates: bool = True,
     ) -> tuple[list[AutopilotPick], str]:
-        """待播队列见底且严格安检返回空时的分级防断音保底。
+        """保留速度和近场曲风限制时可批量补歌。只有即将断播时才放宽限制救一首。
 
         返回 `(picks, tier)`：
           - `relax_seed`              : 保留速度与近场曲风门禁，仅将过严的开场种子硬门禁降级为打分引导；
@@ -787,28 +789,29 @@ class AutopilotEngine:
           - `relax_all`               : 放宽速度与曲风硬门禁（仍按最接近的 BPM+曲风择优）；
           - `recycle_history_relaxed` : 复用早期历史并放宽硬门禁，确保开着自动续歌不会静默停机。
         """
-        if mode not in AUTOPILOT_MODES or mode == "off":
+        if mode not in AUTOPILOT_MODES or mode == "off" or want <= 0:
             return [], ""
+        want = min(int(want), 4)
         try:
             if ctx.session_seed_emb is not None:
                 if mode == "online":
-                    picks = self._pick_online_batch(ctx, want=1, allow_existing_local=False, relax_seed=True)
+                    picks = self._pick_online_batch(ctx, want=want, allow_existing_local=False, relax_seed=True)
                     if not picks:
-                        picks = self._pick_local_batch(ctx, want=1, relax_seed=True)
-                elif mode == "hybrid":
-                    picks = self._pick_local_batch(ctx, want=1, relax_seed=True)
-                    if not picks:
-                        picks = self._pick_online_batch(ctx, want=1, allow_existing_local=True, relax_seed=True)
+                        picks = self._pick_local_batch(ctx, want=want, relax_seed=True)
                 else:
-                    picks = self._pick_local_batch(ctx, want=1, relax_seed=True)
+                    picks = self._pick_local_batch(ctx, want=want, relax_seed=True)
+                    if not picks and mode == "hybrid":
+                        picks = self._pick_online_batch(ctx, want=want, allow_existing_local=True, relax_seed=True)
                 if picks:
                     return picks, "relax_seed"
 
             if recycled_ctx is not None:
-                picks = self._pick_local_batch(recycled_ctx, want=1, relax_seed=True)
+                picks = self._pick_local_batch(recycled_ctx, want=want, relax_seed=True)
                 if picks:
                     return picks, "recycle_history"
 
+            if not allow_relax_gates:
+                return [], ""
             picks = self._pick_local_batch(ctx, want=1, relax_seed=True, relax_gates=True)
             if picks:
                 return picks, "relax_all"

@@ -3,97 +3,119 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Auto-DJ · 智能 DJ 台</title>
+<title>Elision · 智能 DJ 台</title>
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0">
-  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 12h3l3-8 5 16 3-8h6"/></symbol>
-  <symbol id="i-fire" viewBox="0 0 24 24"><path d="M12 22a8 8 0 0 1-7-12l2 3c3-4 1-7 5-11 0 6 7 7 7 13a7 7 0 0 1-7 7Z"/><path d="M9 19c0-2 2-3 3-6 1 3 3 4 3 6a3 3 0 0 1-6 0Z"/></symbol>
-  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></symbol>
-  <symbol id="i-sun" viewBox="0 0 24 24"><path d="M2 17h20M6 21h12M6 17a6 6 0 1 1 12 0M12 3v4M4 7l2 2M20 7l-2 2"/></symbol>
-  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-13h-8Z"/></symbol>
-  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
-  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m9 6 2.3 5.7L17 14l-5.7 2.3L9 22l-2.3-5.7L1 14l5.7-2.3ZM18 2v7m-3.5-3.5h7"/></symbol>
-  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
-  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2ZM3 10h18"/></symbol>
-  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 19a5 5 0 0 1-1-10 7 7 0 0 1 13 2 4 4 0 0 1-1 8Z"/></symbol>
-  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-13v7h-7"/></symbol>
-  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
-  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
-  <symbol id="i-thumb" viewBox="0 0 24 24"><path d="M3 10h4v11H3zM7 10l4-5V2h1a3 3 0 0 1 3 3l-1 4h5q3 0 2 4l-1.6 6Q19 21 17 21H7"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 13c2.2-5 4.8-5 7 0s4.8 5 7 0 4.2-5 6 0"/></symbol>
+  <symbol id="i-fire" viewBox="0 0 24 24"><path d="M12 21a6.8 6.8 0 0 1-5.8-10.4l1.6 2.2c2.2-3 1.1-5.8 4.2-9.3 0 5 5.8 6.3 5.8 11.2A6.2 6.2 0 0 1 12 21Z"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.8 13.8A8 8 0 0 1 10.2 4.2a8 8 0 1 0 9.6 9.6Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><path d="M3.5 17.5h17M7 17.5a5 5 0 1 1 10 0M12 4.5v3M5.6 8.2l2 2M18.4 8.2l-2 2"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M3 12h4.5a4.5 4.5 0 0 1 9 0H21"/><path d="m17.5 8.5 3.5 3.5-3.5 3.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m15.6 15.6 4.9 4.9"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m10.5 5 1.8 4.7 4.7 1.8-4.7 1.8-1.8 4.7-1.8-4.7L4 11.5l4.7-1.8Z"/><path d="M18.5 4v4.5M16.25 6.25h4.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5V6.5a1.8 1.8 0 0 1 1.8-1.8h4.5l1.8 2.4h7.1a1.8 1.8 0 0 1 1.8 1.8v8.6a1.8 1.8 0 0 1-1.8 1.8H5.3a1.8 1.8 0 0 1-1.8-1.8Z"/><path d="M3.5 9.8h17"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.2 18.5a4.5 4.5 0 0 1-.8-8.9 6.2 6.2 0 0 1 11.8 1.7 3.6 3.6 0 0 1-.9 7.2Z"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.2 11.4a7.2 7.2 0 1 0-1.8 5.2m1.8-11.4v6.2H13"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5.5M6 11.5l6-6 6 6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M6.5 17.5l11-11"/></symbol>
+  <symbol id="i-thumb" viewBox="0 0 24 24"><path d="M3.5 10.8H7V20H3.5zM7 10.8l3.6-4.8V3.5h.9a2.6 2.6 0 0 1 2.6 2.6l-.8 3.6h4.7q2.5 0 1.7 3.4l-1.4 5.1Q17.6 20 15.9 20H7"/></symbol>
 </svg>
+
 <header>
-  <div class="brand">
-    <div class="status-dot" id="statusDot" title="引擎状态"></div>
-    <div class="brand-text">
-      <h1 aria-label="Auto-DJ 智能 DJ 台">Auto-DJ<span> 智能 DJ 台</span></h1>
-    </div>
-    <span class="chip-status" id="backendBadge" title="音频引擎状态">连接中…</span>
-    <span class="chip-clock" id="clockBadge" title="本场累计播放时长">00:00</span>
-  </div>
-
-  <div class="controls">
-    <div class="vibe-group" role="group" aria-label="情绪排歌模式">
-      <button class="vibe-btn active" data-vibe="auto" onclick="setVibe('auto')">
-        <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg><span>智能波浪</span>
-        <span class="vibe-tip">
-          <strong>智能波浪（默认）</strong>
-          <span>起承转合的自然 Set 能量曲线（0.4 → 1.0 → 0.5），适合长时间连续听歌</span>
-        </span>
-      </button>
-      <button class="vibe-btn" data-vibe="peak" onclick="setVibe('peak')">
-        <svg class="icon" aria-hidden="true"><use href="#i-fire"/></svg><span>炸场</span>
-        <span class="vibe-tip">
-          <strong>炸场 Peak</strong>
-          <span>立刻把最高驱动力、重鼓猛曲顶到队首（0.95 → 0.80），快速拉满派对气氛</span>
-        </span>
-      </button>
-      <button class="vibe-btn" data-vibe="chill" onclick="setVibe('chill')">
-        <svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg><span>氛围</span>
-        <span class="vibe-tip">
-          <strong>氛围 Chill</strong>
-          <span>优先舒缓、高旋律演唱感的曲目（0.42 → 0.58），适合深夜放松与专注</span>
-        </span>
-      </button>
-      <button class="vibe-btn" data-vibe="warmup" onclick="setVibe('warmup')">
-        <svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg><span>热身</span>
-        <span class="vibe-tip">
-          <strong>热身 Warmup</strong>
-          <span>由舒缓到高能线性平滑递进（0.42 → 0.90），适合刚开场慢慢进入状态</span>
-        </span>
-      </button>
+  <div class="header-inner">
+    <div class="brand">
+      <!-- Signature Elision Dual-Arch Horizon Mark (matches AppIcon.icns) -->
+      <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+        <defs>
+          <linearGradient id="elisionLogoGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#F6F4EE"/>
+            <stop offset="44%" stop-color="#F6F4EE"/>
+            <stop offset="56%" stop-color="#3F6BFF"/>
+            <stop offset="100%" stop-color="#2D5BFF"/>
+          </linearGradient>
+        </defs>
+        <rect x="0.75" y="0.75" width="34.5" height="34.5" rx="8.5" fill="#07080C" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
+        <line x1="4.5" y1="18" x2="31.5" y2="18" stroke="rgba(255,255,255,0.20)" stroke-width="0.75"/>
+        <path d="M 7.8 18 A 5.1 5.1 0 0 1 18 18 A 5.1 5.1 0 0 0 28.2 18" fill="none" stroke="url(#elisionLogoGrad)" stroke-width="2.9" stroke-linecap="butt"/>
+        <circle cx="12.9" cy="18" r="1.05" fill="#F6F4EE" opacity="0.78"/>
+        <circle cx="23.1" cy="18" r="1.05" fill="#5A82FF" opacity="0.95"/>
+      </svg>
+      <div class="brand-text">
+        <h1 aria-label="Elision 智能 DJ 台"><span class="wordmark">Elision</span><span class="wordmark-sub">智能 DJ 台</span></h1>
+      </div>
+      <div class="brand-telemetry">
+        <span class="status-dot" id="statusDot" title="引擎状态"></span>
+        <span class="chip-status" id="backendBadge" title="音频引擎状态">连接中…</span>
+        <span class="telemetry-sep" aria-hidden="true">/</span>
+        <span class="chip-clock" id="clockBadge" title="本场累计播放时长">00:00</span>
+      </div>
     </div>
 
-    <div class="transport-group">
-      <button class="btn-play" id="playPauseBtn" onclick="togglePlayPause()" title="播放 / 暂停（空格键）">
-        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
-          <path class="play" d="m6 4 13 8-13 8Z"/><path class="pause" d="M6 5h3v14H6zM15 5h3v14h-3z"/>
-        </svg>
-        <span id="playPauseLabel">播放</span>
-      </button>
-      <button class="btn-mix" id="mixNowBtn" onclick="mixNow()" title="在最近的稳定乐句头立刻丝滑切进下一首">
-        <svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg>立即切歌
-      </button>
-    </div>
+    <div class="controls">
+      <div class="vibe-group" role="group" aria-label="情绪排歌模式">
+        <button class="vibe-btn active" data-vibe="auto" onclick="setVibe('auto')">
+          <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg><span>智能波浪</span>
+          <span class="vibe-tip">
+            <strong>智能波浪 · AUTO</strong>
+            <span>起承转合的自然 Set 能量曲线（0.4 → 1.0 → 0.5），适合长时间连续听歌</span>
+          </span>
+        </button>
+        <button class="vibe-btn" data-vibe="peak" onclick="setVibe('peak')">
+          <svg class="icon" aria-hidden="true"><use href="#i-fire"/></svg><span>炸场</span>
+          <span class="vibe-tip">
+            <strong>炸场 · PEAK</strong>
+            <span>立刻把最高驱动力、重鼓猛曲顶到队首（0.95 → 0.80），快速拉满派对气氛</span>
+          </span>
+        </button>
+        <button class="vibe-btn" data-vibe="chill" onclick="setVibe('chill')">
+          <svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg><span>氛围</span>
+          <span class="vibe-tip">
+            <strong>氛围 · CHILL</strong>
+            <span>优先舒缓、高旋律演唱感的曲目（0.42 → 0.58），适合深夜放松与专注</span>
+          </span>
+        </button>
+        <button class="vibe-btn" data-vibe="warmup" onclick="setVibe('warmup')">
+          <svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg><span>热身</span>
+          <span class="vibe-tip">
+            <strong>热身 · WARMUP</strong>
+            <span>由舒缓到高能线性平滑递进（0.42 → 0.90），适合刚开场慢慢进入状态</span>
+          </span>
+        </button>
+      </div>
 
-    <div class="vol-wrap">
-      <button class="btn-icon" id="muteBtn" onclick="toggleMute()" title="静音 / 恢复音量（M 键）" aria-label="静音" aria-pressed="false">
-        <svg id="volIconSvg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path class="sound-wave-short" d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path class="sound-wave-long" d="M19.07 4.93a10 10 0 0 1 0 14.14"/><line class="sound-mute" x1="23" y1="9" x2="17" y2="15"/><line class="sound-mute" x1="17" y1="9" x2="23" y2="15"/></svg>
-      </button>
-      <input type="range" id="volSlider" aria-label="主音量" min="0" max="1.2" step="0.02" value="1" oninput="setVol(this.value)">
-      <span class="vol-pct" id="volPct">100%</span>
+      <div class="transport-group">
+        <button class="btn-play" id="playPauseBtn" onclick="togglePlayPause()" title="播放 / 暂停（空格键）">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <path class="play" d="m6.5 4.5 12.5 7.5-12.5 7.5Z"/><path class="pause" d="M6.5 5.5h3.2v13H6.5zM14.3 5.5h3.2v13h-3.2z"/>
+          </svg>
+          <span id="playPauseLabel">播放</span>
+        </button>
+        <button class="btn-mix" id="mixNowBtn" onclick="mixNow()" title="在最近的稳定乐句头立刻丝滑切进下一首">
+          <svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg>立即切歌
+        </button>
+      </div>
+
+      <div class="vol-wrap">
+        <button class="btn-icon" id="muteBtn" onclick="toggleMute()" title="静音 / 恢复音量（M 键）" aria-label="静音" aria-pressed="false">
+          <svg id="volIconSvg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path class="sound-wave-short" d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path class="sound-wave-long" d="M19.07 4.93a10 10 0 0 1 0 14.14"/><line class="sound-mute" x1="23" y1="9" x2="17" y2="15"/><line class="sound-mute" x1="17" y1="9" x2="23" y2="15"/></svg>
+        </button>
+        <input type="range" id="volSlider" aria-label="主音量" min="0" max="1.2" step="0.02" value="1" oninput="setVol(this.value)">
+        <span class="vol-pct" id="volPct">100%</span>
+      </div>
     </div>
   </div>
 </header>
 
 <main>
-  <!-- Top Row: Library / Autopilot + Unified Search & Recommendations -->
+  <!-- Upper Architectural Band: Library & Discovery (Zero Floating Card Soup) -->
   <section class="ingest-grid">
     <div class="panel dropzone" id="dropzone">
       <div class="drop-overlay" aria-hidden="true">
-        <div class="drop-overlay-inner">松开鼠标，将音乐加入队列</div>
+        <div class="drop-overlay-inner">松开鼠标，将音乐融入队列</div>
       </div>
       <div class="panel-top">
         <h2 class="panel-title">个人曲库</h2>
@@ -147,8 +169,8 @@
     </div>
   </section>
 
-  <!-- Center Stage: Dual Decks + Mixer Bridge -->
-  <section class="decks">
+  <!-- THE ELISION HORIZON STAGE: Unified Obsidian Acoustic Monolith -->
+  <section class="decks" aria-label="双轨声学混音舞台">
     <div class="deck a" id="deckACard">
       <div class="deck-head">
         <span class="deck-tag" id="deckATag">DECK A · 待命</span>
@@ -160,6 +182,7 @@
       </div>
       <div class="deck-stats">
         <span class="stat-pill"><span class="stat-k">BPM</span><span class="stat-v" id="deckABpm">—</span></span>
+        <span class="stat-sep" aria-hidden="true">·</span>
         <span class="stat-pill energy-pill">
           <span class="stat-k">能量</span>
           <span class="energy-track"><span class="energy-fill a" id="deckAEnergyBar"></span></span>
@@ -174,7 +197,7 @@
     <div class="mixer" id="mixerCard">
       <div class="vu-row">
         <div class="vu-header">
-          <span class="vu-title">MASTER OUTPUT</span>
+          <span class="vu-title">MASTER</span>
           <span class="vu-tp" id="tpTxt">-1.0 dBTP · GR 0.0 dB</span>
         </div>
         <div class="vu-meter">
@@ -194,7 +217,20 @@
           <span class="tr-label" id="trLabel">下一处自动衔接</span>
           <span class="tr-speed" id="trSpeed"></span>
         </div>
-        <div class="countdown" id="trCountdown">--</div>
+        <div class="elision-bridge-row">
+          <div class="countdown" id="trCountdown">--</div>
+          <!-- Live Elision Dual-Arch Horizon Emblem: 1:1 with AppIcon geometry -->
+          <svg class="elision-bridge-glyph" viewBox="0 0 96 36" aria-hidden="true">
+            <path class="bridge-overtone" d="M 11 18 A 20 20 0 0 1 51 18"/>
+            <path class="bridge-overtone" d="M 45 18 A 20 20 0 0 0 85 18"/>
+            <line class="bridge-horizon" x1="2" y1="18" x2="94" y2="18"/>
+            <path class="bridge-arch-a" d="M 18 18 A 15 15 0 0 1 48 18"/>
+            <path class="bridge-arch-b" d="M 48 18 A 15 15 0 0 0 78 18"/>
+            <circle class="bridge-dot-a" cx="33" cy="18" r="1.6"/>
+            <circle class="bridge-dot-b" cx="63" cy="18" r="1.6"/>
+            <circle class="bridge-seam-node" cx="48" cy="18" r="2.4"/>
+          </svg>
+        </div>
         <div class="tr-tech" id="trTech">等待队列就绪</div>
         <div class="lyric" id="trLyric"></div>
       </div>
@@ -211,6 +247,7 @@
       </div>
       <div class="deck-stats">
         <span class="stat-pill"><span class="stat-k">BPM</span><span class="stat-v" id="deckBBpm">—</span></span>
+        <span class="stat-sep" aria-hidden="true">·</span>
         <span class="stat-pill energy-pill">
           <span class="stat-k">能量</span>
           <span class="energy-track"><span class="energy-fill b" id="deckBEnergyBar"></span></span>
@@ -223,7 +260,7 @@
     </div>
   </section>
 
-  <!-- Bottom Row: Spacious 2-Column Layout (Queue/Parked Tabs + Feedback/Activity) -->
+  <!-- Lower Architectural Ledger: Queue / Parked + Feedback / Live Journal -->
   <section class="bottom-grid">
     <div class="card">
       <div class="card-head">

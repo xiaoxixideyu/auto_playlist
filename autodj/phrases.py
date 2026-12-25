@@ -55,7 +55,7 @@ def phrase_catalog_scope(path: Path | None):
         _EXTERNAL.reset(token)
 
 
-def recording(track) -> dict:
+def recording(track, *, contextual=False) -> dict:
     data = _EXTERNAL.get()
     external = data is not None
     if data is None:
@@ -69,7 +69,9 @@ def recording(track) -> dict:
         return row
     if not external and _ASR_AUTO.get() and getattr(track, 'source_path', None) is not None:
         from autodj.analyze.asr_phrases import extract_track_asr_phrases
-        return extract_track_asr_phrases(track)
+        result = extract_track_asr_phrases(track)
+        # 原有时序仍决定伴奏选点。人工目录、外部目录永远原样返回。
+        return result if contextual else result.get('timing', result)
     return {}
 
 
@@ -102,7 +104,7 @@ def complete_exit(row) -> bool:
             and 0 <= row['at'] < row['end'] and .04 <= row['tail'] <= .25)
 
 
-def select_exit(track, plan, previous=None, *, follow_drums=False):
+def select_exit(track, plan, previous=None, *, follow_drums=False, exits=None):
     """以已选好的 B 起句为界，给 A 保留最后一句与至少一拍间隔。
 
     记录源坐标。即使在小节线前已经收句，也只提前撤主唱，原鼓继续走。
@@ -114,7 +116,8 @@ def select_exit(track, plan, previous=None, *, follow_drums=False):
             or plan.get('b_vocal_start_sec') is None
             or (previous and previous.get('evidence') != 'phrase_catalog')):
         return None
-    exits = recording(track).get('exits', [])
+    if exits is None:
+        exits = recording(track).get('exits', [])
     if not exits:
         return None
     bar, rate, x = plan['b_bar'], plan['ratio'], plan['t_exit']
@@ -141,7 +144,8 @@ def exit_gain(gate, source_start, n, sr):
 
 
 def protect_entry(a, b, clip, plan: dict, *, accepted: bool = False,
-                  play_until: float | None = None, onset_after: float = 0.) -> dict:
+                  play_until: float | None = None, onset_after: float = 0.,
+                  starts=None) -> dict:
     """只调整主唱。下一处 ramp 确定以后，用原曲坐标重新检查整句能否放完。"""
     p = dict(plan)
     entry, bar = p['b_start'], p['b_bar']
@@ -171,7 +175,9 @@ def protect_entry(a, b, clip, plan: dict, *, accepted: bool = False,
                        play_until if play_until is not None else clip.end)
     # clip.start 约束伴奏。跨过入口小节线的歌词可以从同一录音提前补回，
     # 但不能放入一段在片段开始前已经结束的歌词，也不能只保留后半句。
-    candidates = (v for v in recording(b).get('starts', [])
+    if starts is None:
+        starts = recording(b).get('starts', [])
+    candidates = (v for v in starts
                   if complete_phrase(v) and lo <= v['at']-v['lead'] <= v['at'] <= hi
                   and v['at'] >= onset_after
                   and (v['at'] >= clip.start or v['end'] > entry)

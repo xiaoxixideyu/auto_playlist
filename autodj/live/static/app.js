@@ -157,66 +157,97 @@ function paintWave(cv, {cssW, cssH, dpr, wave, progress, accent, mixZone}) {
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, cssW, cssH);
 
-  // Subtle center baseline
-  ctx.fillStyle = 'rgba(130, 145, 171, 0.12)';
-  ctx.fillRect(0, cssH * 0.5 - 0.5, cssW, 1);
+  const midY = Math.round(cssH * 0.5) + 0.5;
+
+  // Continuous Acoustic Horizon hairline & architectural beat-phrase ticks
+  ctx.fillStyle = 'rgba(246, 244, 238, 0.11)';
+  ctx.fillRect(0, midY - 0.5, cssW, 1);
+  ctx.fillStyle = 'rgba(246, 244, 238, 0.09)';
+  const tickCount = 16;
+  for (let t = 1; t < tickCount; t++) {
+    const tx = Math.round((t / tickCount) * cssW);
+    const th = t % 4 === 0 ? 4 : 2;
+    ctx.fillRect(tx, midY - th, 1, th * 2);
+  }
 
   if (!wave || !wave.length) {
     ctx.restore();
     return;
   }
 
-  // Mix zone highlight
+  // Elision Handoff Phase Veil (Signature Elision Cobalt)
   if (Array.isArray(mixZone) && mixZone.length === 2 && mixZone[1] > mixZone[0]) {
     const zx0 = mixZone[0] * cssW;
     const zx1 = mixZone[1] * cssW;
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
+    const grad = ctx.createLinearGradient(zx0, 0, zx1, 0);
+    grad.addColorStop(0, 'rgba(69, 110, 255, 0.22)');
+    grad.addColorStop(1, 'rgba(69, 110, 255, 0.04)');
+    ctx.fillStyle = grad;
     ctx.fillRect(zx0, 0, Math.max(2, zx1 - zx0), cssH);
     ctx.save();
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.8)';
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(112, 147, 255, 0.82)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(zx0, 0);
-    ctx.lineTo(zx0, cssH);
+    ctx.moveTo(zx0 + 0.5, 0);
+    ctx.lineTo(zx0 + 0.5, cssH);
     ctx.stroke();
-    ctx.fillStyle = 'rgba(251, 191, 36, 0.88)';
-    ctx.font = '700 9px -apple-system, sans-serif';
-    ctx.fillText('MIX', Math.min(cssW - 24, zx0 + 4), 11);
+    // Tiny precision horizon phase node on the cut line
+    ctx.fillStyle = '#7093FF';
+    ctx.beginPath();
+    ctx.arc(zx0 + 0.5, midY, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(176, 198, 255, 0.92)';
+    ctx.font = '600 8px "SF Mono", ui-monospace, Menlo, monospace';
+    ctx.fillText('ELIDE', Math.min(cssW - 30, zx0 + 5), 10);
     ctx.restore();
   }
 
+  // Sculpted asymmetric harmonic filaments (bright upper crest, calmer mirrored reflection below horizon)
+  const isCobaltDeck = accent === '#4C78FF';
   const n = wave.length;
   const step = cssW / n;
-  const barW = Math.max(1.5, step - 1.1);
-  const rad = Math.min(barW * 0.5, 2);
+  const barW = Math.max(1.1, Math.min(2.1, step - 1.15));
+  const maxAmp = (cssH - 14) * 0.52;
 
   for (let i = 0; i < n; i++) {
-    const h = Math.max(4, wave[i].a * (cssH - 14));
+    const a = wave[i].a;
+    const v = wave[i].v;
+    const upperH = Math.max(1.5, a * maxAmp);
+    const lowerH = Math.max(1.5, a * maxAmp * 0.72);
     const x = i * step;
-    const y = (cssH - h) * 0.5;
-    const played = (progress || 0) > 0 && (i / n) <= progress;
+    const frac = i / n;
+    const played = (progress || 0) > 0 && frac <= progress;
+    const inMix = Array.isArray(mixZone) && mixZone.length === 2 && frac >= mixZone[0] && frac <= mixZone[1];
+
     if (played) {
-      ctx.fillStyle = accent;
+      ctx.fillStyle = inMix ? '#7093FF' : accent;
+      ctx.globalAlpha = 0.95;
+      ctx.fillRect(x, midY - upperH, barW, upperH);
+      ctx.globalAlpha = 0.42;
+      ctx.fillRect(x, midY + 1, barW, lowerH);
     } else {
-      ctx.fillStyle = wave[i].v > 0.45 ? '#64748b' : '#2a364e';
+      ctx.fillStyle = inMix
+        ? '#4D6CD9'
+        : isCobaltDeck
+          ? (v > 0.45 ? '#556896' : '#2C344A')
+          : (v > 0.45 ? '#6B7184' : '#323644');
+      ctx.globalAlpha = inMix ? 0.78 : 0.9;
+      ctx.fillRect(x, midY - upperH, barW, upperH);
+      ctx.globalAlpha = inMix ? 0.34 : 0.45;
+      ctx.fillRect(x, midY + 1, barW, lowerH);
     }
-    ctx.beginPath();
-    if (ctx.roundRect) {
-      ctx.roundRect(x, y, barW, h, rad);
-    } else {
-      ctx.rect(x, y, barW, h);
-    }
-    ctx.fill();
   }
+  ctx.globalAlpha = 1;
 
   if (progress > 0 && progress <= 1) {
     const px = progress * cssW;
     ctx.save();
-    ctx.shadowColor = '#ffffff';
-    ctx.shadowBlur = 6;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(px - 1, 0, 2, cssH);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(px - 0.6, 2, 1.2, cssH - 4);
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(px, midY, 2.6, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
   ctx.restore();
@@ -977,7 +1008,17 @@ function queueRow(item, parked) {
   return row;
 }
 
-function renderQueue(items, parked) {
+function emptyQueueHint(s) {
+  const locked = s.deck_b && !s.deck_b.preview;
+  const next = locked ? (s.deck_b.mixing ? 'Deck B 正在混入。' : '下一首已锁定在 Deck B。') : '';
+  if (s.analyzing_count > 0) return next + `正在分析 ${s.analyzing_count} 首歌曲…`;
+  if (s.deck_a && _autoFillMode !== 'off') {
+    return next + (s.autopilot_status ? '正在挑选后续歌曲…' : '自动续歌已开启，等待匹配歌曲。');
+  }
+  return next + '拖入或点播歌曲后，系统会按节奏与情绪排歌';
+}
+
+function renderQueue(items, parked, emptyText) {
   const list = document.getElementById(parked ? 'parkedList' : 'upcomingList');
   const count = document.getElementById(parked ? 'pCount' : 'qCount');
   setTextIfChanged(count, items.length > 999 ? '999+' : items.length);
@@ -987,12 +1028,15 @@ function renderQueue(items, parked) {
     const clear = document.getElementById('clearQueueBtn');
     if (clear.disabled !== !items.length) clear.disabled = !items.length;
   }
-  const key = JSON.stringify(items.map(it => [it.id, it.title, it.bpm, it.energy, it.pinned, it.park_reason]));
+  const key = items.length
+    ? JSON.stringify(items.map(it => [it.id, it.title, it.bpm, it.energy, it.pinned, it.park_reason]))
+    : emptyText;
   if (key === (parked ? _lastParkedKey : _lastUpcomingKey) || list.querySelector('button:active')) return;
   if (parked) _lastParkedKey = key;
   else _lastUpcomingKey = key;
   if (!items.length) {
-    list.innerHTML = parked ? '<div class="empty">暂无待定曲目</div>' : '<div class="empty">拖入或点播歌曲后，系统会按节奏与情绪排歌</div>';
+    if (!list.querySelector('.empty')) list.innerHTML = '<div class="empty"></div>';
+    setTextIfChanged(list.firstElementChild, emptyText);
     return;
   }
   syncRows(list, items, it => it.id, it => queueRow(it, parked), (row, item, idx) => {
@@ -1124,11 +1168,11 @@ function renderState(s) {
   renderDeck('B', b, !b ? '待命' : b.mixing ? '正在混入' : b.preview ? '候选曲目' : '已锁定接管');
   renderTransition(s.upcoming_transition, b);
   syncResultState(s);
-  renderQueue(s.upcoming || [], false);
-  renderQueue(s.parked || [], true);
+  renderQueue(s.upcoming || [], false, emptyQueueHint(s));
+  renderQueue(s.parked || [], true, '暂无待定曲目');
   renderHistory(s);
-  drawWave('waveA', a?.waveform ?? [], a?.progress || 0, '#38bdf8', a?.mix_zone);
-  drawWave('waveB', b?.waveform ?? [], b?.progress || 0, '#f59e0b');
+  drawWave('waveA', a?.waveform ?? [], a?.progress || 0, '#F6F4EE', a?.mix_zone);
+  drawWave('waveB', b?.waveform ?? [], b?.progress || 0, '#4C78FF');
 }
 
 // Keyboard shortcuts: Space = Play/Pause, M = Mute, Escape = Close Modal

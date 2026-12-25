@@ -23,6 +23,7 @@ out/audition/*
 engine/target/
 desktop/target/
 Auto-DJ.app/
+Elision.app/
 
 # 路线 B 专业人类 DJ Mix 本地训练音频（很大，不进版本库，仅保留 README）
 data/pro_dj_mixes/*

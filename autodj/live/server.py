@@ -99,7 +99,7 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
         yield
         ctrl.close()
 
-    app = FastAPI(title="Auto-DJ Live Console", lifespan=lifespan)
+    app = FastAPI(title="Elision Live Console", lifespan=lifespan)
     app.state.controller = ctrl
 
     @app.middleware("http")
@@ -123,7 +123,7 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
     def index():
         idx = STATIC_DIR / "index.html"
         if not idx.exists():
-            return HTMLResponse("<h1>Auto-DJ Live Console</h1>")
+            return HTMLResponse("<h1>Elision Live Console</h1>")
         html = idx.read_text(encoding="utf-8")
         # 注入静态资源内容指纹，彻底杜绝 WKWebView / 浏览器缓存旧版 CSS/JS 导致页面错乱
         html = html.replace("/static/style.css", f"/static/style.css?v={_asset_version('style.css')}")
@@ -471,7 +471,7 @@ def _start_stdin_eof_watchdog(ctrl: LiveDJController) -> None:
 def main(argv: list[str] | None = None) -> int:
     import webbrowser
 
-    ap = argparse.ArgumentParser(description="Auto-DJ 实时智能 DJ 台服务")
+    ap = argparse.ArgumentParser(description="Elision 实时智能 DJ 台服务")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--open", action="store_true", help="启动后自动在默认浏览器打开 DJ 台界面")

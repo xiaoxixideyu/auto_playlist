@@ -1,4 +1,4 @@
-//! Auto-DJ 原生 macOS 桌面应用（tao + wry，即 Tauri 2 官方原生窗口与 WKWebView 内核）。
+//! Elision 原生 macOS 桌面应用（tao + wry，即 Tauri 2 官方原生窗口与 WKWebView 内核）。
 //!
 //! 职责：
 //!   1. 自动定位仓库根目录，拉起 Python AI 编排服务（其内部驱动 Rust CoreAudio 声卡引擎）；
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
-use tao::window::WindowBuilder;
+use tao::window::{Theme, WindowBuilder};
 use wry::{DragDropEvent, WebViewBuilder};
 
 fn find_project_root() -> PathBuf {
@@ -114,7 +114,7 @@ fn spawn_backend(root: &Path, port: u16) -> Result<BackendGuard, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("启动 Auto-DJ 后台服务失败: {e}"))?;
+        .map_err(|e| format!("启动 Elision 后台服务失败: {e}"))?;
     let stdin = child.stdin.take();
     Ok(BackendGuard {
         child: Some(child),
@@ -136,7 +136,8 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
-        .with_title("Auto-DJ · 智能 DJ 台")
+        .with_title("Elision · 智能 DJ 台")
+        .with_theme(Some(Theme::Dark))
         .with_inner_size(LogicalSize::new(1320.0, 860.0))
         .with_min_inner_size(LogicalSize::new(920.0, 640.0))
         .build(&event_loop)
@@ -145,6 +146,7 @@ fn main() {
     let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
     let webview = WebViewBuilder::new()
         .with_url(&url)
+        .with_background_color((26, 28, 34, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_drag_drop_handler(move |event| match event {
             DragDropEvent::Drop { paths, .. } => {

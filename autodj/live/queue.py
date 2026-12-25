@@ -144,14 +144,15 @@ class LiveQueue:
         pool.extend(it for it in self.upcoming if it.track is not None)
         return pool
 
+    def recent_history(self, limit: int | None) -> list[QueueItem]:
+        """标题、路径和录音去重共用同一段历史。None 代表全场，0 代表不排除历史。"""
+        if limit is None:
+            return self.history
+        return self.history[-limit:] if limit > 0 else []
+
     def audio_profiles(self, *, history_limit: int | None = None) -> tuple[recommend.AudioProfile, ...]:
         """快照只引用轻量特征，队列重排或晋升后仍能识别同曲。"""
-        if history_limit is None:
-            hist = self.history
-        elif history_limit <= 0:
-            hist = []
-        else:
-            hist = self.history[-history_limit:]
+        hist = self.recent_history(history_limit)
         return tuple(
             (it.track.grid.bpm, it.track.genre_embedding)
             for it in (*self._active_ready_pool(), *self.parked, *hist)

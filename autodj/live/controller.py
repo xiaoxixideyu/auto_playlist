@@ -32,6 +32,7 @@ from autodj.live.autopilot import (
     AUTOPILOT_MODES,
     AutopilotContext,
     AutopilotEngine,
+    AutopilotPick,
     audition_track,
     compute_centroid_embedding,
 )
@@ -54,6 +55,16 @@ from autodj.render import plan_transition
 
 _UPGRADE_MAX_ATTEMPTS_LOCAL = 1
 _UPGRADE_MAX_ATTEMPTS_ONLINE = 2
+_AUTOFILL_TARGET = 4
+_AUTOFILL_LOW = 2
+_AUTOFILL_HISTORY = 100
+
+_RESCUE_LABELS = {
+    "relax_seed": "🛡️ 自动续歌防断音（放宽开场风格限制）",
+    "recycle_history": "🛡️ 自动续歌防断音（复用早期历史曲目）",
+    "relax_all": "🛡️ 自动续歌保底续播（放宽速度与曲风限制）",
+    "recycle_history_relaxed": "🛡️ 自动续歌保底续播（复用早期历史并放宽限制）",
+}
 
 
 def _history_recycle_cooldown(history_len: int) -> int:
@@ -214,19 +225,16 @@ class LiveDJController:
         *,
         auto_added: bool = False,
         replaces_id: str | None = None,
-        history_cooldown: int | None = None,
+        history_cooldown: int | None = _AUTOFILL_HISTORY,
     ) -> list[dict]:
         """将音频文件送入后台分析队列，自动过滤无效文件及同路径/同名（含不同版本搬运）的重复曲目。"""
         created = []
         skipped_dup = 0
         with self._analyze_cond:
             active = self._active_items_locked()
-            # 异步选曲返回时原先的播放曲目可能已进历史。手动重播仍然允许；防断音回收早期历史时只排除近窗。
+            # 异步选曲返回时原先的播放曲目可能已进历史，沿用选歌时的冷却窗重新去重。
             if auto_added:
-                if history_cooldown is None:
-                    active.extend(self.queue.history)
-                elif history_cooldown > 0:
-                    active.extend(self.queue.history[-history_cooldown:])
+                active.extend(self.queue.recent_history(history_cooldown))
             active_paths = {str(it.path) for it in active}
             active_titles = [it.title for it in active if it.title]
             for idx, p in enumerate(paths):
@@ -244,7 +252,7 @@ class LiveDJController:
                     p,
                     auto_added=auto_added,
                     replaces_id=(replaces_id if idx == 0 else None),
-                    history_cooldown=history_cooldown,
+                    history_cooldown=history_cooldown if auto_added else None,
                 )
                 if p.parent == self._downloads_dir:
                     match = re.search(r"\[(\d+)\]$", p.stem)
@@ -432,7 +440,7 @@ class LiveDJController:
         self,
         *,
         anchor_override: QueueItem | None = None,
-        history_cooldown: int | None = None,
+        history_cooldown: int | None = _AUTOFILL_HISTORY,
     ) -> AutopilotContext:
         """为自动续歌构造双锚点上下文：指定锚点（默认队尾）控 BPM 衔接，最近 5 首均值向量防止曲风漂移。"""
         tail_item = (
@@ -468,13 +476,7 @@ class LiveDJController:
         seed_emb = compute_centroid_embedding(self._session_seed_embs)
         recent_artists = [recommend.parse_artist_title(it.title)[0] for it in recent_chain[-6:]]
 
-        if history_cooldown is None:
-            hist = self.queue.history
-        elif history_cooldown <= 0:
-            hist = []
-        else:
-            hist = self.queue.history[-history_cooldown:]
-        all_items = self._active_items_locked() + hist
+        all_items = self._active_items_locked() + self.queue.recent_history(history_cooldown)
         return AutopilotContext(
             anchor=anchor,
             session_centroid_emb=centroid,
@@ -576,17 +578,61 @@ class LiveDJController:
                 exhausted.add(it.id)
         return exhausted
 
+    def _autofill_depth_locked(self) -> int:
+        # Deck B 已经锁定，不占待播名额。分析刚完成的曲目不能在两个区里算两次。
+        return len(self.queue.upcoming) + len(self._analysis_items_locked())
+
+    def _enqueue_autofill(
+        self, picks: list[AutopilotPick], mode: str, *, tier: str = "", history_cooldown: int = _AUTOFILL_HISTORY,
+    ) -> int:
+        if not picks:
+            return 0
+        with self._lock:
+            # 试音期间可能有手动点歌、模式切换或 Deck B 锁定，按提交时的实际缺口补。
+            depth = self._autofill_depth_locked()
+            if self.auto_fill_mode != mode or depth >= _AUTOFILL_TARGET:
+                return 0
+            # 紧急续播期间如果已有新的接班曲，就不再缩短冷却窗或放宽速度与曲风限制。
+            if tier in ("recycle_history", "relax_all", "recycle_history_relaxed") and (depth or self.queue.cued):
+                return 0
+            added = self.enqueue_paths(
+                [p.path for p in picks[:_AUTOFILL_TARGET - depth]],
+                auto_added=True, history_cooldown=history_cooldown,
+            )
+        added_paths = {it["path"] for it in added}
+        for p in picks:
+            if str(p.path.resolve()) in added_paths:
+                tag = _RESCUE_LABELS.get(tier, "🌐 在线优选" if p.source == "online" else "⚡ 自动续歌")
+                self._log(f"{tag}：{p.title}（{p.reason}）")
+        return len(added)
+
+    def _rescue_autofill(self, ctx: AutopilotContext, mode: str, *, want: int, local_only: bool) -> int:
+        """优先只放宽开场风格。常规来源都落空且没有接班曲时才启用原有的紧急保底。"""
+        recycled_ctx = None
+        cooldown = _AUTOFILL_HISTORY
+        with self._lock:
+            # 在线试音可能跨过一次交接，重新确认 Deck B 和待播，而非沿用选歌前的状态。
+            depth = self._autofill_depth_locked()
+            if self.auto_fill_mode != mode or depth >= _AUTOFILL_TARGET:
+                return 0
+            urgent = not local_only and self.queue.cued is None and depth == 0
+            if urgent and self.queue.history:
+                cooldown = _history_recycle_cooldown(len(self.queue.history))
+                recycled_ctx = self._build_autopilot_context_locked(history_cooldown=cooldown)
+        extra, tier = self.autopilot.pick_rescue(
+            ctx, "local" if local_only else mode, want=want,
+            recycled_ctx=recycled_ctx, allow_relax_gates=urgent,
+        )
+        if not tier.startswith("recycle_history"):
+            cooldown = _AUTOFILL_HISTORY
+        return self._enqueue_autofill(extra, mode, tier=tier, history_cooldown=cooldown)
+
     def _maybe_autofill(self) -> None:
-        """持续智能优化待播池（4 首高水位 + 短板优胜劣汰换血）：
-          1. 水位不足 4 首：Deck B 未锁定时急补最优 1 首，之后按 2 首/批并发试音择优补齐；
-          2. 满 4 首后持续质量巡检：若池内存在衔接代价明显偏高的自动续歌短板（如切换情绪模式后），
-             静默并发淘新歌，仅当找到明显更优的新曲并在新曲分析就绪后才原子替换掉旧短板。
-        """
+        """不足两首时优先补足本地储备，平时按两首一批混排，满四首后才尝试替换短板。"""
         mode = self.auto_fill_mode
         if mode == "off":
             return
         now = time.time()
-        target_watermark = 4
         with self._lock:
             if (
                 self._autofill_in_flight
@@ -595,18 +641,15 @@ class LiveDJController:
                 or (now - self._last_autofill_ts) < 6.0
             ):
                 return
-            urgent = self.queue.cued is None and len(self.queue.upcoming) == 0
-            if urgent and self._analyzing_active:
+            if not self.queue.cued and not self.queue.upcoming and self._analyzing_active:
                 return
-            if not urgent and (now - self._last_autofill_empty_ts) < 25.0:
+            depth = self._autofill_depth_locked()
+            low = depth < _AUTOFILL_LOW
+            if not low and (now - self._last_autofill_empty_ts) < 25.0:
                 return
-            in_pipeline = len(self.queue.upcoming) + len(self._analyze_queue) + (1 if self._analyzing_active else 0)
-            deficit = target_watermark - in_pipeline
+            deficit = _AUTOFILL_TARGET - depth
 
             upgrade_target: tuple[QueueItem, QueueItem | None, float] | None = None
-            need_rescue = False
-            recycle_cooldown: int | None = None
-            recycled_ctx: AutopilotContext | None = None
             if deficit <= 0:
                 if self._analyzing_active or (now - self._last_upgrade_ts) < 25.0:
                     return
@@ -625,36 +668,25 @@ class LiveDJController:
                     self._upgrade_attempts = {
                         k: v for k, v in self._upgrade_attempts.items() if k[0] in live_ids
                     }
-                self._autofill_in_flight = True
-                self._last_autofill_ts = now
                 self._last_upgrade_ts = now
                 ctx = self._build_autopilot_context_locked(anchor_override=prev_anchor)
                 worst_ok, worst_score, _ = audition_track(
                     self._queue_item_as_indexed(worst_item), ctx, already_queued=True,
                 )
-                want = 1
             else:
-                want = 1 if urgent else min(2, deficit)
-                need_rescue = len(self.queue.upcoming) == 0 and not self._analyzing_active
-                self._autofill_in_flight = True
-                self._last_autofill_ts = now
+                want = deficit if low else min(2, deficit)
                 ctx = self._build_autopilot_context_locked()
-                if need_rescue and self.queue.history:
-                    recycle_cooldown = _history_recycle_cooldown(len(self.queue.history))
-                    recycled_ctx = self._build_autopilot_context_locked(history_cooldown=recycle_cooldown)
-                worst_ok, worst_score = True, 99.0
+            self._autofill_in_flight = True
+            self._last_autofill_ts = now
 
         def _worker() -> None:
             try:
-                picks = self.autopilot.pick_batch(ctx, mode, want=want)
-                valid_picks = [p for p in picks if p.path.is_file()]
-                if self.auto_fill_mode == "off":
-                    return
                 if upgrade_target is not None:
-                    if not valid_picks:
+                    picks = self.autopilot.pick_batch(ctx, mode, want=1)
+                    if not picks or self.auto_fill_mode != mode:
                         return
                     worst_item = upgrade_target[0]
-                    cand = valid_picks[0]
+                    cand = picks[0]
                     # 严格择优门槛：只有新候选显著优于原短板曲（或原短板已不满足新情绪/门禁）才触发换血
                     if worst_ok and cand.score > worst_score - 0.04:
                         return
@@ -665,51 +697,33 @@ class LiveDJController:
                     )
                     return
 
-                rescue_tier = ""
-                if not valid_picks and need_rescue:
-                    rescue_picks, rescue_tier = self.autopilot.pick_rescue(
-                        ctx, mode, recycled_ctx=recycled_ctx,
-                    )
-                    valid_picks = [p for p in rescue_picks if p.path.is_file()]
-                    if self.auto_fill_mode == "off":
+                # 混排的常规批次会等待整轮在线试音。缺歌时先把能接的本地曲交给分析线程，
+                # 下一轮恢复正常混排。若本地一首也没有，仍在本轮尝试在线。
+                sources = ("local", mode) if low and mode == "hybrid" else (mode,)
+                for source in sources:
+                    picks = [p for p in self.autopilot.pick_batch(ctx, source, want=want) if p.path.is_file()]
+                    if self.auto_fill_mode != mode:
+                        return
+                    added = self._enqueue_autofill(picks, mode)
+                    if low and len(picks) < want:
+                        # 严格匹配只找到一部分时，按同一批的排除项补齐，不让两轮拿到同一录音。
+                        added += self._rescue_autofill(
+                            ctx.after_picks(picks), mode, want=want - len(picks),
+                            local_only=bool(picks) or source != mode,
+                        )
+                    if added or self.auto_fill_mode != mode:
                         return
 
-                if not valid_picks:
-                    now_empty = time.time()
-                    should_warn = False
-                    with self._lock:
-                        self._last_autofill_empty_ts = now_empty
-                        if need_rescue and (now_empty - self._last_autofill_empty_log_ts) >= 60.0:
-                            self._last_autofill_empty_log_ts = now_empty
-                            should_warn = True
-                    if should_warn:
+                now_empty = time.time()
+                with self._lock:
+                    self._last_autofill_empty_ts = now_empty
+                    if (not self.queue.cued and not self._autofill_depth_locked()
+                            and now_empty - self._last_autofill_empty_log_ts >= 60.0):
+                        self._last_autofill_empty_log_ts = now_empty
                         self._log(
                             "自动续歌暂未找到可接曲目（曲库已播完或暂无可用音源），可手动点播新歌或添加曲库",
                             level="warn",
                         )
-                    return
-
-                use_cooldown = recycle_cooldown if rescue_tier.startswith("recycle_history") else None
-                added = self.enqueue_paths(
-                    [p.path for p in valid_picks],
-                    auto_added=True,
-                    history_cooldown=use_cooldown,
-                )
-                added_paths = {it["path"] for it in added}
-                rescue_labels = {
-                    "relax_seed": "🛡️ 自动续歌防断音（放宽开场风格限制）",
-                    "recycle_history": "🛡️ 自动续歌防断音（复用早期历史曲目）",
-                    "relax_all": "🛡️ 自动续歌保底续播（放宽速度与曲风限制）",
-                    "recycle_history_relaxed": "🛡️ 自动续歌保底续播（复用早期历史并放宽限制）",
-                }
-                for p in valid_picks:
-                    if str(p.path.resolve()) not in added_paths:
-                        continue
-                    if rescue_tier in rescue_labels:
-                        tag = rescue_labels[rescue_tier]
-                    else:
-                        tag = "🌐 在线优选" if p.source == "online" else "⚡ 自动续歌"
-                    self._log(f"{tag}：{p.title}（{p.reason}）")
             except Exception as exc:
                 self._log(f"自动续歌异常：{exc}", level="warn")
             finally:
@@ -882,6 +896,7 @@ class LiveDJController:
                     rendered = render_handoff_segment(
                         a_state, nxt.track, nxt.path, nxt.clip,
                         nxt.gain, nxt.balance, base_plan,
+                        playhead_sec=float(self.audio.telemetry.get("sample", 0)) / self.sr,
                     )
                     meta: dict[str, Any] | None = None
                     try:
@@ -1005,6 +1020,7 @@ class LiveDJController:
                             cand = render_handoff_segment(
                                 a_state, target.track, target.path, target.clip,
                                 target.gain, target.balance, plan,
+                                playhead_sec=float(self.audio.telemetry.get("sample", 0)) / self.sr,
                             )
                             cur_after = float(self.audio.telemetry.get("sample", 0)) / self.sr
                             if cur_after < cand.replace_from_mix_sec - 0.3:
@@ -1184,8 +1200,10 @@ class LiveDJController:
             }
 
     def _build_recommend_context_locked(self) -> AutopilotContext:
-        # 面板展示以当前歌曲为准，和自动续歌共用全场的排除项。
-        return self._build_autopilot_context_locked(anchor_override=self.queue.playing or self.queue.cued)
+        # 面板推荐仍按全场排除，只有自动续歌滚动复用历史。
+        return self._build_autopilot_context_locked(
+            anchor_override=self.queue.playing or self.queue.cued, history_cooldown=None,
+        )
 
     def play_smart_from_library(
         self,

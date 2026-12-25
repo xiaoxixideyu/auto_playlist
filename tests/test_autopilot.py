@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -29,6 +30,164 @@ from autodj.live.server import LiveDJController, create_app
 def _write_fake_audio(path: Path, size: int = 20_000) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"RIFF" + b"\x00" * max(0, size - 4))
+
+
+class TestAutofillReserve(unittest.TestCase):
+    """用临时曲库逐次驱动真实调度器，不访问在线音源或播放设备。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        mgr = LibraryManager(config_dir=root / "cfg", downloads_dir=root / "dl", discover_dev_dirs=False)
+        self.ctrl = LiveDJController(use_rust_engine=False, library_manager=mgr, start_library_indexer=False)
+        self.addCleanup(self.ctrl.close)
+        self.ctrl._stop_flag.set()
+        self.ctrl.auto_fill_mode = "local"
+        self.ctrl.queue.playing = self.item("Current", 90)
+        self.ctrl.deck_a = SimpleNamespace(track=self.ctrl.queue.playing.track)
+        self.ctrl.autopilot._online_rec_fn = lambda *_a, **_kw: []
+
+    def item(self, name, bpm, emb=None, *, indexed=False):
+        path = self.ctrl.library.downloads_dir / f"Artist - {name}.mp3"
+        track = SimpleNamespace(grid=SimpleNamespace(bpm=bpm), genre_label="HipHop",
+                                genre_embedding=emb, audio=None, sr=44100)
+        if indexed:
+            _write_fake_audio(path)
+            self.ctrl.library.record_analyzed_track(path, track, energy=0.75)
+        item = self.ctrl.queue.add_pending(path)
+        item.track = track
+        return item
+
+    def fill(self):
+        with patch.object(threading.Thread, "start", autospec=True) as start:
+            self.ctrl._maybe_autofill()
+        start.assert_called_once()
+        start.call_args.args[0].run()
+        self.assertFalse(self.ctrl._autofill_in_flight)
+        self.assertFalse(any("自动续歌异常" in e["msg"] for e in self.ctrl.events), self.ctrl.events)
+        return self.ctrl._analyze_queue
+
+    def test_long_session_reuses_only_tracks_outside_last_100_through_analysis(self):
+        ctrl = self.ctrl
+        emb = np.array([1., 0.], dtype=np.float32)
+        old = [self.item(f"Old {i}", 91 + i, emb, indexed=True) for i in range(4)]
+        recent = self.item("Boundary", 90, emb, indexed=True)
+        alternate = self.item("Alternate recording", 90, emb, indexed=True)
+        ctrl.queue.history = old + [recent] + [self.item(f"History {i}", 110) for i in range(99)]
+        ctrl.queue.cued = self.item("Already cued", 90)
+        ctrl.auto_fill_mode = "hybrid"
+        with ctrl._lock:
+            self.assertIn(old[0].title, ctrl._build_recommend_context_locked().exclude_titles)
+        with patch.object(ctrl.autopilot, "_pick_online_batch", return_value=[]) as online:
+            pending = self.fill()
+        online.assert_not_called()
+        self.assertCountEqual([it.title for it in pending], [it.title for it in old])
+        self.assertTrue(all(it.history_cooldown == 100 for it in pending))
+        # 在完整分析阶段复查录音。若又按整场历史去重，刚选出的四首会全部丢失。
+        tracks = {it.path: it.track for it in old}
+        with (patch("autodj.live.queue.populate_genre_features"),
+              patch.object(ctrl.queue, "_refresh_pool_energies"), patch.object(ctrl.queue, "reorder_upcoming")):
+            while pending:
+                it = pending.pop(0)
+                self.assertIsNotNone(ctrl.queue.register_analyzed(
+                    it, tracks[it.path], clip=SimpleNamespace(energy=0.75), gain=1., balance=(0., 0.),
+                ))
+        ctrl.queue.advance_to_cued()
+        ctrl.queue.cue_next()
+        self.assertEqual(len(ctrl.queue.upcoming), 3)
+        # 储备恢复后按混排节奏继续尝试在线候选，刚跨过 100 首边界的录音可以补位。
+        ctrl._last_autofill_ts = 0
+        with patch.object(ctrl.autopilot, "_pick_online_batch", return_value=[]) as online:
+            refill = self.fill()
+        self.assertEqual(len(refill), 1)
+        self.assertIn(refill[0].title, (recent.title, alternate.title))
+        online.assert_called_once()
+
+    def test_one_remaining_fills_partial_strict_batch_without_relaxing_tempo(self):
+        ctrl = self.ctrl
+        seed = np.array([1., 0., 0.], dtype=np.float32)
+        cur = np.array([0.661, 0.750, 0.], dtype=np.float32)
+        peer = np.array([0.570, 0.600, 0.561], dtype=np.float32)
+        ctrl._session_seed_embs = [seed]
+        ctrl.queue.upcoming = [self.item("Remaining", 90, cur)]
+        ctrl._last_autofill_empty_ts = time.time() - 1
+        strict = self.item("Strict", 91, seed, indexed=True)
+        a = self.item("Peer A", 92, peer, indexed=True)
+        b = self.item("Peer B", 93, peer, indexed=True)
+        self.item("Wrong tempo", 120, peer, indexed=True)
+        pending = self.fill()
+        self.assertEqual(pending[0].title, strict.title)
+        self.assertCountEqual([it.title for it in pending], [strict.title, a.title, b.title])
+        self.assertEqual(len(ctrl.queue.upcoming), 1)
+
+    def test_fallback_never_fills_spare_slots_with_incompatible_tracks(self):
+        ctrl = self.ctrl
+        ctrl.queue.cued = self.item("Already cued", 90)
+        for i in range(4):
+            self.item(f"Distant {i}", 120 + i, indexed=True)
+        self.assertEqual(self.fill(), [])
+        ctrl.queue.advance_to_cued()
+        ctrl._last_autofill_ts = 0
+        self.assertEqual(len(self.fill()), 1)
+
+    def test_shorter_history_is_only_available_when_no_next_track_remains(self):
+        ctrl = self.ctrl
+        old = [self.item(f"Repeat {i}", 91 + i, indexed=True) for i in range(4)]
+        recent = self.item("Still cooling", 90, indexed=True)
+        ctrl.queue.history = [self.item(f"History {i}", 90) for i in range(76)] + old
+        ctrl.queue.history += [self.item(f"Recent {i}", 90) for i in range(19)] + [recent]
+        ctrl.queue.cued = self.item("In handoff", 90)
+        self.assertEqual(self.fill(), [])
+        ctrl._last_autofill_ts = 0
+
+        # 在线试音返回时交接刚结束，已锁定的曲目已经变成在播曲目。
+        ctrl.auto_fill_mode = "hybrid"
+
+        def finish_handoff(*args, **kwargs):
+            ctrl.queue.advance_to_cued()
+            return []
+
+        with patch.object(ctrl.autopilot, "_pick_online_batch", side_effect=finish_handoff):
+            pending = self.fill()
+        self.assertCountEqual([it.title for it in pending], [it.title for it in old])
+        self.assertTrue(all(it.history_cooldown == 20 for it in pending))
+
+    def test_manual_requests_during_selection_keep_their_slots(self):
+        ctrl = self.ctrl
+        manual = [self.item(f"Request {i}", 90).path for i in range(3)]
+        for path in manual:
+            _write_fake_audio(path)
+        picks = [AutopilotPick(it.path, it.title, "local", "")
+                 for it in (self.item(f"Reserve {i}", 91 + i, indexed=True) for i in range(4))]
+
+        def choose(*args, **kwargs):
+            ctrl.enqueue_paths(manual)
+            return picks
+
+        with patch.object(ctrl.autopilot, "pick_batch", side_effect=choose):
+            pending = self.fill()
+        self.assertEqual([it.path for it in pending], [*manual, picks[0].path])
+        self.assertEqual([it.auto_added for it in pending], [False, False, False, True])
+
+    def test_hybrid_uses_online_when_no_local_match_and_discards_stale_results(self):
+        ctrl = self.ctrl
+        path = self.item("Newcomer", 90).path
+        _write_fake_audio(path)
+        found = AutopilotPick(path, path.stem, "online", "", bpm=90)
+        ctrl.auto_fill_mode = "hybrid"
+
+        def switch_off(*args, **kwargs):
+            ctrl.auto_fill_mode = "off"
+            return [found]
+
+        with patch.object(ctrl.autopilot, "_pick_online_batch", side_effect=switch_off) as online:
+            self.assertEqual(self.fill(), [])
+        online.assert_called_once()
+        ctrl.auto_fill_mode = "hybrid"
+        ctrl.notify_queue_context_changed()
+        with patch.object(ctrl.autopilot, "_pick_online_batch", return_value=[found]):
+            self.assertEqual([it.path for it in self.fill()], [path])
 
 
 class TestAutopilotEngine(unittest.TestCase):
