@@ -13,6 +13,8 @@ from __future__ import annotations
 import numpy as np
 from scipy import fft, signal
 
+from autodj.io import to_mono
+
 # 各维特征的最小尺度，防止高度同质的歌单在 MAD 接近 0 时放大噪声。
 # [flux, onset_rate, hi_ratio_db, low_pulse, vocal_active, vocal_mod, beat_rel_db]
 MIN_SCALE = np.array([0.025, 0.55, 3.0, 0.15, 0.12, 0.25, 2.5], dtype=float)
@@ -82,7 +84,7 @@ def acoustic_energy_vector(track, clip) -> np.ndarray | None:
         t0 = max(start, min(end - win_sec, start + frac * dur - win_sec * 0.5))
         i0, i1 = int(t0 * sr), int(min(end, t0 + win_sec) * sr)
         seg = audio[i0:i1]
-        mono = seg.mean(axis=1) if seg.ndim == 2 else seg
+        mono = to_mono(seg)
         feat = _window_features(mono, sr)
         if feat is not None:
             samples.append(feat)

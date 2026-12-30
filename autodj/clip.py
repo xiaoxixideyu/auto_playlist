@@ -414,9 +414,6 @@ def _clip_stem_ratio(a: TrackAnalysis, clip: Clip) -> np.ndarray | None:
     return lin / s
 
 
-_TIMBRE_CACHE: dict[tuple, np.ndarray | None] = {}
-
-
 def _populate_clip_features(analyses: list[TrackAnalysis],
                             clips: list[Clip]) -> None:
     """选段之后,回填 `clip_timbre`、`clip_stem_ratio`、`clip_style` 和 `clip_bpm`。
@@ -428,8 +425,8 @@ def _populate_clip_features(analyses: list[TrackAnalysis],
     9 维律动与伴奏风格向量每批只按代表片段计算一次并复用磁盘缓存，避免在
     `plan_clips` 迭代中因片段微调反复读盘或引起排序震荡。
     """
-    from autodj.analyze import extract_transition_features
     from autodj.analyze.genre import populate_genre_features
+    from autodj.clip_cache import clip_timbre
     from autodj.style import MIN_SCALE, sample_windows
 
     populate_genre_features(analyses)
@@ -451,18 +448,10 @@ def _populate_clip_features(analyses: list[TrackAnalysis],
         # 也是 None,transition_cost 自然退到无音色项。
         if a.timbre is None:
             continue
-        tkey = (a.pcm_sha256, round(c.start, 2), round(c.end, 2), a.sr)
-        if tkey in _TIMBRE_CACHE:
-            a.clip_timbre = _TIMBRE_CACHE[tkey]
-        else:
-            try:
-                a.clip_timbre = extract_transition_features(
-                    a.audio, a.sr, c.start, min(c.end, len(a.audio) / a.sr))
-            except Exception:
-                a.clip_timbre = None
-            if len(_TIMBRE_CACHE) > 2048:
-                _TIMBRE_CACHE.clear()
-            _TIMBRE_CACHE[tkey] = a.clip_timbre
+        try:
+            a.clip_timbre = clip_timbre(a, c)
+        except Exception:
+            a.clip_timbre = None
         a.clip_stem_ratio = _clip_stem_ratio(a, c)
         # 片段区间内的实际 BPM(对中途变速的曲子这是关键 —— 排序按片段 BPM,
         # 渲染用 bpm_over(片段),两边不一致会让 Nights 那种换拍歌被排进错的

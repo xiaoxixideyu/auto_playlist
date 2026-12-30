@@ -23,7 +23,7 @@ from scipy import signal
 
 from autodj import cache
 from autodj.analyze import sentences
-from autodj.analyze.stems import STEM_VERSION, slice_stems
+from autodj.analyze.stems import STEM_VERSION, slice_vocals
 
 ASR_RAW_VERSION = 1
 ASR_PHRASE_VERSION = 3
@@ -309,7 +309,7 @@ def transcribe_vocal_stem(vocals: np.ndarray, sr: int, *,
     return out
 
 
-def _cached_raw_asr(path, audio: np.ndarray, sr: int, pcm_sha: str,
+def _cached_raw_asr(path, vocals: np.ndarray, sr: int, pcm_sha: str,
                     model_size: str, language: str | None) -> list[dict]:
     from autodj.pipeline import _algo_version
 
@@ -323,8 +323,7 @@ def _cached_raw_asr(path, audio: np.ndarray, sr: int, pcm_sha: str,
         hit2 = cache.load(path, "asr_raw", version, salt)
         if hit2 is not None:
             return hit2[1]["segments"]
-        stems = slice_stems(path, audio, sr, 0.0, len(audio) / sr)
-        segs = transcribe_vocal_stem(stems["vocals"], sr, model_size=model_size, language=language)
+        segs = transcribe_vocal_stem(vocals, sr, model_size=model_size, language=language)
         cache.save(path, "asr_raw", version, {"_empty": np.zeros(1, dtype=np.int8)}, {"segments": segs}, salt)
         return segs
 
@@ -356,9 +355,10 @@ def extract_track_asr_phrases(track, *, model_size: str = "base",
         _MEM_CACHE[mem_key] = scalars
         return scalars
     dur = len(audio) / sr
-    segs = _cached_raw_asr(path, audio, sr, track.pcm_sha256, model_size, language)
-    stems = slice_stems(path, audio, sr, 0.0, dur)
-    result = refine_asr_segments(segs, stems["vocals"], sr, dur)
+    # 精修一定需要这段人声，原始转写缺失时直接共用同一份样本。
+    vocals = slice_vocals(path, audio, sr, 0.0, dur)
+    segs = _cached_raw_asr(path, vocals, sr, track.pcm_sha256, model_size, language)
+    result = refine_asr_segments(segs, vocals, sr, dur)
     cache.save(path, "asr_phrases", version, {"_empty": np.zeros(1, dtype=np.int8)}, result, salt)
     _MEM_CACHE[mem_key] = result
     return result

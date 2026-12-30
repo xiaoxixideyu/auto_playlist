@@ -125,13 +125,9 @@ def separate(path: Path, audio: np.ndarray, sr: int) -> dict[str, np.ndarray]:
     return out
 
 
-def slice_stems(path: Path, audio: np.ndarray, sr: int,
-                t0: float, t1: float) -> dict[str, np.ndarray]:
-    """只取 [t0, t1) 这一段的分轨。
-
-    过渡窗口只有二三十秒,整首的四轨在内存里是 11 首 × 340MB 的量级 ——
-    渲染一次要同时握住相邻两首,没必要。FLAC 支持按帧定位,直接读那一段。
-    """
+def _read_stored(path: Path, audio: np.ndarray, sr: int, t0: float, t1: float,
+                 names: tuple[str, ...]) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """按帧定位 FLAC，只解码需要的轨，整混切片沿用同一对截整边界。"""
     d = _dir(path)
     i0 = max(0, int(t0 * sr))
     i1 = min(len(audio), int(t1 * sr))
@@ -140,14 +136,28 @@ def slice_stems(path: Path, audio: np.ndarray, sr: int,
     meta = json.loads((d / "meta.json").read_text())
 
     out = {}
-    for name in STORED:
+    for name in names:
         y, _ = sf.read(d / f"{name}.flac", dtype="float32", always_2d=True,
                        start=i0, frames=i1 - i0)
-        out[name] = y * float(meta["peak"][name])
+        y *= float(meta["peak"][name])
+        out[name] = y
     seg = audio[i0:i1]
     n = min(len(seg), *(len(v) for v in out.values()))
-    out = {k: v[:n] for k, v in out.items()}
-    out["other"] = (seg[:n] - out["vocals"] - out["bass"] - out["drums"]).astype(np.float32)
+    return seg[:n], {k: v[:n] for k, v in out.items()}
+
+
+def slice_vocals(path: Path, audio: np.ndarray, sr: int,
+                 t0: float, t1: float) -> np.ndarray:
+    """整段配平和转写只需要人声，不解码鼓和贝斯，也不重建伴奏。"""
+    _, stems = _read_stored(path, audio, sr, t0, t1, ('vocals',))
+    return stems['vocals']
+
+
+def slice_stems(path: Path, audio: np.ndarray, sr: int,
+                t0: float, t1: float) -> dict[str, np.ndarray]:
+    """分轨过渡需要 [t0, t1) 的全部四轨，other 仍由原混逐样本相减得到。"""
+    seg, out = _read_stored(path, audio, sr, t0, t1, STORED)
+    out["other"] = (seg - out["vocals"] - out["bass"] - out["drums"]).astype(np.float32, copy=False)
     return out
 
 

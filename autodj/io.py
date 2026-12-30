@@ -150,6 +150,17 @@ def _to_stereo(data: np.ndarray) -> np.ndarray:
     return data[:, :2]
 
 
+def to_mono(audio: np.ndarray) -> np.ndarray:
+    """按帧平均。双声道浮点 PCM 直接相加再减半，省去逐行通用归约。"""
+    if audio.ndim == 1:
+        return audio
+    if audio.shape[1] == 2 and audio.dtype in (np.float32, np.float64):
+        mono = audio[:, 0] + audio[:, 1]
+        mono *= 0.5
+        return mono
+    return audio.mean(axis=1)
+
+
 def _pcm16(audio: np.ndarray) -> np.ndarray:
     """沿用 WAV 的向下取整。直接给 FLAC 浮点数会对同一采样四舍五入。"""
     samples = np.asarray(audio) * 32768.

@@ -719,9 +719,9 @@ class LibraryManager:
                     tier = 2
                     import librosa
                     from scipy import signal as sp_signal
-                    from autodj.analyze.stems import slice_stems
+                    from autodj.analyze.stems import slice_vocals
                     t0 = max(0.0, dur * 0.45 - 4.0)
-                    voc = slice_stems(p, audio, io.SAMPLE_RATE, t0, min(dur, t0 + 8.0))["vocals"].mean(axis=1).astype(np.float32)
+                    voc = slice_vocals(p, audio, io.SAMPLE_RATE, t0, min(dur, t0 + 8.0)).mean(axis=1)
                     if float(np.sqrt(np.mean(voc * voc))) > 1e-5:
                         v11 = sp_signal.resample_poly(voc, 1, 4).astype(np.float32)
                         h_part, p_part = librosa.effects.hpss(v11)

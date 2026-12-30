@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from autodj.io import to_mono
+
 
 def rhythm_break_cost(curves, at, bar, fade_sec, gain_db):
     """前面有稳定拍点，A 却在交接窗内进入持续空拍。短停顿和本来就轻的段落放行。
@@ -309,7 +311,7 @@ def _backing_db_curve(track) -> tuple[np.ndarray, np.ndarray] | None:
     if key is not None and key in _BED_CACHE:
         return _BED_CACHE[key]
     step = max(1, int(0.05 * sr))
-    mono = audio.mean(axis=1) if audio.ndim == 2 else audio
+    mono = to_mono(audio)
     nf = min(len(mono) // step, len(curves.frame_vocal))
     if nf < 16:
         return None
@@ -460,6 +462,13 @@ def cadence_drop_detected(a, b, plan: dict) -> bool:
 def entry_gain(n: int, sr: int, trim_db: float, bar: float,
                offset: float = 0.0) -> np.ndarray:
     """B 源时间轴上的入口增益,跨 crossfade/b_tail 连续,8 小节后归回 0dB。"""
-    u = np.clip((offset + np.arange(n) / sr) / max(8.0 * bar, 1e-3), 0.0, 1.0)
+    gain = np.ones(n, dtype=np.float32)
+    if trim_db == 0.0:
+        return gain
+    duration = max(8.0 * bar, 1e-3)
+    # 归回 0 dB 后恒为 1。边界多算一帧，沿用原来按源时间截断的浮点运算。
+    stop = min(n, max(0, int(np.ceil((duration - offset) * sr)) + 1))
+    u = np.clip((offset + np.arange(stop) / sr) / duration, 0.0, 1.0)
     smooth = u * u * (3.0 - 2.0 * u)
-    return (10.0 ** ((trim_db * (1.0 - smooth)) / 20.0)).astype(np.float32)
+    gain[:stop] = 10.0 ** ((trim_db * (1.0 - smooth)) / 20.0)
+    return gain

@@ -86,7 +86,7 @@ def _waveform_peaks(track, clip, bins: int = 160) -> list[dict]:
     seg = audio[i0:i1]
     if len(seg) < bins:
         return []
-    mono = seg.mean(axis=1)
+    mono = io.to_mono(seg)
     edges = np.linspace(0, len(mono), bins + 1, dtype=int)
     peaks = [float(np.sqrt(np.mean(mono[a:b] ** 2))) for a, b in zip(edges[:-1], edges[1:])]
     mx = max(max(peaks), 1e-6)

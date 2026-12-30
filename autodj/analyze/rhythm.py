@@ -3,6 +3,8 @@
 import numpy as np
 from scipy.ndimage import uniform_filter1d
 
+from autodj.io import to_mono
+
 
 def rhythm_levels(stems: dict[str, np.ndarray], sr: int, bars: np.ndarray,
                   drums_db: np.ndarray, bass_db: np.ndarray) -> np.ndarray:
@@ -94,7 +96,7 @@ def local_beat_alignment(audio: np.ndarray, sr: int, bars: np.ndarray,
     seg = audio[i0:i1]
     if len(seg) < sr:
         return None
-    mono = seg.mean(axis=1).astype(np.float32) if seg.ndim == 2 else seg.astype(np.float32)
+    mono = to_mono(seg).astype(np.float32, copy=False)
     if float(np.sqrt(np.mean(mono * mono))) < 1e-5:
         return None
     # 10ms 步进、23ms 窗的高频/宽带半波整流谱通量，速度极快（<1.5ms/窗）

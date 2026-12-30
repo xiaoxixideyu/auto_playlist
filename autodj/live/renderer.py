@@ -230,9 +230,8 @@ def render_handoff_segment(
     if a_state.mute_outgoing:
         sa["vocals"].fill(0.0)
     sb = slice_stems(b_path, b.audio, sr, b_start, b_source_end)
-    sb = {kk: vv * gb_lin * _g(b_balance, kk)
-              * entry_gain(len(vv), sr, entry_trim, b_bar)[:, None]
-          for kk, vv in sb.items()}
+    opening = entry_gain(len(sb['vocals']), sr, entry_trim, b_bar)[:, None]
+    sb = {kk: vv * gb_lin * _g(b_balance, kk) * opening for kk, vv in sb.items()}
     if body < fade:
         rhythm_swap = blend.late_beat_center(sb, sr, p, rhythm_swap)
 

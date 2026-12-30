@@ -18,11 +18,12 @@ import pyloudnorm
 import pyrubberband
 
 from autodj import blend, dynamics, tempo
-from autodj.analyze.stems import slice_stems
+from autodj.analyze.stems import slice_stems, slice_vocals
 from autodj.analyze.harmony import local_compatibility
 from autodj.analyze.rhythm import beat_shift, local_beat_alignment
 from autodj.arrangement import arrange_passages
 from autodj.clip import Clip, first_hot_end
+from autodj.clip_cache import clip_levels
 from autodj.handoff import (backing_dropout_cost, double_drop_cost, entry_gain, phrase_entry,
                            plan_vocal_space, restrain_rendered_entry, rhythm_break_cost,
                            rhythm_handoff, short_peak_level, vocal_events, vocal_pickup,
@@ -176,13 +177,11 @@ def _clip_lufs(a: TrackAnalysis, c: "Clip", meter) -> float:
         return a.loudness
     i0 = max(0, int(c.start * a.sr))
     i1 = min(len(a.audio), int(c.end * a.sr))
-    seg = a.audio[i0:i1]
-    if len(seg) < a.sr:
+    if i1 - i0 < a.sr:
         return a.loudness
     if a.levels is not None and (a.levels.start, a.levels.end) == (c.start, c.end):
         return a.levels.lufs
-    v = float(meter.integrated_loudness(seg))
-    a.levels = dynamics.ClipLevels.measured(seg, a.sr, c.start, c.end, meter, v)
+    v, a.levels = clip_levels(a, c, i0, i1, meter)
     return v if np.isfinite(v) else a.loudness
 
 
@@ -333,9 +332,9 @@ def _lift_span(audio: np.ndarray, path: Path | None, sr: int, t0: float, t1: flo
     if (abs(gv) < 0.05 and abs(gi) < 0.05) or path is None or not len(seg):
         return seg
     lv, li = 10.0 ** (gv / 20.0), 10.0 ** (gi / 20.0)
-    voc = slice_stems(path, audio, sr, t0, t1)["vocals"]
+    voc = slice_vocals(path, audio, sr, t0, t1)
     n = min(len(seg), len(voc))
-    return (seg[:n] * li + voc[:n] * (lv - li)).astype(np.float32)
+    return (seg[:n] * li + voc[:n] * (lv - li)).astype(np.float32, copy=False)
 
 
 def equal_power_fade(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1182,6 +1181,18 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
     visited: set[tuple[int, int]] = set()
     allow_phrase_drop = True
     bars_locked = False
+    # 同一曲对迭代 bars/fade 时，很多候选仍是同一段音频。只复用相同起止点的
+    # 网格对照结果，鼓是否在响和实际增益仍按本轮窗口判断。
+    alignment = {}
+
+    def off_beat(track, start, stop):
+        key = (id(track), start, stop)
+        if key not in alignment:
+            scores = local_beat_alignment(getattr(track, 'audio', None), getattr(track, 'sr', 0),
+                                          track.grid.bars, start, stop)
+            alignment[key] = scores is not None and scores[0] < scores[1] * 0.98
+        return alignment[key]
+
     for iteration in range(12):
         want = a_clip.end - a_fade_sec - a.grid.bar_period * TAIL_BARS
         bar_here = a.grid.local_bar_period(want)
@@ -1224,8 +1235,6 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
                     #  a_tail_active, a_tail_phase, b_immediate_vocal,
                     #  b_onset_phase, b_on_phrase, b_vocal_active, b_drum)
         risks = {}
-        b_align_cache: dict[float, float] = {}
-        a_align_cache: dict[float, float] = {}
         for b_start, b_role_guess in entry_cands:
             b_bar = b.grid.bar_period_over(
                 b_start, b_start + b.grid.local_bar_period(b_start) * fade)
@@ -1245,14 +1254,10 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
             b_drum = (float(np.median(b.curves.rhythm()[entry_ib]))
                       if len(entry_ib) else -80)
             b_role = _b_entry_role(b, b_start)
-            if b_start not in b_align_cache:
-                align_pen = 0.0
-                if b_drum + gb_db + bal_b[1] >= -24.0:
-                    al = local_beat_alignment(getattr(b, "audio", None), getattr(b, "sr", 0),
-                                              b.grid.bars, b_start, b_start + b_bar * max(fade, 4))
-                    if al is not None and al[0] < al[1] * 0.98:
-                        align_pen = 1.8
-                b_align_cache[b_start] = align_pen
+            b_align_pen = 0.0
+            if (b_drum + gb_db + bal_b[1] >= -24.0
+                    and off_beat(b, b_start, b_start + b_bar * max(fade, 4))):
+                b_align_pen = 1.8
             after = []
             if target_levels is not None:
                 start = b_start + fade * b_bar
@@ -1315,18 +1320,13 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
                 # 持续说唱的末尾只能被淡化时，优先检查附近有真实收句的乐句。
                 if not b_immediate_vocal and release is None and a_tail_here:
                     risk += 2.6
-                if t_exit not in a_align_cache:
-                    a_al_pen = 0.0
-                    if drums_on:
-                        al = local_beat_alignment(getattr(a, "audio", None), getattr(a, "sr", 0),
-                                                  a.grid.bars, t_exit, t_exit + max(a_fade_sec, 4.0 * p))
-                        if al is not None and al[0] < al[1] * 0.98:
-                            a_al_pen = 1.5
-                    a_align_cache[t_exit] = a_al_pen
+                a_align_pen = 0.0
+                if drums_on and off_beat(a, t_exit, t_exit + max(a_fade_sec, 4.0 * p)):
+                    a_align_pen = 1.5
                 dd_cost = double_drop_cost(a, b, t_exit, b_start, p, b_bar,
                                            a_fade_sec, fade, ga_db, gb_db, bal_a, bal_b)
                 gain_delta = gb_db + bump_b - (ga_db + bump_a)
-                cost = (risk + dd_cost + b_align_cache[b_start] + a_align_cache[t_exit]
+                cost = (risk + dd_cost + b_align_pen + a_align_pen
                         + dynamics.sustained_risk(after, before, gain_delta)
                         + abs(a_mix - a_med) * DIP_PENALTY
                         + abs((a_mix + ga_db) - (b_mix + gb_db)) * 0.3
@@ -1646,8 +1646,11 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         plans = _finalize_entries(ordered, oclips, plans)
 
     first, fclip = ordered[0], clips[order[0]]
-    out = (_lift_span(first.audio, paths[order[0]] if stems else None, sr,
-                      fclip.start, fclip.end, bal[0]) * gains[0]).copy()
+    # 只保留末曲主体供下一次截取。已定段按成品帧数定位，整场只在最后合并一次。
+    parts: list[np.ndarray] = []
+    fixed_frames = 0
+    current = _lift_span(first.audio, paths[order[0]] if stems else None, sr,
+                         fclip.start, fclip.end, bal[0]) * gains[0]
     cur_origin = -fclip.start          # 本地 0 落在成品的第几秒
     a_floor = fclip.start              # A 自己进场的 crossfade 结束的本地时刻
     transitions: list[Transition] = []
@@ -1744,7 +1747,14 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         # ---- A 侧 ----
         i_ramp = int(round((ramp_at + cur_origin) * sr))
         i_fade = int(round((t_exit + cur_origin) * sr))
-        ramp = out[i_ramp:i_fade]
+        # 旧时间轴或退化选点可能略微回切上一段的尾部，此时保留原来的全局切片语义。
+        if i_ramp < fixed_frames or i_fade < fixed_frames:
+            current = np.concatenate([*parts, current])
+            parts.clear()
+            fixed_frames = 0
+        head = current[:i_ramp - fixed_frames]
+        head_frames = fixed_frames + len(head)
+        ramp = current[i_ramp - fixed_frames:i_fade - fixed_frames]
         if exit_gate:
             end = exit_gate['phrase_end_sec']
             a_vocal_end = (end - t_exit) / ratio
@@ -1819,9 +1829,8 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             if mute_outgoing:
                 sa['vocals'].fill(0.)
             sb = slice_stems(b_path, b.audio, sr, b_start, b_source_end)
-            sb = {kk: vv * gb_lin * _g(bal[k], kk)
-                      * entry_gain(len(vv), sr, entry_trim, b_bar)[:, None]
-                  for kk, vv in sb.items()}
+            opening = entry_gain(len(sb['vocals']), sr, entry_trim, b_bar)[:, None]
+            sb = {kk: vv * gb_lin * _g(bal[k], kk) * opening for kk, vv in sb.items()}
             if body < fade:
                 rhythm_swap = blend.late_beat_center(sb, sr, plan, rhythm_swap)
             # 用真实入场片段，不能把延后入场的补零区算成空拍。只校正原本就要变速的 A。
@@ -1946,7 +1955,6 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             region = a_seg[:n] * fo[:, None] + b_seg[:n] * fi[:, None]
 
         # A 独奏段不再回写。B 只从本次正式交接进入，抢拍字头与首句连续。
-        head = out[:i_ramp]
         mute_outgoing = bool(gate and gate['evidence'] == 'instrumental')
         b_tail = _lift_span(b.audio, b_path if stems else None, sr,
                             b_source_end, b_clip.end,
@@ -1966,7 +1974,7 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         tail_gain = entry_gain(len(b_tail), sr, entry_trim, b_bar,
                                offset=b_source_end - b_start)
         b_tail *= tail_gain[:, None]
-        a_at = (len(head) + len(seg)) / sr
+        a_at = (head_frames + len(seg)) / sr
         if gate and not mute_outgoing:
             gate = dict(gate, mix_sec=a_at+b_delay+gate['source_sec']-b_start,
                         mix_end_sec=a_at+b_delay+gate['phrase_end_sec']-b_start)
@@ -1989,7 +1997,10 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         tail_frame = int(b_source_end * sr)
         carry_len = min(len(b_tail),len(echo_carry))
         b_tail[:carry_len] += echo_carry[:carry_len]
-        out = np.concatenate([head, seg, region, b_tail])
+        # head、seg 都可能是视图，按段收拢后即可释放未播放的尾巴。
+        parts.append(np.concatenate((head, seg, region)))
+        fixed_frames = head_frames + len(seg) + n
+        current = b_tail.astype(np.result_type(parts[-1], b_tail), copy=False)
         cur_origin = a_at + n / sr - b_source_end
         a_floor = b_source_end+echo_tail_sec
         prev_region_end = a_at + n / sr
@@ -2018,7 +2029,7 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             a_tail_phase=plan.get("a_tail_phase", "unknown"),
             b_onset_phase=plan.get("b_onset_phase", "unknown"),
             ramp_start=i_ramp / sr,
-            crossfade_end=(len(head) + len(seg) + n) / sr,
+            crossfade_end=fixed_frames / sr,
             body_bars=body,
             rhythm_at=(a_at + int(rhythm_swap * n) / sr if stems else None),
             low_at=(a_at + int(low_swap * n) / sr if stems else None),
@@ -2032,6 +2043,8 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             echo_tail_sec=echo_tail_sec, a_vocal_event=plan.get('a_vocal_event'),
             b_vocal_event=plan.get('b_vocal_event'), entry_uncertain=plan.get('entry_uncertain',False)))
 
+    out = np.concatenate([*parts, current]) if parts else current
+    parts.clear()
     if stems and transitions:
         dynamics.balance_regions(out, sr, transitions,
                                  [p.get('accepted_recipe_reused', False) for p in plans])

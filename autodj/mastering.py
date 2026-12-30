@@ -81,17 +81,17 @@ def _smooth_gain(raw_gain: np.ndarray, sr: int,
         return np.ones(n, dtype=np.float32)
 
     la = max(1, int(round(sr * lookahead_ms / 1000.0)))
-    rel = max(la, int(round(sr * release_ms / 1000.0)))
     # 1. 前瞻最小窗：确保增益在瞬态峰值到来之前已经降到位
-    held = ndimage.minimum_filter1d(raw_gain.astype(np.float64), size=2 * la + 1, mode="nearest")
+    held = ndimage.minimum_filter1d(raw_gain, size=2 * la + 1, mode="nearest")
 
     # 2. 对平滑攻击（对称三角/汉宁核，宽约 lookahead）与指数释放（只允许向下瞬时、向上缓释）
-    # 为兼顾 55 分钟（1.5e8 帧）运行速度，先降采样到 1ms 块做精确释放递推再线性插值，
-    # 并在原始采样率上逐点取 min(interp, held) 保证真峰值绝不漏网。
+    # 最小值只从原样本中取值。缩到 1ms 块后再转双精度递推，不复制整场来补齐尾块。
     hop = max(1, sr // 1000)  # 1ms 步进
-    m = (n + hop - 1) // hop
-    padded = np.pad(held, (0, m * hop - n), constant_values=1.0)
-    blk = padded.reshape(m, hop).min(axis=1)
+    blk = np.minimum.reduceat(held, np.arange(0, n, hop)).astype(np.float64)
+    del held
+    if n % hop:
+        blk[-1] = min(blk[-1], 1.0)
+    m = len(blk)
 
     # 块级快攻慢放（单位 1ms）：向右做释放平滑，向左做前瞻平滑
     alpha_rel = float(np.exp(-1.0 / max(release_ms, 1.0)))
@@ -114,14 +114,15 @@ def _smooth_gain(raw_gain: np.ndarray, sr: int,
     kern /= kern.sum()
     smooth_blk = np.minimum(bwd, np.convolve(bwd, kern, mode="same"))
 
-    # 插值回原采样率，严格受控在 [min, 1.0]
+    # 使用同一条全局曲线、绝对帧下标。只分块生成插值结果，不在块边界重置包络。
     x_blk = (np.arange(m, dtype=np.float64) + 0.5) * hop
-    gain = np.interp(np.arange(n, dtype=np.float64), x_blk, smooth_blk)
-    # 若极短单点尖峰仍略高于平滑曲线，再按 2ms 汉宁平滑压稳
-    gain = np.minimum(gain, 1.0)
-    # 保证非触顶区精确为 1.0（消除微小卷积尾误差）
-    gain[gain > 1.0 - 1e-6] = 1.0
-    return gain.astype(np.float32)
+    gain = np.empty(n, dtype=np.float32)
+    for start in range(0, n, _CHUNK_FRAMES):
+        stop = min(start + _CHUNK_FRAMES, n)
+        block = np.interp(np.arange(start, stop, dtype=np.float64), x_blk, smooth_blk)
+        block[block > 1.0 - 1e-6] = 1.0
+        gain[start:stop] = block
+    return gain
 
 
 def master_normalize(audio: np.ndarray, sr: int, target_lufs: float,
@@ -146,22 +147,26 @@ def master_normalize(audio: np.ndarray, sr: int, target_lufs: float,
 
     # 2. 硬限制最坏瞬态超限不超过 max_gr_db（2.5 dB），绝不强压高动态峰
     safe_lin = min(want_lin, (ceiling * max_over) / max_tp)
-    out = (audio * np.float32(safe_lin)).astype(np.float32)
-    scaled_tp = tp_env * np.float32(safe_lin)
+    out = (audio * np.float32(safe_lin)).astype(np.float32, copy=False)
+    tp_env *= np.float32(safe_lin)
 
-    if float(np.max(scaled_tp)) <= ceiling:
+    if float(np.max(tp_env)) <= ceiling:
         return out
 
-    # 3. 仅对极少数超过 ceiling 的真峰值尖峰施加平滑线性包络
-    raw_gain = np.minimum(1.0, ceiling / np.maximum(scaled_tp, 1e-12))
-    gain = _smooth_gain(raw_gain, sr)
+    # 3. 在真峰值缓冲区内换算所需增益，避免同时保存多条全长曲线。
+    np.maximum(tp_env, 1e-12, out=tp_env)
+    np.divide(ceiling, tp_env, out=tp_env)
+    np.minimum(tp_env, 1.0, out=tp_env)
+    gain = _smooth_gain(tp_env, sr)
+    del tp_env
     if out.ndim == 2:
         out *= gain[:, None]
     else:
         out *= gain
+    del gain
 
     # 4. 二次真峰值硬安全兜底（应对极端波形过采样微残余，确保严格 ≤ ceiling）
     final_tp = float(np.max(true_peak_envelope(out)))
     if final_tp > ceiling:
         out *= np.float32(ceiling / final_tp)
-    return out.astype(np.float32)
+    return out
