@@ -376,6 +376,16 @@ def has_cached_asr_phrases(track, *, model_size: str = "base",
         return True
     version = _phrase_version()
     salt = f"s{STEM_VERSION}:{model_size}:{language or 'auto'}:{sha[:16]}"
-    if (sha, salt, version) in _MEM_CACHE:
+    mem_key = (sha, salt, version)
+    if mem_key in _MEM_CACHE:
         return True
-    return cache.load(path, "asr_phrases", version, salt) is not None
+    try:
+        hit = cache.load(path, "asr_phrases", version, salt)
+    except OSError:
+        # 移动硬盘下线时，缓存探测不能阻塞已进内存的曲目继续交接。
+        return False
+    if hit is None:
+        return False
+    # 调度器只开启已就绪的句界，规划时直接取刚验证过的那份数据。
+    _MEM_CACHE[mem_key] = hit[1]
+    return True

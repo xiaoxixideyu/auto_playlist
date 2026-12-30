@@ -57,6 +57,7 @@ class QueueItem:
     lx_id: str | None = None
     history_cooldown: int | None = None
     enqueued_at: float = field(default_factory=time.monotonic, repr=False, compare=False)
+    asr_retry_at: float = field(default=0., repr=False, compare=False)
 
     def to_dict(self) -> dict:
         t = self.track

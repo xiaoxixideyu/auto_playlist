@@ -97,8 +97,10 @@ def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
 
 
 @measure('analyze_track')
-def analyze_track(path: Path, sr: int, meter: pyloudnorm.Meter) -> TrackAnalysis:
-    audio = io.load_audio(path, sr)
+def analyze_track(path: Path, sr: int, meter: pyloudnorm.Meter, *,
+                  audio: np.ndarray | None = None) -> TrackAnalysis:
+    if audio is None:
+        audio = io.load_audio(path, sr)
     grid = _grid(path)
     loudness, timbre, curves = _rest(path, audio, sr, grid, meter)
     return TrackAnalysis(

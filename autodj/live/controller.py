@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -39,6 +40,7 @@ from autodj.live.autopilot import (
 from autodj.live.critic import TransitionCritic, extract_plan_features
 from autodj.live.levels import live_track_gain, live_vocal_balance
 from autodj.live.library import BUILTIN_DOWNLOADS_ID, IndexedTrack, LibraryManager
+from autodj.live.prefetch import AudioPrefetch
 from autodj.live.queue import LiveQueue, QueueItem, TrackStatus
 from autodj.live.renderer import (
     DeckRenderState,
@@ -47,7 +49,7 @@ from autodj.live.renderer import (
     render_handoff_segment,
     render_short_handoff,
 )
-from autodj.phrases import asr_phrase_scope
+from autodj.phrases import asr_phrase_scope, recording
 from autodj.pipeline import analyze_track
 from autodj.performance import Performance, measure
 from autodj.preferences import FEEDBACK, accepted_pairs, clean_name, rejected_pairs
@@ -73,6 +75,12 @@ def _history_recycle_cooldown(history_len: int) -> int:
     if history_len <= 1:
         return 0
     return min(20, max(1, history_len // 2))
+
+
+def _phrases_ready(track) -> bool:
+    # recording 优先使用人工精校。探测时不能因调用者启用了 ASR 就开始慢转写。
+    with asr_phrase_scope(False):
+        return bool(recording(track)) or has_cached_asr_phrases(track)
 
 
 def _waveform_peaks(track, clip, bins: int = 160) -> list[dict]:
@@ -126,6 +134,11 @@ class LiveDJController:
         self.events: list[dict] = []
         self._waveforms: dict[str, list[dict]] = {}
         self._stop_flag = threading.Event()
+        self._closed = False
+        self._asr_wake = threading.Event()
+        self._asr_waiting_id: str | None = None
+        self._asr_thread: threading.Thread | None = None
+        self._preview_order = None
         self._user_paused = False
         self._analyze_queue: list[QueueItem] = []
         self._analyzing_item: QueueItem | None = None
@@ -184,8 +197,6 @@ class LiveDJController:
             self.library.start_background_indexer(is_busy=self._is_analysis_busy)
             self._asr_thread = threading.Thread(target=self._asr_prewarm_loop, daemon=True, name="dj-asr-prewarmer")
             self._asr_thread.start()
-        else:
-            self._asr_thread = None
 
     @property
     def auto_fill(self) -> bool:
@@ -266,6 +277,9 @@ class LiveDJController:
             if created:
                 self._last_autofill_empty_ts = 0.0
                 if not auto_added:
+                    # 只调整尚未开始的分析任务，组内保持入队顺序，已锁定的 Deck B 不动。
+                    if self.queue.playing is not None:
+                        self._analyze_queue.sort(key=lambda it: it.auto_added)
                     self._last_autofill_ts = 0.0
                     self._last_upgrade_ts = 0.0
                 self._analyze_cond.notify()
@@ -283,6 +297,10 @@ class LiveDJController:
             self.performance.record('enqueue_to_playhead', time.monotonic() - since)
 
     def _analyze_loop(self) -> None:
+        with closing(AudioPrefetch(self.sr)) as reader:
+            self._analyze_pending(reader)
+
+    def _analyze_pending(self, reader: AudioPrefetch) -> None:
         meter = pyloudnorm.Meter(self.sr)
         while not self._stop_flag.is_set():
             with self._analyze_cond:
@@ -291,6 +309,9 @@ class LiveDJController:
                 if self._stop_flag.is_set():
                     return
                 item = self._analyze_queue.pop(0)
+                # 首曲优先开播。之后仅在没有交接渲染时为下一首预取 PCM。
+                prefetch = self.deck_a is not None and not self._rendering_handoff
+                following = self._analyze_queue[0].path if prefetch and self._analyze_queue else None
                 self._analyzing_item = item
                 self._analyzing_active = True
             try:
@@ -298,7 +319,10 @@ class LiveDJController:
                 with self.performance.collect(), asr_phrase_scope(True):
                     # 全部重度计算（节拍、分轨、CLAP、LUFS、波形、能量 FFT、音色/9 维律动、首曲渲染）
                     # 一律在 self._lock 之外完成，把锁内临界区从 ~720ms 压到 <2ms，彻底消除 UI 卡顿
-                    track = analyze_track(item.path, self.sr, meter)
+                    track = analyze_track(item.path, self.sr, meter,
+                                          audio=reader.read(item.path, following))
+                    if self._stop_flag.is_set():
+                        return
                     populate_genre_features([track])
                     with self._lock:
                         will_be_first = self.deck_a is None and self.queue.playing is None
@@ -318,6 +342,8 @@ class LiveDJController:
 
                     need_first_splice: DeckRenderState | None = None
                     with self._lock:
+                        if self._closed:
+                            return
                         was_empty = self.deck_a is None
                         if was_empty != will_be_first:
                             clip = (
@@ -387,6 +413,7 @@ class LiveDJController:
                         self._first_frame_since = item.enqueued_at
                         self.audio.splice(0, need_first_splice.audio)
                         self.audio.play()
+                    self._asr_wake.set()
                     # 锁外回写曲库 SQLite，把已完整分轨分析的曲目升级为 Tier 2「⚡ 秒接」
                     try:
                         self.library.record_analyzed_track(item.path, track, energy=clip_energy)
@@ -401,43 +428,81 @@ class LiveDJController:
                     self._analyzing_item = None
                     self._analyzing_active = False
 
-    def _asr_prewarm_loop(self) -> None:
-        """后台低优先级 CPU ASR 预热线程：提前为在播与队首曲目建好句界缓存，不占 MPS GPU。
-
-        这样当 _tick_schedule 锁歌时两侧句界几乎必然已命中缓存，规划+渲染仅需 ~1.5 秒，
-        彻底消除因临时跑 30 秒 Whisper 错过 ramp_at 而被迫退化成 4 秒 tail_crossfade 的问题。
-        """
-        self._stop_flag.wait(2.5)
-        while not self._stop_flag.is_set():
-            target_track = None
-            with self._lock:
-                if not self._analyze_queue:
-                    cands = [
-                        it for it in (
-                            [self.queue.playing, self.queue.cued]
-                            + list(self.queue.upcoming[:2])
-                        )
-                        if it is not None and it.track is not None
-                    ]
-                    for it in cands:
-                        tr = it.track
-                        if (
-                            getattr(tr, "audio", None) is not None
-                            and getattr(tr, "source_path", None) is not None
-                            and Path(tr.source_path).is_file()
-                            and not has_cached_asr_phrases(tr)
-                        ):
-                            target_track = tr
-                            break
-            if target_track is None:
-                self._stop_flag.wait(1.5)
+    def _prewarm_one(self) -> bool:
+        """优先补齐本次交接两端。批量导入时也为在播曲和队首留出一个 CPU 转写任务。"""
+        with self._lock:
+            if self._rendering_handoff or self._closed:
+                return False
+            playing = self.queue.playing if self.pending_handoff is None else None
+            depth = 1 if self._is_analysis_busy() else 2
+            candidates = (playing, self.queue.cued, *self.queue.upcoming[:depth])
+        # 查文件、读句界、转写都在主锁与渲染锁外。每首完成后重新取队列，避免保留过期 PCM。
+        for item in candidates:
+            if not item or item.track is None or item.asr_retry_at > time.monotonic():
+                continue
+            track = item.track
+            if getattr(track, 'audio', None) is None or getattr(track, 'source_path', None) is None:
                 continue
             try:
-                with self.performance.collect():
-                    extract_track_asr_phrases(target_track)
+                if _phrases_ready(track):
+                    continue
+                with self._lock:
+                    if self._closed or self._rendering_handoff:
+                        return False
+                    if (item is not self.queue.playing and item is not self.queue.cued
+                            and not any(item is it for it in self.queue.upcoming[:depth])):
+                        continue
+                with self.performance.collect(), measure('asr_prewarm'):
+                    extract_track_asr_phrases(track)
+                if not has_cached_asr_phrases(track):
+                    item.asr_retry_at = time.monotonic() + 30.
             except Exception:
-                pass
-            self._stop_flag.wait(0.25)
+                # 单曲故障不能让队首无限重试，也不能让下一首一直等不到转写。
+                item.asr_retry_at = time.monotonic() + 30.
+                self.performance.count('asr_error')
+            return True
+        return False
+
+    def _asr_prewarm_loop(self) -> None:
+        while not self._stop_flag.is_set():
+            self._asr_wake.clear()
+            if not self._prewarm_one():
+                self._asr_wake.wait(5.)
+
+    def _current_pair(self, deck, nxt) -> bool:
+        with self._lock:
+            return (not self._closed and self.deck_a is deck and self.queue.cued is nxt
+                    and self.pending_handoff is None)
+
+    def _handoff_asr(self, deck, nxt, remaining: float) -> bool | None:
+        """True 用现成句界，False 走原短时策略，None 留到下一轮调度。"""
+        missing = [tr for tr in (deck.track, nxt.track) if not _phrases_ready(tr)]
+        if not missing:
+            return True
+        # 只在首次决定等待时按原预算估算。已经启动的转写不在下一轮被重复扣除 28 秒。
+        if (remaining < 20. or (self._asr_waiting_id != nxt.id
+                                and remaining < 28. * len(missing) + 20.)):
+            return False
+        if self._asr_thread is not None:
+            with self._lock:
+                if any(it and it.asr_retry_at > time.monotonic() for it in (self.queue.playing, nxt)):
+                    return False
+                if self._asr_waiting_id != nxt.id:
+                    self._asr_waiting_id = nxt.id
+                    self._asr_wake.set()
+                    self.performance.count('asr_deferred')
+            return None
+        # 关闭后台索引的嵌入式调用仍可当场补齐，慢操作不占手动切歌的锁。
+        for track in missing:
+            if not self._current_pair(deck, nxt):
+                return None
+            try:
+                with measure('asr_prewarm'):
+                    extract_track_asr_phrases(track)
+            except Exception:
+                self.performance.count('asr_error')
+                return False
+        return all(has_cached_asr_phrases(tr) for tr in missing)
 
     def _scheduler_loop(self) -> None:
         """核心自动 Mix 调度循环：提前预渲染 Deck A → Deck B 并精确 Splice 进 Rust 引擎。"""
@@ -448,7 +513,7 @@ class LiveDJController:
                 self._maybe_autofill()
             except Exception as exc:
                 self._log(f"自动调度异常: {exc}", level="error")
-            time.sleep(0.35)
+            self._stop_flag.wait(0.35)
 
     def _build_autopilot_context_locked(
         self,
@@ -529,6 +594,8 @@ class LiveDJController:
             self._last_autofill_ts = 0.0
             self._last_autofill_empty_ts = 0.0
             self._last_upgrade_ts = 0.0
+            self._preview_order = None
+            self._asr_wake.set()
             if bump_epoch:
                 self._upgrade_context_epoch += 1
                 self._upgrade_attempts.clear()
@@ -755,6 +822,7 @@ class LiveDJController:
             self._waveforms.pop(retired_id, None)
         self.pending_handoff = None
         self.pending_deck_b = None
+        self._asr_wake.set()
 
     def _commit_handoff(
         self,
@@ -835,7 +903,7 @@ class LiveDJController:
             return
         try:
             with self._lock:
-                if self.deck_a is None:
+                if self._closed or self.deck_a is None:
                     return
                 tel = self.audio.telemetry
                 playhead_sec = float(tel.get("sample", 0)) / self.sr
@@ -863,30 +931,33 @@ class LiveDJController:
                 deck_a_end_mix = self.deck_a.mix_body_start_sec + len(self.deck_a.audio) / self.sr
                 remaining_mix = deck_a_end_mix - playhead_sec
                 if self.queue.cued is None:
-                    self.queue.reorder_upcoming()
                     if remaining_mix > 78.0:
+                        # 播放位置不参与排序。同一批曲目排到顺序稳定后，无需每 350ms 在主锁内重算。
+                        # 用排序前的顺序做键，顺序有变时下一轮仍会继续检查。锁歌前始终最终重排。
+                        key = (self.queue.playing.id if self.queue.playing else None,
+                               self.queue.vibe_mode, self.queue.pinned_next_id,
+                               tuple(it.id for it in self.queue.upcoming))
+                        if key != self._preview_order:
+                            self.queue.reorder_upcoming()
+                            self._preview_order = key
                         return
+                    self.queue.reorder_upcoming()
                 nxt = self.queue.cue_next()
                 if nxt is None or nxt.track is None or nxt.clip is None:
                     return
                 a_state = self.deck_a
 
-            # 先判断并预热未缓存的 ASR（在读取最新 playhead / safe_floor 之前完成！），
-            # 防止 Whisper 耗时 20~35s 导致 safe_floor 过期、ramp_at 落到播放头之后而触发 tail_crossfade。
-            need_asr = (
-                int(not has_cached_asr_phrases(a_state.track))
-                + int(not has_cached_asr_phrases(nxt.track))
-            )
-            use_asr = need_asr == 0 or remaining_mix >= (28.0 * need_asr + 20.0)
-            if use_asr and need_asr > 0:
-                for tr_warm in (a_state.track, nxt.track):
-                    if not has_cached_asr_phrases(tr_warm):
-                        try:
-                            extract_track_asr_phrases(tr_warm)
-                        except Exception:
-                            pass
+        finally:
+            self._render_lock.release()
 
-            # 预热完成后重新采样精确的 playhead 与 safe_floor，保证后续规划+渲染仅 ~1.5s
+        use_asr = self._handoff_asr(a_state, nxt, remaining_mix)
+        if use_asr is None or not self._render_lock.acquire(blocking=False):
+            return
+        try:
+            # 此间手动切歌可以抢先提交。过期的自动任务不得覆盖新交接、重放或改动新队列。
+            if not self._current_pair(a_state, nxt):
+                return
+            # 预热期间播放头可能已经前移，必须根据最新位置重算安全的退出下限。
             playhead_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
             remaining_mix = deck_a_end_mix - playhead_sec
             cur_local = a_state.body_start_sec + max(0.0, playhead_sec - a_state.mix_body_start_sec)
@@ -983,9 +1054,10 @@ class LiveDJController:
                         pass
             finally:
                 self._rendering_handoff = False
+                self._asr_wake.set()
 
             cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
-            if self.deck_a is not a_state:
+            if self._closed or self.deck_a is not a_state:
                 return
             if cur_sec < chunk.replace_from_mix_sec - 0.3 or (
                 len(chunk.ramp_pcm) == 0 and len(chunk.crossfade_pcm) == 0
@@ -998,7 +1070,7 @@ class LiveDJController:
                 nxt.gain, nxt.balance, cur_sec,
             )
             cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
-            if self.deck_a is not a_state:
+            if self._closed or self.deck_a is not a_state:
                 return
             if len(fallback.crossfade_pcm) > 0 and cur_sec >= fallback.replace_from_mix_sec - 0.1:
                 fallback = render_short_handoff(
@@ -1013,7 +1085,7 @@ class LiveDJController:
         """一键智能提前切歌：锁外规划与渲染，失败自动优雅降级，并原子替换未播到的旧交接。"""
         with self.performance.collect(), measure('mix_now'), self._render_lock:
             with self._lock:
-                if self.deck_a is None:
+                if self._closed or self.deck_a is None:
                     raise ValueError("当前没有正在播放的曲目")
                 playhead_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
                 a_state = self.deck_a
@@ -1031,7 +1103,7 @@ class LiveDJController:
             chunk: HandoffChunk | None = None
             self._rendering_handoff = True
             try:
-                use_asr = has_cached_asr_phrases(a_state.track) and has_cached_asr_phrases(target.track)
+                use_asr = _phrases_ready(a_state.track) and _phrases_ready(target.track)
                 try:
                     with asr_phrase_scope(use_asr):
                         res = self.queue.plan_mix_now(cur_local, a_state.a_floor, recent_techs=recent)
@@ -1056,8 +1128,9 @@ class LiveDJController:
                     )
             finally:
                 self._rendering_handoff = False
+                self._asr_wake.set()
 
-            if self.deck_a is not a_state:
+            if self._closed or self.deck_a is not a_state:
                 return {"status": "already_advanced"}
             cur_sec = float(self.audio.telemetry.get("sample", 0)) / self.sr
             self._commit_handoff(
@@ -1352,8 +1425,10 @@ class LiveDJController:
         return results
 
     def close(self) -> None:
-        self._stop_flag.set()
         with self._analyze_cond:
+            self._closed = True
+            self._stop_flag.set()
+            self._asr_wake.set()
             self._analyze_cond.notify_all()
         self.library.close()
         self.audio.close()

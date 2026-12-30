@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import asdict
 import hashlib
 import json
@@ -20,7 +21,8 @@ from autodj import cache, cli, io, pipeline
 from autodj.analyze import stems
 from autodj.clip import _clip_from_start, _populate_clip_features, choose_clip
 from autodj.energy import acoustic_energy_vector
-from autodj.live.controller import _waveform_peaks
+from autodj.live.controller import LiveDJController, _waveform_peaks
+from autodj.live.library import LibraryManager
 from autodj.live.levels import live_track_gain, live_vocal_balance
 from autodj.live.renderer import render_first_deck, render_handoff_segment
 from autodj.performance import Performance, measure, resources
@@ -108,6 +110,57 @@ def live(root, limit):
                 transitions=digest(transitions)), elapsed
 
 
+def queue_run(root, limit, directory):
+    """用独立曲库和软件时钟实测入队。暂停自动调度，在同一位置执行一次手动交接。"""
+    rows = json.loads((root / 'library.json').read_bytes())['series'][:limit]
+    paths = [(root/'local'/Path(row['path']).name).resolve(strict=True) for row in rows]
+    if len(paths) < 2:
+        raise ValueError('至少需要两首本地歌曲')
+    library = LibraryManager(config_dir=directory/'config', downloads_dir=directory/'downloads',
+                             discover_dev_dirs=False)
+    with (patch.object(cache, 'CACHE_DIR', root/'cache'), patch.object(stems, 'STEM_DIR', root/'stems'),
+          patch.object(LiveDJController, '_scheduler_loop', return_value=None),
+          closing(LiveDJController(library_manager=library, use_rust_engine=False,
+                                   start_library_indexer=False)) as ctrl):
+        start = time.monotonic()
+        if len(ctrl.enqueue_paths(paths)) != len(paths):
+            raise ValueError('清单包含重复或不可用的录音')
+        first = None
+        while True:
+            with ctrl._lock:
+                if first is None and ctrl.deck_a is not None:
+                    first = time.monotonic() - start
+                if not ctrl._analyze_queue and not ctrl._analyzing_active:
+                    break
+            if time.monotonic() - start > 600:
+                raise TimeoutError('队列分析未能在 10 分钟内完成')
+            time.sleep(.001)
+        elapsed = time.monotonic() - start
+        q = ctrl.queue
+        if first is None or not q.upcoming:
+            raise RuntimeError('没有可进行交接的候选曲目')
+        ctrl.performance.record('first_deck_ready', first)
+        order = [[it.track.pcm_sha256, it.clip.start, it.clip.end, it.gain, it.balance, it.status.value]
+                 for it in [q.playing, *q.upcoming, *q.parked]]
+        if sorted(item[0] for item in order) != sorted(row['sha'] for row in rows):
+            raise ValueError('入队录音指纹与清单不符，或有曲目分析失败')
+        ctrl._user_paused = True
+        ctrl.audio.pause()
+        ctrl.audio.seek(15 * ctrl.sr)
+        ctrl.mix_now()
+        piece = ctrl.pending_handoff
+        if piece is None:
+            raise RuntimeError('没有生成预期的手动交接')
+        pcm, frames = hashlib.sha256(), 0
+        for part in (ctrl.deck_a.audio[:piece.replace_from_deck_frame], piece.ramp_pcm,
+                     piece.crossfade_pcm, piece.b_body_pcm):
+            pcm.update(np.ascontiguousarray(part))
+            frames += len(part)
+        identity = dict(frames=frames, pcm=pcm.hexdigest(), order=digest(order),
+                        transitions=digest(ctrl.transitions))
+        return identity, elapsed, ctrl.performance
+
+
 def compare(expected, actual):
     return sorted(k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k))
 
@@ -117,6 +170,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--offline', type=Path, help='本地音频目录')
     source.add_argument('--live', type=Path, help='包含 library.json、local、cache 和 stems 的目录')
+    source.add_argument('--queue', type=Path, help='同 --live 的本地目录，测批量入队和 15 秒处手动切歌')
     parser.add_argument('--limit', type=int, default=11, help='实时对照的前 N 首')
     parser.add_argument('--minutes', type=float, default=20, help='离线目标时长')
     parser.add_argument('--compare', type=Path, help='基线 JSON，任一结果有变化返回非零')
@@ -130,6 +184,8 @@ def main():
     with monitor.collect(), tempfile.TemporaryDirectory() as tmp:
         if args.offline:
             identity, elapsed = offline(args.offline, args.minutes, Path(tmp))
+        elif args.queue:
+            identity, elapsed, monitor = queue_run(args.queue.resolve(), args.limit, Path(tmp))
         else:
             identity, elapsed = live(args.live.resolve(), args.limit)
     usage = resources()
