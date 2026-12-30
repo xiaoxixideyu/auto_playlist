@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+import time
 import uuid
 
 import numpy as np
@@ -55,6 +56,7 @@ class QueueItem:
     replaces_id: str | None = None
     lx_id: str | None = None
     history_cooldown: int | None = None
+    enqueued_at: float = field(default_factory=time.monotonic, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         t = self.track

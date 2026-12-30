@@ -17,6 +17,7 @@ from functools import lru_cache
 import numpy as np
 from scipy import signal
 
+from autodj.performance import measure
 from autodj import cache
 from autodj.analyze.gpu_lock import GPU_LOCK
 from autodj.analyze.stems import STEM_VERSION, slice_stems
@@ -204,7 +205,7 @@ def extract_track_genre(track) -> dict | None:
         return res
 
     try:
-        with GPU_LOCK:
+        with GPU_LOCK, measure('clap_profile'):
             res = _compute_genre_profile(path, audio, sr)
     except Exception:
         return None

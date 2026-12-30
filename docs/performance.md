@@ -38,3 +38,30 @@
 - 两组离线各有一处原有电平跳变超过 6 dB。第一组 13:31 的 Wanna Kick It → Ice Frozen Wrist 为 11.85 dB，第二组 0:36 的 rockstar → God's Plan 为 31.09 dB。两版的完整评分输出相同，48 处接缝均无异常台阶。
 - 实时样本的成品检查和 10 处锚点通过。第 3 处《有娃儿》→《走走停停》在两版均无可靠的句首标注，实时引擎保留原分轨过渡，离线句界检查器无法验证这处入口。
 - 独立标注中 Cardi B → Migos 的人工选择为 `bass_swap`，规划仍选 `blend`。本次保持原有规则、阈值和标注。
+
+## 从 069213a 开始的性能回归
+
+用同一目录、相同的环境分别运行两版，每次用新的报告文件。先保留基线，后续运行增加
+`--compare` 和对应的基线报告路径。离线调用生产 CLI，临时导出在核对后自动移除。
+实时测试按本地 `library.json` 的 `series` 顺序读取 `local/` 中同名文件，验证录音指纹，
+沿用该目录的 `cache/` 与 `stems/`。测试刻意固定候选和播放位置，单独量后台处理。
+
+```bash
+.venv/bin/python tools/benchmark_mix.py --offline music_wav -o out/base.json
+.venv/bin/python tools/benchmark_mix.py --offline music_wav --compare out/base.json -o out/after.json
+.venv/bin/python tools/benchmark_mix.py --live out/lyric_ab -o out/live-base.json
+.venv/bin/python tools/benchmark_mix.py --live out/lyric_ab --compare out/live-base.json -o out/live-after.json
+```
+
+- `elapsed_sec` 含浮点 PCM 指纹，不含导入 Python 模块和事后核对导出文件。`identity`
+  包括 PCM 指纹、帧数与规划记录，离线还检查清单和导出文件字节。任何差异会写入
+  `changed` 并以非零状态退出。计时与资源字段不参与等价判断。
+- 实时服务的 `GET /api/performance` 按会话累计时间和次数，`buffered_sec` 是当前可播余量。
+  `splice_margin` 是 PCM 发送完成到替换起点的秒数，负值表示已越过该点。
+  `counts` 单列交接提交、尾部短淡化和直接续播。`mix_now` 包含等待调度锁的时间。
+  `enqueue_to_playhead` 量首曲入队到首次观察到 Rust 播放头前进，遥测约 30 Hz，
+  不包含可验证的硬件出声时间。软件时钟不会产生这项数据。
+- `seconds` 中各阶段有嵌套或并发，耗时不可相加。缓存命中时不产生模型计算计时。
+  `clap_profile` 包含人声旋律度测量，`demucs` 只含模型分离。`resources` 报告本进程 CPU 秒、
+  已退出子进程的 CPU 秒和本进程峰值 RSS。macOS 可请求 `/api/performance?gpu=true`
+  获取系统 GPU 的瞬时利用率，读取失败则省略。普通播放与状态推送不调用系统采样工具。

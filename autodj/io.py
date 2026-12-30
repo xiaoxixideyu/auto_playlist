@@ -16,6 +16,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from autodj.performance import measure
+
 SAMPLE_RATE = 44100
 
 _MAGIC = [
@@ -123,6 +125,7 @@ def discover(directory: Path) -> list[Track]:
     return tracks
 
 
+@measure('load_audio')
 def load_audio(path: Path, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """解码成 float32 立体声,shape (n, 2),归一到 [-1, 1]。
 
@@ -169,12 +172,14 @@ def _pcm16(audio: np.ndarray) -> np.ndarray:
     return samples.astype('<i2')
 
 
+@measure('write_audio')
 def write_audio(path: Path, audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
     """写 16-bit WAV。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(path, _pcm16(audio), sample_rate, subtype="PCM_16")
 
 
+@measure('write_compressed')
 def write_compressed(path: Path, audio: np.ndarray,
                      sample_rate: int = SAMPLE_RATE) -> list[Path]:
     """和 WAV 同名的压缩版(FLAC + MP3),只给试听,不走检查器。

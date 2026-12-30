@@ -8,6 +8,8 @@ import tempfile
 import numpy as np
 import soundfile as sf
 
+from autodj.performance import measure
+
 KEYFRAMES_PER_SEC = 20
 BYPASS = 1e-3
 
@@ -41,6 +43,7 @@ def shift_handoff(mapping: np.ndarray, shift: int) -> np.ndarray:
     return np.vstack((ramp, np.rint(tail).astype(np.int64)))
 
 
+@measure('rubberband')
 def process(audio: np.ndarray, sr: int, frames: int,
             keyframes: np.ndarray | None = None) -> np.ndarray:
     """R3 的文件输入输出都保留浮点余量。超出满幅时重试，不做非线性限制。"""

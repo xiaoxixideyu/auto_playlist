@@ -15,6 +15,7 @@ import time
 
 import numpy as np
 
+from autodj.performance import measure
 from autodj import blend, dynamics, tempo
 from autodj.analyze.rhythm import beat_shift
 from autodj.analyze.stems import slice_stems
@@ -68,6 +69,7 @@ class HandoffChunk:
     next_state: DeckRenderState    # B 成为新 Deck A 后的状态，供下一次 B → C 使用
 
 
+@measure('render_first_deck')
 def render_first_deck(track: TrackAnalysis, path: Path, clip: Clip,
                       gain: float, balance: tuple[float, float]) -> DeckRenderState:
     """渲染第一首歌（Deck A 开场），2 秒内即可推入实时声卡开始播放。"""
@@ -115,6 +117,7 @@ def _refine_live_handoff(
     return p
 
 
+@measure('render_handoff_segment')
 def render_handoff_segment(
     a_state: DeckRenderState,
     b_track: TrackAnalysis,
@@ -479,6 +482,7 @@ def render_handoff_segment(
     )
 
 
+@measure('render_short_handoff')
 def render_short_handoff(
     a_state: DeckRenderState,
     b_track: TrackAnalysis,

@@ -17,6 +17,7 @@ import numpy as np
 import pyloudnorm
 import pyrubberband
 
+from autodj.performance import measure
 from autodj import blend, dynamics, tempo
 from autodj.analyze.stems import slice_stems, slice_vocals
 from autodj.analyze.harmony import local_compatibility
@@ -1121,6 +1122,7 @@ def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b):
     return q
 
 
+@measure('plan_transition')
 def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Clip,
                     ga_db: float, gb_db: float, a_floor: float = 0.0,
                     bal_a: tuple[float, float] = (0.0, 0.0),
@@ -1541,6 +1543,7 @@ def predict_duration(order: list[int], clips: list[Clip], plans: list[dict],
     return total + max(0.0, clips[order[-1]].end - prev)
 
 
+@measure('plan_set')
 def plan_set(analyses: list[TrackAnalysis], total_sec: float | None = None,
              tries: int = 6, *, style_filter: bool = True,
              report: dict | None = None) -> tuple[list[Clip], list[int], list[dict], list[int]]:
@@ -1606,6 +1609,7 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float | None = None,
     return best[1], best[2], best[3], kept
 
 
+@measure('render')
 def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
            paths: list[Path] | None = None, target_lufs: float = -14.0,
            tease: bool = False, plans: list[dict] | None = None,
@@ -2098,6 +2102,7 @@ def _decay(n: int, sr: int, corr_db: float, bar: float, bars: int) -> np.ndarray
     return g[:, None]
 
 
+@measure('mastering')
 def _normalize(audio: np.ndarray, sr: int, target_lufs: float) -> np.ndarray:
     """归一到目标响度，并用已耳测认可的透明 4× 过采样线性前瞻限幅器保护 -1.0 dBTP 真峰值。
 

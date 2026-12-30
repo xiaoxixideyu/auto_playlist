@@ -47,6 +47,7 @@ def _dir(path: Path) -> Path:
     return STEM_DIR / hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
+from autodj.performance import measure
 from autodj.analyze.gpu_lock import GPU_LOCK
 
 
@@ -57,7 +58,7 @@ class _LockedSeparator:
         self._inner = inner
 
     def separate_tensor(self, wav, sr):
-        with GPU_LOCK:
+        with GPU_LOCK, measure('demucs'):
             return self._inner.separate_tensor(wav, sr)
 
 

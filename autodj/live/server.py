@@ -25,6 +25,7 @@ from pydantic import BaseModel
 import uvicorn
 
 from autodj import io
+from autodj.performance import resources
 from autodj.live import lx_source
 from autodj.live.autopilot import AUTOPILOT_MODES
 from autodj.live.controller import LiveDJController
@@ -140,6 +141,13 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
     @app.get("/api/state")
     def get_state():
         return ctrl.state_snapshot()
+
+    @app.get("/api/performance")
+    def get_performance(gpu: bool = False):
+        tel = ctrl.audio.telemetry
+        buffered = max(0, tel.get('total_samples', 0) - tel.get('sample', 0))
+        return {**ctrl.performance.snapshot(), 'buffered_sec': buffered / ctrl.sr,
+                'backend': tel.get('backend'), 'resources': resources(gpu=gpu)}
 
     @app.get("/api/critic")
     def get_critic_status():

@@ -1,0 +1,155 @@
+"""按相同输入运行离线 CLI 或固定曲序的后台交接，校验浮点 PCM、导出文件和规划。"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+import numpy as np
+import pyloudnorm
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from autodj import cache, cli, io, pipeline
+from autodj.analyze import stems
+from autodj.clip import _clip_from_start, _populate_clip_features, choose_clip
+from autodj.energy import acoustic_energy_vector
+from autodj.live.controller import _waveform_peaks
+from autodj.live.levels import live_track_gain, live_vocal_balance
+from autodj.live.renderer import render_first_deck, render_handoff_segment
+from autodj.performance import Performance, measure, resources
+from autodj.phrases import asr_phrase_scope, recording
+from autodj.render import plan_transition
+
+
+def digest(data):
+    encoded = json.dumps(data, sort_keys=True, default=lambda x: x.item()).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def offline(source, minutes, directory):
+    identity = {}
+    original = cli.render
+
+    def capture(*args, **kwargs):
+        audio, transitions = original(*args, **kwargs)
+        identity.update(frames=len(audio), pcm=hashlib.sha256(np.ascontiguousarray(audio)).hexdigest())
+        return audio, transitions
+
+    wav = directory / 'mix.wav'
+    started = time.perf_counter()
+    with patch.object(cli, 'render', capture):
+        if cli.main([str(source), '--minutes', str(minutes), '-o', str(wav)]):
+            raise RuntimeError('离线渲染失败')
+    elapsed = time.perf_counter() - started
+    cue = json.loads(wav.with_suffix('.cue.json').read_bytes())
+    cue.pop('output')
+    identity['cue'] = digest(cue)
+    for suffix in ('.wav', '.flac', '.mp3', '.selection.json', '.phrases.json'):
+        path = wav.with_suffix(suffix)
+        if suffix in ('.mp3', '.phrases.json') and not path.exists():
+            continue
+        with path.open('rb') as stream:
+            identity[suffix] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return identity, elapsed
+
+
+def live(root, limit):
+    """只用本地清单和录音，逐次传递真实渲染状态。无声卡、无选曲或实时截止时间。"""
+    rows = json.loads((root / 'library.json').read_bytes())['series'][:limit]
+    if len(rows) < 2:
+        raise ValueError('至少需要两首本地歌曲')
+    sr = io.SAMPLE_RATE
+    meter = pyloudnorm.Meter(sr)
+    pcm = hashlib.sha256()
+    frames = 0
+    tracks, transitions = [], []
+    started = time.perf_counter()
+    with (patch.object(cache, 'CACHE_DIR', root/'cache'), patch.object(stems, 'STEM_DIR', root/'stems'),
+          asr_phrase_scope(True)):
+        for i, row in enumerate(rows):
+            path = (root/'local'/Path(row['path']).name).resolve(strict=True)
+            track = pipeline.analyze_track(path, sr, meter)
+            if track.pcm_sha256 != row['sha']:
+                raise ValueError(f'第 {i+1} 首录音指纹与清单不符')
+            with measure('prepare_clip'):
+                clip = choose_clip(track, 110.) if i else _clip_from_start(track, 110.)
+                _populate_clip_features([track], [clip])
+                energy = acoustic_energy_vector(track, clip)
+                peaks = _waveform_peaks(track, clip)
+                gain = live_track_gain(track, clip)
+                balance = live_vocal_balance(track, clip)
+                catalog = recording(track)
+            tracks.append([asdict(clip), track.pcm_sha256, gain, balance, peaks,
+                           energy.tolist() if energy is not None else None,
+                           track.clip_timbre.tolist() if track.clip_timbre is not None else None,
+                           len(catalog.get('starts', []))])
+            if not i:
+                deck = render_first_deck(track, path, clip, gain, balance)
+                continue
+            floor = max(deck.a_floor, deck.body_start_sec + max(0., len(deck.audio)/sr - 78.) + 4.5)
+            plan = plan_transition(deck.track, track, deck.clip, clip, deck.gain_db, 20*np.log10(gain),
+                                   floor, deck.balance, balance, recent=[t['tech'] for t in transitions[-2:]])
+            chunk = render_handoff_segment(deck, track, path, clip, gain, balance, plan)
+            transitions.append(asdict(chunk.transition))
+            for part in (deck.audio[:chunk.replace_from_deck_frame], chunk.ramp_pcm, chunk.crossfade_pcm):
+                pcm.update(np.ascontiguousarray(part))
+                frames += len(part)
+            deck = chunk.next_state
+        pcm.update(np.ascontiguousarray(deck.audio))
+    elapsed = time.perf_counter() - started
+    return dict(frames=frames + len(deck.audio), pcm=pcm.hexdigest(), tracks=digest(tracks),
+                transitions=digest(transitions)), elapsed
+
+
+def compare(expected, actual):
+    return sorted(k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--offline', type=Path, help='本地音频目录')
+    source.add_argument('--live', type=Path, help='包含 library.json、local、cache 和 stems 的目录')
+    parser.add_argument('--limit', type=int, default=11, help='实时对照的前 N 首')
+    parser.add_argument('--minutes', type=float, default=20, help='离线目标时长')
+    parser.add_argument('--compare', type=Path, help='基线 JSON，任一结果有变化返回非零')
+    parser.add_argument('-o', '--report', type=Path, required=True, help='新 JSON 报告路径')
+    args = parser.parse_args()
+    if args.report.exists():
+        parser.error('报告已存在，请换一个新路径')
+    baseline = json.loads(args.compare.read_bytes())['identity'] if args.compare else None
+    monitor = Performance()
+    start = resources()
+    with monitor.collect(), tempfile.TemporaryDirectory() as tmp:
+        if args.offline:
+            identity, elapsed = offline(args.offline, args.minutes, Path(tmp))
+        else:
+            identity, elapsed = live(args.live.resolve(), args.limit)
+    usage = resources()
+    for name in ('cpu_sec', 'children_cpu_sec'):
+        usage[name] -= start[name]
+    changes = compare(baseline, identity) if baseline is not None else None
+    report = dict(elapsed_sec=elapsed, resources=usage, **monitor.snapshot(),
+                  identity=identity, changed=changes)
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    with args.report.open('x') as output:
+        json.dump(report, output, indent=2)
+        output.write('\n')
+    print(f'{elapsed:.2f} 秒，{identity["frames"]} 帧，PCM {identity["pcm"]}')
+    if changes:
+        print('与基线有差异', changes, file=sys.stderr)
+        return 1
+    if baseline is not None:
+        print('与基线一致')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

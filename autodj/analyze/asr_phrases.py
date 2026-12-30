@@ -21,6 +21,7 @@ import threading
 import numpy as np
 from scipy import signal
 
+from autodj.performance import measure
 from autodj import cache
 from autodj.analyze import sentences
 from autodj.analyze.stems import STEM_VERSION, slice_vocals
@@ -323,7 +324,8 @@ def _cached_raw_asr(path, vocals: np.ndarray, sr: int, pcm_sha: str,
         hit2 = cache.load(path, "asr_raw", version, salt)
         if hit2 is not None:
             return hit2[1]["segments"]
-        segs = transcribe_vocal_stem(vocals, sr, model_size=model_size, language=language)
+        with measure('whisper'):
+            segs = transcribe_vocal_stem(vocals, sr, model_size=model_size, language=language)
         cache.save(path, "asr_raw", version, {"_empty": np.zeros(1, dtype=np.int8)}, {"segments": segs}, salt)
         return segs
 

@@ -49,6 +49,7 @@ from autodj.live.renderer import (
 )
 from autodj.phrases import asr_phrase_scope
 from autodj.pipeline import analyze_track
+from autodj.performance import Performance, measure
 from autodj.preferences import FEEDBACK, accepted_pairs, clean_name, rejected_pairs
 from autodj.render import plan_transition
 
@@ -167,7 +168,9 @@ class LiveDJController:
             on_status=self._set_autopilot_status,
         )
 
-        rust = RustAudioBridge(sr=self.sr)
+        self.performance = Performance()
+        self._first_frame_since: float | None = None
+        rust = RustAudioBridge(sr=self.sr, on_telemetry=self._observe_playhead)
         if use_rust_engine and rust.available and rust.start():
             self.audio = rust
         else:
@@ -272,6 +275,13 @@ class LiveDJController:
             self._log(f"忽略 {skipped_dup} 首已在播放或待播队列中的重复曲目")
         return created
 
+    def _observe_playhead(self, telemetry: dict) -> None:
+        # Rust 遥测线程以 30 Hz 上报播放进度，无法测到系统和扬声器的物理延迟。
+        since = self._first_frame_since
+        if since is not None and telemetry.get('playing') and telemetry.get('sample', 0) > 0:
+            self._first_frame_since = None
+            self.performance.record('enqueue_to_playhead', time.monotonic() - since)
+
     def _analyze_loop(self) -> None:
         meter = pyloudnorm.Meter(self.sr)
         while not self._stop_flag.is_set():
@@ -284,8 +294,8 @@ class LiveDJController:
                 self._analyzing_item = item
                 self._analyzing_active = True
             try:
-                t0 = time.time()
-                with asr_phrase_scope(True):
+                t0 = time.monotonic()
+                with self.performance.collect(), asr_phrase_scope(True):
                     # 全部重度计算（节拍、分轨、CLAP、LUFS、波形、能量 FFT、音色/9 维律动、首曲渲染）
                     # 一律在 self._lock 之外完成，把锁内临界区从 ~720ms 压到 <2ms，彻底消除 UI 卡顿
                     track = analyze_track(item.path, self.sr, meter)
@@ -369,10 +379,12 @@ class LiveDJController:
                             if replaced_title:
                                 self._log(f"✨ 队列优胜劣汰：用「{item.title}」替换掉偏弱曲目「{replaced_title}」")
                             else:
-                                self._log(f"就绪：{item.title}（{track.grid.bpm:.1f} BPM · {time.time()-t0:.1f}s）")
+                                self._log(f"就绪：{item.title}（{track.grid.bpm:.1f} BPM · {time.monotonic()-t0:.1f}s）")
                         clip_energy = float(clip.energy)
                     # 首曲 PCM 推入 Rust 声卡也在锁外执行，绝不卡住 WebSocket 推送
+                    self.performance.record('track_ready', time.monotonic() - t0)
                     if need_first_splice is not None:
+                        self._first_frame_since = item.enqueued_at
                         self.audio.splice(0, need_first_splice.audio)
                         self.audio.play()
                     # 锁外回写曲库 SQLite，把已完整分轨分析的曲目升级为 Tier 2「⚡ 秒接」
@@ -421,7 +433,8 @@ class LiveDJController:
                 self._stop_flag.wait(1.5)
                 continue
             try:
-                extract_track_asr_phrases(target_track)
+                with self.performance.collect():
+                    extract_track_asr_phrases(target_track)
             except Exception:
                 pass
             self._stop_flag.wait(0.25)
@@ -430,7 +443,8 @@ class LiveDJController:
         """核心自动 Mix 调度循环：提前预渲染 Deck A → Deck B 并精确 Splice 进 Rust 引擎。"""
         while not self._stop_flag.is_set():
             try:
-                self._tick_schedule()
+                with self.performance.collect():
+                    self._tick_schedule()
                 self._maybe_autofill()
             except Exception as exc:
                 self._log(f"自动调度异常: {exc}", level="error")
@@ -755,7 +769,13 @@ class LiveDJController:
         """在 `_render_lock` 保护下将交接 PCM 送入音频引擎（不持 UI 主锁 `self._lock`），再瞬间更新状态。"""
         splice_sample = int(round(chunk.replace_from_mix_sec * self.sr))
         combined = np.vstack([chunk.ramp_pcm, chunk.crossfade_pcm, chunk.b_body_pcm])
-        self.audio.splice(splice_sample, combined)
+        with self.performance.collect(), measure('send_pcm'):
+            self.audio.splice(splice_sample, combined)
+        self.performance.record('splice_margin', chunk.replace_from_mix_sec -
+                                float(self.audio.telemetry.get('sample', 0)) / self.sr)
+        self.performance.count('handoffs')
+        if chunk.transition.tech in ('tail_crossfade', 'seamless_continue'):
+            self.performance.count(chunk.transition.tech)
         if not self._user_paused:
             self.audio.play()
 
@@ -991,7 +1011,7 @@ class LiveDJController:
 
     def mix_now(self) -> dict:
         """一键智能提前切歌：锁外规划与渲染，失败自动优雅降级，并原子替换未播到的旧交接。"""
-        with self._render_lock:
+        with self.performance.collect(), measure('mix_now'), self._render_lock:
             with self._lock:
                 if self.deck_a is None:
                     raise ValueError("当前没有正在播放的曲目")

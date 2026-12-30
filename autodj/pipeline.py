@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pyloudnorm
 
+from autodj.performance import measure
 from autodj import cache, io
 from autodj.analyze import BeatGrid, analyze_beats_file, extract_transition_features
 from autodj.analyze.curves import (
@@ -64,7 +65,8 @@ def _grid(path: Path) -> BeatGrid:
         arrays, scalars = hit
         return BeatGrid(beats=arrays["beats"], bars=arrays["bars"], **scalars)
 
-    grid = analyze_beats_file(path)
+    with measure('beat_this'):
+        grid = analyze_beats_file(path)
     cache.save(path, "grid", _GRID_V,
                {"beats": grid.beats, "bars": grid.bars},
                {"bpm": grid.bpm, "confidence": grid.confidence, "source": grid.source})
@@ -94,6 +96,7 @@ def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
     return loudness, timbre, curves
 
 
+@measure('analyze_track')
 def analyze_track(path: Path, sr: int, meter: pyloudnorm.Meter) -> TrackAnalysis:
     audio = io.load_audio(path, sr)
     grid = _grid(path)
@@ -104,6 +107,7 @@ def analyze_track(path: Path, sr: int, meter: pyloudnorm.Meter) -> TrackAnalysis
     )
 
 
+@measure('analyze_all')
 def analyze_all(paths: list[Path], sr: int, verbose: bool = True) -> list[TrackAnalysis]:
     meter = pyloudnorm.Meter(sr)
     out = []
