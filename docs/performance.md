@@ -65,3 +65,14 @@
   `clap_profile` 包含人声旋律度测量，`demucs` 只含模型分离。`resources` 报告本进程 CPU 秒、
   已退出子进程的 CPU 秒和本进程峰值 RSS。macOS 可请求 `/api/performance?gpu=true`
   获取系统 GPU 的瞬时利用率，读取失败则省略。普通播放与状态推送不调用系统采样工具。
+
+### 并行渲染的边界
+
+- 按 CPU 和可用内存限制并发，默认上限为 3。macOS 出现内存压力警告时最多双路，严重时串行。
+  可用 `AUTODJ_WORKERS=1` 强制串行对照，或设为 2 限制并发。离线报告的
+  `render_workers_1`、`render_workers_2` 或 `render_workers_3` 记录本次交接窗口上限。
+- 离线最多提前算两处已缓存分轨的变速交接。真正轮到该处时，逐字节比对承接上一段的波形，
+  另核对增益和人声开关。命中记为 `parallel_hit`，有差异记为 `parallel_retry` 并用实际输入重算，
+  后台计算失败记为 `parallel_error` 并在主流程重试。冻结过渡、回切和成品时间轴由主流程处理。
+- 实时渲染可以并行读取两侧分轨，在 A 连续变速时准备 B 的主体和包络。入口衰减依旧用实际混合波形计算。
+  FLAC 与 MP3 共用同一份量化后的 PCM，FFmpeg 仍写入可寻址文件及 Xing 帧。单路或管道编码失败时从 FLAC 编码。

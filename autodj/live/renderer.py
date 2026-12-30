@@ -15,10 +15,11 @@ import time
 
 import numpy as np
 
+from autodj.parallel import together, worker_limit
 from autodj.performance import measure
 from autodj import blend, dynamics, tempo
 from autodj.analyze.rhythm import beat_shift
-from autodj.analyze.stems import slice_stems
+from autodj.analyze.stems import has_stems, slice_stems
 from autodj.clip import Clip
 from autodj.handoff import entry_gain, restrain_rendered_entry, rhythm_handoff
 from autodj.live.lyrics import phrase_pair, safe_levels
@@ -228,11 +229,15 @@ def render_handoff_segment(
         b_gain_db + b_balance[1] + corr_db + entry_trim,
     )
 
-    sa = slice_stems(a_state.path, a.audio, sr, t_exit, t_exit + a_len)
+    parallel = has_stems(a_state.path) and has_stems(b_path) and worker_limit() > 1
+    sa, sb = together(
+        lambda: slice_stems(a_state.path, a.audio, sr, t_exit, t_exit + a_len),
+        lambda: slice_stems(b_path, b.audio, sr, b_start, b_source_end),
+        enabled=parallel,
+    )
     sa = {kk: vv * a_state.gain * _g(a_state.balance, kk) for kk, vv in sa.items()}
     if a_state.mute_outgoing:
         sa["vocals"].fill(0.0)
-    sb = slice_stems(b_path, b.audio, sr, b_start, b_source_end)
     opening = entry_gain(len(sb['vocals']), sr, entry_trim, b_bar)[:, None]
     sb = {kk: vv * gb_lin * _g(b_balance, kk) * opening for kk, vv in sb.items()}
     if body < fade:
@@ -304,10 +309,41 @@ def render_handoff_segment(
     if tech == "filter_swap":
         a_mix = blend.sweep_filter(a_mix, sr, "highpass", 60.0, 1200.0)
 
-    stretch_start = time.monotonic()
-    seg, a_mix = _outgoing(ramp, a_mix * carry_gain, sr, ratio,
-                           n_fade + round(echo_tail_sec * sr), frozen=frozen, shift_sec=shift_sec)
-    stretch_cost = time.monotonic() - stretch_start
+    def outgoing():
+        stretch_start = time.monotonic()
+        seg, stretched = _outgoing(ramp, a_mix * carry_gain, sr, ratio,
+                                   n_fade + round(echo_tail_sec * sr), frozen=frozen, shift_sec=shift_sec)
+        return seg, stretched, time.monotonic() - stretch_start
+
+    def incoming(n):
+        env_b = blend.envelopes(
+            n, swap, sr, mode=mode,
+            rhythm_swap=rhythm_swap, body_end=body / fade, low_swap=low_swap, low_span=low_span,
+            a_vocal_end=(a_vocal_end / (fade * b_bar) if a_vocal_end is not None else None),
+            b_delay=b_delay / (fade * b_bar),
+            b_vocal_pickup=b_vocal_pickup / (fade * b_bar),
+            instrumental_handoff=instrumental_handoff,
+            melody_span=melody_span,
+            b_vocal_start=(b_vocal_start / (fade * b_bar) if b_vocal_start is not None else None),
+            hold_a_inst_until_b=hold_a_inst,
+        )
+        if gate:
+            env_b["b_vocal"] = vocal_gain(p, n, sr)
+        b_mix = (
+            blend.apply_hybrid(sb, "b", env_b, n, sr, rhythm_swap)
+            if hybrid_low else blend.apply(sb, "b", env_b, n)
+        )[:n]
+        return env_b, b_mix
+
+    def prepare_incoming():
+        # 只有 B 侧的原始主体、分轨包络与 A 的变速相互独立。入口补偿仍需真实合成波形。
+        env, mixed = incoming(min(n_fade, len(sb['vocals'])))
+        tail = _lift_span(b.audio, b_path, sr, b_source_end, b_clip.end, b_balance)
+        return env, mixed, tail
+
+    (seg, a_mix, stretch_cost), (env_b, b_mix, b_tail) = together(
+        outgoing, prepare_incoming, enabled=parallel and abs(ratio - 1.) >= tempo.BYPASS,
+    )
     if extension:
         diff = exit_gain(exit_gate, int(t_exit * sr) / sr, n_a, sr) - env_a["a_vocal"]
         extra = sa["vocals"][:n_a] * (diff * carry_gain)[:, None]
@@ -318,23 +354,9 @@ def render_handoff_segment(
         echo_carry = a_mix[n_fade:n_fade + int(round(echo_tail_sec * sr))].copy()
 
     n = min(len(a_mix), n_fade, len(next(iter(sb.values()))))
-    env_b = blend.envelopes(
-        n, swap, sr, mode=mode,
-        rhythm_swap=rhythm_swap, body_end=body / fade, low_swap=low_swap, low_span=low_span,
-        a_vocal_end=(a_vocal_end / (fade * b_bar) if a_vocal_end is not None else None),
-        b_delay=b_delay / (fade * b_bar),
-        b_vocal_pickup=b_vocal_pickup / (fade * b_bar),
-        instrumental_handoff=instrumental_handoff,
-        melody_span=melody_span,
-        b_vocal_start=(b_vocal_start / (fade * b_bar) if b_vocal_start is not None else None),
-        hold_a_inst_until_b=hold_a_inst,
-    )
-    if gate:
-        env_b["b_vocal"] = vocal_gain(p, n, sr)
-    b_mix = (
-        blend.apply_hybrid(sb, "b", env_b, n, sr, rhythm_swap)
-        if hybrid_low else blend.apply(sb, "b", env_b, n)
-    )[:n]
+    if n != len(b_mix):
+        # 旧配方和未变速窗口可能少一帧。必须按实际窗口重算整条曲线。
+        env_b, b_mix = incoming(n)
     extra_trim = restrain_rendered_entry(a_mix[:n], b_mix, seg, sr,
                                          b_delay - b_vocal_pickup, b_bar, 4.0 + entry_trim)
     if extra_trim < -0.01:
@@ -389,7 +411,6 @@ def render_handoff_segment(
 
     # ---- B 侧主体 b_tail ----
     mute_next = bool(gate and gate["evidence"] == "instrumental")
-    b_tail = _lift_span(b.audio, b_path, sr, b_source_end, b_clip.end, b_balance)
     if gate:
         count = len(b_tail) if mute_next else min(
             len(b_tail), max(0, int(np.ceil((b_vocal_start + gate["rise_sec"] - n / sr) * sr)))

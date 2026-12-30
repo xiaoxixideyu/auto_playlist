@@ -73,6 +73,14 @@ def _separator():
         return _sep
 
 
+def has_stems(path: Path | None) -> bool:
+    """只有分轨已落盘才允许并行读，避免同时启动两个首次分离任务。"""
+    try:
+        return path is not None and (_dir(Path(path)) / 'meta.json').is_file()
+    except OSError:
+        return False
+
+
 def _load_cached(d: Path, n: int) -> dict[str, np.ndarray] | None:
     meta_f = d / "meta.json"
     if not meta_f.exists():

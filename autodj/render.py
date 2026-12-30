@@ -11,15 +11,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+import subprocess
 
 import numpy as np
 import pyloudnorm
 import pyrubberband
 
-from autodj.performance import measure
+from autodj.parallel import submit, worker_limit
+from autodj.performance import count, measure
 from autodj import blend, dynamics, tempo
-from autodj.analyze.stems import slice_stems, slice_vocals
+from autodj.analyze.stems import has_stems, slice_stems, slice_vocals
 from autodj.analyze.harmony import local_compatibility
 from autodj.analyze.rhythm import beat_shift, local_beat_alignment
 from autodj.arrangement import arrange_passages
@@ -1609,6 +1613,28 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float | None = None,
     return best[1], best[2], best[3], kept
 
 
+@dataclass
+class _Ramp:
+    """一处交接从前一次渲染继承的全部输入，已包含上一处真实入口补偿和回声。"""
+    audio: np.ndarray
+    carry_gain: float
+    mute: bool
+
+    def matches(self, other):
+        return (self.mute == other.mute and self.carry_gain == other.carry_gain
+                and self.audio.dtype == other.audio.dtype and self.audio.shape == other.audio.shape
+                and np.array_equal(self.audio.view('u1'), other.audio.view('u1')))
+
+
+@dataclass
+class _Passage:
+    seg: np.ndarray
+    region: np.ndarray
+    tail: np.ndarray
+    tail_gain: np.ndarray
+    transition: Transition
+
+
 @measure('render')
 def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
            paths: list[Path] | None = None, target_lufs: float = -14.0,
@@ -1649,78 +1675,18 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         # 旧 cue、试听工具或调用者给的计划也必须重新核对录音与句界。
         plans = _finalize_entries(ordered, oclips, plans)
 
-    first, fclip = ordered[0], clips[order[0]]
-    # 只保留末曲主体供下一次截取。已定段按成品帧数定位，整场只在最后合并一次。
-    parts: list[np.ndarray] = []
-    fixed_frames = 0
-    current = _lift_span(first.audio, paths[order[0]] if stems else None, sr,
-                         fclip.start, fclip.end, bal[0]) * gains[0]
-    cur_origin = -fclip.start          # 本地 0 落在成品的第几秒
-    a_floor = fclip.start              # A 自己进场的 crossfade 结束的本地时刻
-    transitions: list[Transition] = []
-    prev_region_end = 0.0             # 上一处 crossfade 结束的成品时刻
-    mute_outgoing = False
-    tail_gain = None
-    tail_frame = int(fclip.start * sr)
+    def source_end(plan):
+        delay = plan.get('b_delay_sec', 0.) if stems else 0.
+        return plan['b_start'] + plan['fade'] * plan['b_bar'] - delay
 
-    for k in range(1, len(ordered)):
-        a, b = ordered[k - 1], ordered[k]
-        a_path = paths[order[k - 1]] if paths else None
-        b_path = paths[order[k]] if paths else None
-        a_clip, b_clip = clips[order[k - 1]], clips[order[k]]
-        # 复用 plan_set 已经算过的规划:重算一遍不但浪费,还会因为 a_floor
-        # 的传递方式稍有不同而算出和时长预测不一致的窗口。
-        plan = (plans[k - 1] if plans is not None else
-                plan_transition(a, b, a_clip, b_clip, gdb[k - 1], gdb[k], a_floor,
-                                bal[k - 1], bal[k],
-                                recent=[t.tech for t in transitions[-2:]]))
-
-        t_exit, a_bar = plan["t_exit"], plan["a_bar"]
-        b_start, b_bar = plan["b_start"], plan["b_bar"]
-        ratio, bars, fade = plan["ratio"], plan["bars"], plan["fade"]
-        b_delay = plan.get("b_delay_sec", 0.0) if stems else 0.0
-        a_vocal_end = plan.get("a_vocal_end_sec") if stems else None
-        exit_gate = plan.get('vocal_exit') if stems else None
-        b_vocal_pickup = plan.get("b_vocal_pickup_sec", 0.0) if stems else 0.0
-        instrumental_handoff = plan.get("instrumental_handoff", False) if stems else False
-        hybrid_low = plan.get('hybrid_low', False) if stems else False
-        melody_span = plan.get('melody_span', 1.)
-        melody_carve_db = plan.get('melody_carve_db', 0.)
-        # 后一处 ramp 后 A 会被重新取样,不可在那里突然恢复一段未获起句的人声。
-        played_end = (plans[k]['ramp_at'] if plans is not None and k < len(plans)
-                      else b_clip.end)
-        b_vocal_start = plan.get('b_vocal_start_sec') if stems else None
-        gate = plan.get('vocal_entry') if stems else None
-        echo_tail_sec = plan.get('echo_tail_sec', b_bar/2. if plan['tech']=='echo_throw' else 0.) if stems else 0.
-        echo_carry = np.zeros((0,2),dtype=np.float32)
-        if not 0.0 <= b_vocal_pickup <= min(b_delay, b_start):
-            raise ValueError("B 人声起音必须放在已有入口留白里,且源时间不得为负")
-        entry_trim = plan.get("entry_trim_db", 0.0)
-        b_source_end = b_start + fade * b_bar - b_delay
+    def entry_levels(k, plan):
+        b, b_clip = ordered[k], oclips[k]
+        b_start, b_bar, fade = plan['b_start'], plan['b_bar'], plan['fade']
+        b_delay = plan.get('b_delay_sec', 0.) if stems else 0.
         body = plan.get('body_bars', fade) if stems else fade
-        if body != fade and (body != 4 or fade != 6 or plan.get('rhythm_bars') != 5
-                             or not hybrid_low or not exit_gate or plan.get('accepted_recipe_reused')):
-            raise ValueError('延留节奏需要四小节旋律、确认的尾句与六小节分轨窗口')
         body_stop = b_start + body * b_bar - b_delay
-        ramp_at = plan.get("ramp_at", t_exit - a_bar * bars)   # A 本地,钉在网格上
-
-        # 分段增益:把两侧「将要叠在一起的那段」的电平差补掉一半,过渡后
-        # 在 SEG_GAIN_BARS 小节内平滑退回原样。逐首增益按整曲响度算,管不了
-        # 曲内起伏 —— 那正是用户说「第三首对比第四首有点小」的原因。
-        # 整个差值都加在 B 上,不是一半。补偿只施加于 B 这一侧,取一半就只补了
-        # 一半的落差 —— 实测 15:15 那处差 6.3dB,按一半补完仍然跳 6.3dB。
-        # plan["a_db"] / plan["b_db"] 是人声/整混的加权值,用来选窗口;gain 补偿
-        # 要的是**整混跳变**,所以用 _level_of 回传的纯整混分量重算一遍。
-        # A 侧量退出点前的尾巴,这是「A 死尾巴」类失败的窗口(见 plan_transition
-        # 里同一处);B 侧量 **crossfade 之后** 的一段 —— verify 的 after 窗
-        # 就是它:耳朵在混音落定后第一个持续接到的电平,补偿要对上那个。
-        # A 侧电平窗用 a_fade_sec(A 侧 crossfade 源片段在本地时间轴上的长度),
-        # 不是 fade × a_bar —— 八度折叠时两者不相等,量错窗口会让补偿和
-        # plan_transition 里选锚点用的窗口对不上。
-        a_fade_sec = plan.get("a_fade_sec", fade * a_bar)
-        a_dip0, a_dip1 = t_exit - a_fade_sec, t_exit
-        bump_a = lift_mix_bump(a.curves, a_dip0, a_dip1, bal[k - 1])
-        a_mix_db = _level_of(a.curves, a_dip0, a_dip1, 0.0, bump_a)[2]
+        played_end = plans[k]['ramp_at'] if plans is not None and k < len(plans) else b_clip.end
+        entry_trim = plan.get('entry_trim_db', 0.)
         # 只延留鼓时，新歌旋律和主唱仍从原来的位置进入主体。曲内配平也
         # 绑定这个源位置，避免一处鼓长短的调整改变下一次已认可的交接。
         b_after0, b_after1 = _measure_after(b.curves, b_start - b_delay, body, b_bar)
@@ -1746,26 +1712,22 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             corr_db, entry_trim = dynamics.reconcile_entry(
                 getattr(b, 'levels', None), body_stop, played_end, corr_db, entry_trim)
 
-        n_fade = int(round(fade * b_bar * sr))
+        return corr_db, entry_trim
 
-        # ---- A 侧 ----
-        i_ramp = int(round((ramp_at + cur_origin) * sr))
-        i_fade = int(round((t_exit + cur_origin) * sr))
-        # 旧时间轴或退化选点可能略微回切上一段的尾部，此时保留原来的全局切片语义。
-        if i_ramp < fixed_frames or i_fade < fixed_frames:
-            current = np.concatenate([*parts, current])
-            parts.clear()
-            fixed_frames = 0
-        head = current[:i_ramp - fixed_frames]
-        head_frames = fixed_frames + len(head)
-        ramp = current[i_ramp - fixed_frames:i_fade - fixed_frames]
+    def is_frozen(plan):
+        return (preserve_accepted and plan.get('accepted_recipe_reused', False)
+                and not plan.get('continuous_recipe'))
+
+    def ramp_input(k, plan, ramp, begin, idx, tail_frame, tail_gain, mute):
+        a = ordered[k-1]
+        a_path = paths[order[k-1]] if paths else None
+        exit_gate = plan.get('vocal_exit') if stems else None
+        t_exit = plan['t_exit']
         if exit_gate:
             end = exit_gate['phrase_end_sec']
-            a_vocal_end = (end - t_exit) / ratio
             if end < t_exit:
                 # 原速整混的帧起点沿用 _lift_span 的截整，避免一帧错位导致相消不净。
                 # 只撤去已结束的人声，保留伴奏和上一处实际的曲内、分段配平。
-                begin = i_ramp - round(prev_region_end * sr)
                 src = tail_frame + begin
                 offset = max(0, int(end * sr) - src)
                 if offset < len(ramp):
@@ -1777,14 +1739,89 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
                         weight *= tail_gain[begin+offset:begin+len(ramp)]
                     ramp = ramp.copy()
                     ramp[offset:] -= dry * (weight * gains[k-1] * gv)[:, None]
-        frozen = (preserve_accepted and plan.get('accepted_recipe_reused', False)
-                  and not plan.get('continuous_recipe'))
+        frozen = is_frozen(plan)
         # 上一处给这首歌的补偿，在 A 改用分轨时仍然有效。继承接缝处的
         # 实际倍率，避免低频在非零采样处突然跳回未补偿电平。
         carry_gain = 1.
         if tail_gain is not None and len(tail_gain) and not frozen:
-            idx = i_fade - round(prev_region_end * sr)
             carry_gain = float(tail_gain[min(max(0, idx), len(tail_gain)-1)])
+
+        return _Ramp(ramp, carry_gain, mute)
+
+    def make_body(k, plan, n, corr_db, entry_trim, echo_carry):
+        b, b_clip = ordered[k], oclips[k]
+        b_path = paths[order[k]] if paths else None
+        b_start, b_bar, fade = plan['b_start'], plan['b_bar'], plan['fade']
+        b_delay = plan.get('b_delay_sec', 0.) if stems else 0.
+        b_source_end = source_end(plan)
+        body = plan.get('body_bars', fade) if stems else fade
+        body_stop = b_start + body * b_bar - b_delay
+        gate = plan.get('vocal_entry') if stems else None
+        b_vocal_start = plan.get('b_vocal_start_sec') if stems else None
+        # A 独奏段不再回写。B 只从本次正式交接进入，抢拍字头与首句连续。
+        mute_outgoing = bool(gate and gate['evidence'] == 'instrumental')
+        b_tail = _lift_span(b.audio, b_path if stems else None, sr, b_source_end, b_clip.end, bal[k])
+        if gate:
+            # 整混里已有一份人声。用相同的原曲帧和增益消掉尚未开门的部分,
+            # 过了首字后继续用未重建的整混。此处不能只处理交接窗口。
+            count = len(b_tail) if mute_outgoing else min(len(b_tail), max(0, int(np.ceil(
+                (b_vocal_start+gate['rise_sec']-n/sr)*sr))))
+            if count:
+                dry = slice_stems(b_path, b.audio, sr, b_source_end,
+                                  b_source_end+(count+1)/sr)['vocals'][:count]
+                gv = 1. if max(map(abs, bal[k])) < .05 else 10.**(bal[k][0]/20.)
+                b_tail = b_tail.copy()
+                b_tail[:count] -= dry * (gv * (1.-vocal_gain(plan, count, sr, n/sr)))[:, None]
+        b_tail = b_tail * gains[k]
+        tail_gain = entry_gain(len(b_tail), sr, entry_trim, b_bar,
+                               offset=b_source_end - b_start)
+        b_tail *= tail_gain[:, None]
+        # B 在原旋律窗口后已经开始恢复增益。新增的两小节与后续干声
+        # 从同一个源帧起算，共用一条衰减曲线，短片段也不能分两次取长度。
+        overlap = int(b_source_end*sr) - int(body_stop*sr)
+        decay = _decay(len(b_tail) + overlap, sr, corr_db, b_bar, SEG_GAIN_BARS)
+        overlap_gain, decay = decay[:overlap], decay[overlap:]
+        b_tail *= decay
+        tail_gain = tail_gain * decay[:, 0]
+        if echo_carry is not None:
+            carry_len = min(len(b_tail), len(echo_carry))
+            b_tail[:carry_len] += echo_carry[:carry_len]
+        return b_tail, tail_gain, overlap_gain
+
+    def mix_pair(k, plan, incoming):
+        a, b = ordered[k-1:k+1]
+        a_path = paths[order[k-1]] if paths else None
+        b_path = paths[order[k]] if paths else None
+        ramp, carry_gain, mute_outgoing = incoming.audio, incoming.carry_gain, incoming.mute
+        frozen = is_frozen(plan)
+        t_exit, a_bar = plan["t_exit"], plan["a_bar"]
+        b_start, b_bar = plan["b_start"], plan["b_bar"]
+        ratio, bars, fade = plan["ratio"], plan["bars"], plan["fade"]
+        b_delay = plan.get("b_delay_sec", 0.0) if stems else 0.0
+        a_vocal_end = plan.get("a_vocal_end_sec") if stems else None
+        exit_gate = plan.get('vocal_exit') if stems else None
+        b_vocal_pickup = plan.get("b_vocal_pickup_sec", 0.0) if stems else 0.0
+        instrumental_handoff = plan.get("instrumental_handoff", False) if stems else False
+        hybrid_low = plan.get('hybrid_low', False) if stems else False
+        melody_span = plan.get('melody_span', 1.)
+        melody_carve_db = plan.get('melody_carve_db', 0.)
+        b_vocal_start = plan.get('b_vocal_start_sec') if stems else None
+        gate = plan.get('vocal_entry') if stems else None
+        echo_tail_sec = plan.get('echo_tail_sec', b_bar/2. if plan['tech']=='echo_throw' else 0.) if stems else 0.
+        echo_carry = None
+        if not 0.0 <= b_vocal_pickup <= min(b_delay, b_start):
+            raise ValueError("B 人声起音必须放在已有入口留白里,且源时间不得为负")
+        b_source_end = source_end(plan)
+        body = plan.get('body_bars', fade) if stems else fade
+        if body != fade and (body != 4 or fade != 6 or plan.get('rhythm_bars') != 5
+                             or not hybrid_low or not exit_gate or plan.get('accepted_recipe_reused')):
+            raise ValueError('延留节奏需要四小节旋律、确认的尾句与六小节分轨窗口')
+        ramp_at = plan.get('ramp_at', t_exit - a_bar * bars)
+        a_fade_sec = plan.get('a_fade_sec', fade * a_bar)
+        if exit_gate:
+            a_vocal_end = (exit_gate['phrase_end_sec'] - t_exit) / ratio
+        corr_db, entry_trim = entry_levels(k, plan)
+        n_fade = int(round(fade * b_bar * sr))
 
         # A 侧 crossfade 源片段长度 = fade × b_bar × ratio(八度折叠后两侧等长)。
         # 旧版用 fade × a_bar,半速/倍速过渡上两侧长度不一致 → min() 截断 →
@@ -1958,57 +1995,13 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             fo, fi = equal_power_fade(n)
             region = a_seg[:n] * fo[:, None] + b_seg[:n] * fi[:, None]
 
-        # A 独奏段不再回写。B 只从本次正式交接进入，抢拍字头与首句连续。
-        mute_outgoing = bool(gate and gate['evidence'] == 'instrumental')
-        b_tail = _lift_span(b.audio, b_path if stems else None, sr,
-                            b_source_end, b_clip.end,
-                            bal[k])
-        if gate:
-            # 整混里已有一份人声。用相同的原曲帧和增益消掉尚未开门的部分,
-            # 过了首字后继续用未重建的整混。此处不能只处理交接窗口。
-            count = len(b_tail) if mute_outgoing else min(len(b_tail), max(0, int(np.ceil(
-                (b_vocal_start+gate['rise_sec']-n/sr)*sr))))
-            if count:
-                dry = slice_stems(b_path, b.audio, sr, b_source_end,
-                                  b_source_end+(count+1)/sr)['vocals'][:count]
-                gv = 1. if max(map(abs, bal[k])) < .05 else 10.**(bal[k][0]/20.)
-                b_tail = b_tail.copy()
-                b_tail[:count] -= dry * (gv * (1.-vocal_gain(plan, count, sr, n/sr)))[:, None]
-        b_tail = b_tail * gains[k]
-        tail_gain = entry_gain(len(b_tail), sr, entry_trim, b_bar,
-                               offset=b_source_end - b_start)
-        b_tail *= tail_gain[:, None]
-        a_at = (head_frames + len(seg)) / sr
-        if gate and not mute_outgoing:
-            gate = dict(gate, mix_sec=a_at+b_delay+gate['source_sec']-b_start,
-                        mix_end_sec=a_at+b_delay+gate['phrase_end_sec']-b_start)
-        if transitions and a_at <= transitions[-1].at:
-            # 不单调就说明退出点排到了进场点之前。宁可炸掉也别交一个成品:
-            # v18 第一版就静默产出过 2:58 之后接 2:38。
-            raise AssertionError(
-                f"过渡时刻不单调:{a_at:.2f}s 不晚于上一处 {transitions[-1].at:.2f}s "
-                f"({a.name[:30]} 退出点 {t_exit:.2f}s,进场结束 {a_floor:.2f}s)")
-        # B 在原旋律窗口后已经开始恢复增益。新增的两小节与后续干声
-        # 从同一个源帧起算，共用一条衰减曲线，短片段也不能分两次取长度。
-        overlap = int(b_source_end*sr) - int(body_stop*sr)
-        decay = _decay(len(b_tail) + overlap, sr, corr_db, b_bar, SEG_GAIN_BARS)
+        b_tail, tail_gain, overlap_gain = make_body(k, plan, n, corr_db, entry_trim, echo_carry)
+        overlap = len(overlap_gain)
         if overlap:
             region[-overlap:] = (a_mix[n-overlap:n] + b_mix[-overlap:]
-                                 * (decay[:overlap] / 10.**(corr_db/20.)))
-            decay = decay[overlap:]
-        b_tail *= decay
-        tail_gain = tail_gain * decay[:, 0]
-        tail_frame = int(b_source_end * sr)
-        carry_len = min(len(b_tail),len(echo_carry))
-        b_tail[:carry_len] += echo_carry[:carry_len]
-        # head、seg 都可能是视图，按段收拢后即可释放未播放的尾巴。
-        parts.append(np.concatenate((head, seg, region)))
-        fixed_frames = head_frames + len(seg) + n
-        current = b_tail.astype(np.result_type(parts[-1], b_tail), copy=False)
-        cur_origin = a_at + n / sr - b_source_end
-        a_floor = b_source_end+echo_tail_sec
-        prev_region_end = a_at + n / sr
+                                 * (overlap_gain / 10.**(corr_db/20.)))
 
+        # 这里只算局部偏移。主线程统一写入交接、主唱和节拍的成品时刻。
         # 锚点误差:ramp 起点与退出点对 A 真实小节线的偏离。ramp 起点在
         # `_pick_exit` 里钉在网格上,这里只是如实记录 —— 退场兜底分支走
         # off-grid 位置时它大于 1%,verify_mix 的锚点检查就该真的报出来。
@@ -2019,8 +2012,8 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         ae2 = 100.0 * abs(t_exit - nt) / max(a_bar, 1e-9)
         anchor_error = float(max(ae1, ae2))
 
-        transitions.append(Transition(
-            from_track=a.name, to_track=b.name, at=a_at, bars=bars, fade=fade,
+        tr = Transition(
+            from_track=a.name, to_track=b.name, at=0., bars=bars, fade=fade,
             accepted_recipe_reused=bool(plan.get('accepted_recipe_reused')),
             frozen_audio=bool(frozen),
             bpm_from=plan["bpm_from"], bpm_to=plan["bpm_to"], ratio=ratio,
@@ -2032,11 +2025,9 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             a_fade_sec=a_len,
             a_tail_phase=plan.get("a_tail_phase", "unknown"),
             b_onset_phase=plan.get("b_onset_phase", "unknown"),
-            ramp_start=i_ramp / sr,
-            crossfade_end=fixed_frames / sr,
             body_bars=body,
-            rhythm_at=(a_at + int(rhythm_swap * n) / sr if stems else None),
-            low_at=(a_at + int(low_swap * n) / sr if stems else None),
+            rhythm_at=(int(rhythm_swap * n) / sr if stems else None),
+            low_at=(int(low_swap * n) / sr if stems else None),
             a_beat_shift_sec=shift_sec,
             a_bass_return_db=return_trim, a_bass_release_db=bass_release,
             b_delay_sec=b_delay, a_vocal_end_sec=a_vocal_end,
@@ -2045,7 +2036,129 @@ def render(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
             harm_compat=plan.get('harm_compat'), melody_span=melody_span,
             melody_carve_db=melody_carve_db, b_vocal_start_sec=b_vocal_start,
             echo_tail_sec=echo_tail_sec, a_vocal_event=plan.get('a_vocal_event'),
-            b_vocal_event=plan.get('b_vocal_event'), entry_uncertain=plan.get('entry_uncertain',False)))
+            b_vocal_event=plan.get('b_vocal_event'), entry_uncertain=plan.get('entry_uncertain',False))
+        return _Passage(seg, region, b_tail, tail_gain, tr)
+
+    def prepare_pair(k):
+        # 上一处渲染后的额外衰减尚未知。先用同一套主体和包络计算候选，
+        # 只在实际继承的波形、声部门控和增益逐位吻合时复用。
+        prev, plan = plans[k-2:k]
+        start = source_end(prev)
+        begin = round((plan['ramp_at'] - start) * sr)
+        end = round((plan['t_exit'] - start) * sr)
+        n = round(prev['fade'] * prev['b_bar'] * sr)
+        corr_db, trim = entry_levels(k-1, prev)
+        tail, gains_in, _ = make_body(k-1, prev, n, corr_db, trim, None)
+        mute = (prev.get('vocal_entry') or {}).get('evidence') == 'instrumental'
+        incoming = ramp_input(k, plan, tail[begin:end].copy(), begin, end, int(start * sr), gains_in, mute)
+        del tail, gains_in
+        return incoming, mix_pair(k, plan, incoming)
+
+    first, fclip = ordered[0], clips[order[0]]
+    # 只保留末曲主体供下一次截取。已定段按成品帧数定位，整场只在最后合并一次。
+    parts: list[np.ndarray] = []
+    fixed_frames = 0
+    current = _lift_span(first.audio, paths[order[0]] if stems else None, sr,
+                         fclip.start, fclip.end, bal[0]) * gains[0]
+    cur_origin = -fclip.start          # 本地 0 落在成品的第几秒
+    a_floor = fclip.start              # A 自己进场的 crossfade 结束的本地时刻
+    transitions: list[Transition] = []
+    prev_region_end = 0.0             # 上一处 crossfade 结束的成品时刻
+    mute_outgoing = False
+    tail_gain = None
+    tail_frame = int(fclip.start * sr)
+
+    # 只让已有分轨缓存的相邻歌曲并发。冷缓存、短交接、历史回切使用原有顺序。
+    workers = min(worker_limit(), len(ordered)-1) if stems and len(ordered) > 2 else 1
+    count(f'render_workers_{workers}')
+    pending = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='dj-pair') as pool:
+        for k in range(1, len(ordered)):
+            a, b = ordered[k - 1], ordered[k]
+            a_clip, b_clip = clips[order[k - 1]], clips[order[k]]
+            # 复用 plan_set 已经算过的规划:重算一遍不但浪费,还会因为 a_floor
+            # 的传递方式稍有不同而算出和时长预测不一致的窗口。
+            plan = (plans[k - 1] if plans is not None else
+                    plan_transition(a, b, a_clip, b_clip, gdb[k - 1], gdb[k], a_floor,
+                                    bal[k - 1], bal[k],
+                                    recent=[t.tech for t in transitions[-2:]]))
+
+            t_exit = plan['t_exit']
+            ramp_at = plan.get('ramp_at', t_exit - plan['a_bar'] * plan['bars'])
+            # ---- A 侧 ----
+            i_ramp = int(round((ramp_at + cur_origin) * sr))
+            i_fade = int(round((t_exit + cur_origin) * sr))
+            # 旧时间轴或退化选点可能略微回切上一段的尾部，此时保留原来的全局切片语义。
+            if i_ramp < fixed_frames or i_fade < fixed_frames:
+                current = np.concatenate([*parts, current])
+                parts.clear()
+                fixed_frames = 0
+            head = current[:i_ramp - fixed_frames]
+            head_frames = fixed_frames + len(head)
+            ramp = current[i_ramp - fixed_frames:i_fade - fixed_frames]
+            prev_frame = round(prev_region_end * sr)
+            incoming = ramp_input(k, plan, ramp, i_ramp - prev_frame, i_fade - prev_frame,
+                                  tail_frame, tail_gain, mute_outgoing)
+            # 窗口始终只保留 workers 个任务（含当前），不会随歌单长度增长。
+            for j in range(k+1, min(k+workers, len(ordered))):
+                if j in pending:
+                    continue
+                prev, nxt = plans[j-2:j]
+                start = source_end(prev)
+                if (nxt.get('ramp_at', -1.) < start + prev.get('echo_tail_sec', 0.)
+                        or abs(nxt['ratio'] - 1.) < tempo.BYPASS or is_frozen(prev) or is_frozen(nxt)
+                        or not all(has_stems(paths[order[t]]) for t in (j-1, j))):
+                    continue
+                pending[j] = submit(pool, prepare_pair, j)
+            piece = None
+            if k in pending:
+                try:
+                    candidate, prepared = pending.pop(k).result()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    # 预计算失败不影响原路径，真实输入失败仍由 mix_pair 抛出。
+                    count('parallel_error')
+                else:
+                    if incoming.matches(candidate):
+                        piece = prepared
+                        count('parallel_hit')
+                    else:
+                        count('parallel_retry')
+                    del candidate, prepared
+            if piece is None:
+                piece = mix_pair(k, plan, incoming)
+            seg, region, tr = piece.seg, piece.region, piece.transition
+            n = len(region)
+            b_start, b_source_end = tr.b_window
+            b_delay, echo_tail_sec = tr.b_delay_sec, tr.echo_tail_sec
+            b_tail, tail_gain = piece.tail, piece.tail_gain
+            tail_frame = int(b_source_end * sr)
+            gate = tr.vocal_entry
+            mute_outgoing = bool(gate and gate['evidence'] == 'instrumental')
+            a_at = (head_frames + len(seg)) / sr
+            if gate and not mute_outgoing:
+                tr.vocal_entry = dict(gate, mix_sec=a_at+b_delay+gate['source_sec']-b_start,
+                                      mix_end_sec=a_at+b_delay+gate['phrase_end_sec']-b_start)
+            if transitions and a_at <= transitions[-1].at:
+                # 不单调就说明退出点排到了进场点之前。宁可炸掉也别交一个成品:
+                # v18 第一版就静默产出过 2:58 之后接 2:38。
+                raise AssertionError(
+                    f"过渡时刻不单调:{a_at:.2f}s 不晚于上一处 {transitions[-1].at:.2f}s "
+                    f"({a.name[:30]} 退出点 {t_exit:.2f}s,进场结束 {a_floor:.2f}s)")
+            # head、seg 都可能是视图，按段收拢后即可释放未播放的尾巴。
+            parts.append(np.concatenate((head, seg, region)))
+            fixed_frames = head_frames + len(seg) + n
+            current = b_tail.astype(np.result_type(parts[-1], b_tail), copy=False)
+            cur_origin = a_at + n / sr - b_source_end
+            a_floor = b_source_end+echo_tail_sec
+            prev_region_end = a_at + n / sr
+
+            tr.at = a_at
+            tr.ramp_start = i_ramp / sr
+            tr.crossfade_end = fixed_frames / sr
+            if stems:
+                tr.rhythm_at += a_at
+                tr.low_at += a_at
+            transitions.append(tr)
 
     out = np.concatenate([*parts, current]) if parts else current
     parts.clear()

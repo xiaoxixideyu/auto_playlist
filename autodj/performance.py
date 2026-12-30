@@ -80,3 +80,9 @@ def resources(*, gpu=False):
         except (OSError, subprocess.SubprocessError):
             pass
     return data
+
+
+def count(name):
+    monitor = _active.get()
+    if monitor is not None:
+        monitor.count(name)

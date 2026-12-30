@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from autodj.parallel import worker_limit
 from autodj.performance import measure
 
 SAMPLE_RATE = 44100
@@ -190,26 +192,34 @@ def write_compressed(path: Path, audio: np.ndarray,
       MP3  —— 有损、约 1/6 体积,手机/网盘默认播放器就是这个
     返回写出的文件列表。
     """
-    out = []
     pcm16 = _pcm16(audio)
-
-    flac = path.with_suffix(".flac")
-    sf.write(flac, pcm16, sample_rate, subtype="PCM_16")
-    out.append(flac)
-
-    mp3 = path.with_suffix(".mp3")
-    # 从同一份无损 PCM 编码到可寻址文件，写入 Xing/Info 帧和编码延迟。
-    # 长混音省略它时，一些播放器会估错总时长，拖动到后半场也可能偏移。
-    if shutil.which('ffmpeg'):
+    flac, mp3 = path.with_suffix('.flac'), path.with_suffix('.mp3')
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg:
         with tempfile.TemporaryDirectory(dir=mp3.parent) as tmp:
             dest = Path(tmp) / 'mix.mp3'
-            proc = subprocess.run([_ffmpeg(), '-v', 'error', '-nostdin', '-i', str(flac),
-                                   '-c:a', 'libmp3lame', '-b:a', '192k', '-write_xing', '1',
-                                   str(dest)], stderr=subprocess.PIPE, text=True)
+            # 两个编码器只读同一块已量化 PCM。保留可寻址的输出和 Xing 帧，避免播放时长偏移。
+            args = [ffmpeg, '-v', 'error', '-nostdin']
+            codec = ['-c:a', 'libmp3lame', '-b:a', '192k', '-write_xing', '1', str(dest)]
+            if pcm16.ndim == 2 and pcm16.shape[1] == 2 and len(pcm16) and worker_limit() > 1:
+                with ThreadPoolExecutor(1, thread_name_prefix='dj-flac') as pool:
+                    writing = pool.submit(sf.write, flac, pcm16, sample_rate, subtype='PCM_16')
+                    raw = ['-f', 's16le', '-ar', str(sample_rate), '-ac', '2', '-i', 'pipe:0']
+                    proc = subprocess.run([*args, *raw, *codec], stderr=subprocess.PIPE,
+                                          input=memoryview(np.ascontiguousarray(pcm16)).cast('B'))
+                    writing.result()
+            else:
+                sf.write(flac, pcm16, sample_rate, subtype='PCM_16')
+                proc = None
+            if proc is None or proc.returncode:
+                proc = subprocess.run([*args, '-y', '-i', str(flac), *codec], stderr=subprocess.PIPE)
             if proc.returncode == 0:
                 dest.replace(mp3)
                 return [flac, mp3]
-            print(f'  FFmpeg MP3 编码失败，尝试 lameenc。{proc.stderr.strip()}', flush=True)
+            print(f'  FFmpeg MP3 编码失败，尝试 lameenc。{proc.stderr.decode(errors="replace").strip()}', flush=True)
+    else:
+        sf.write(flac, pcm16, sample_rate, subtype='PCM_16')
+    out = [flac]
     try:
         import lameenc
     except ImportError:
