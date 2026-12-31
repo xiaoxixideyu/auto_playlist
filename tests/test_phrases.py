@@ -8,10 +8,11 @@ from unittest.mock import patch
 
 import numpy as np
 
-from autodj.clip import Clip
+from autodj.clip import Clip, earlier_phrase_clip
 from autodj.phrases import (complete_phrase, phrase_catalog_scope, preview_window,
                             protect_entry, recording)
-from autodj.render import _align_phrase_entry, _finalize_entries, render
+from autodj.render import (_align_phrase_entry, _entry_drop, _finalize_entries,
+                           _recover_entries, render)
 from test_invariants import mk_curves, mk_grid
 from tools.check_vocal_phrases import validate_entry
 
@@ -164,6 +165,112 @@ class TestCompletePhrases(TestCase):
             self.assertEqual(align(50.)['b_start'], 10.)
             with patch.object(b.grid, 'tempo_stable', return_value=False):
                 self.assertEqual(align(80.)['b_start'], 10.)
+
+
+class TestMissedEntry(TestCase):
+    def setUp(self):
+        self.a, self.b = [SimpleNamespace(
+            name=key, source_path=Path(key), sr=100, pcm_sha256=key,
+            grid=mk_grid(np.arange(61)*2.), curves=mk_curves(60, 2.),
+            audio=np.full((12000, 2), .1, dtype='f'), levels=None,
+        ) for key in 'AB']
+        self.b.curves.percentile[10:18] = .8
+        self.row = dict(at=20.06, end=23., lead=.1, text='Test phrase.', boundary='sentence')
+        self.clips = [Clip(0., 64., 32), Clip(40., 96., 28)]
+        self.bal = [(0., 0.)]*2
+        self.p = dict(plan(), b_start=40., b_delay_sec=2., ramp_at=24., bars=8, a_bar=2.,
+                      vocal_entry={'evidence': 'instrumental'})
+        self.enterContext(patch('autodj.phrases._catalog', return_value={
+            'sample_rate': 100, 'recordings': {'B': {'starts': [self.row]}}}))
+
+    def test_rewind_respects_clip_beat_and_recipe(self):
+        def align(start=0., allow_earlier=True, **options):
+            return _align_phrase_entry(self.a, self.b, Clip(start, 96., 48),
+                                       dict(self.p, **options), 0., 0., *self.bal,
+                                       allow_earlier=allow_earlier)
+        self.assertTrue(align(allow_earlier=False)['entry_uncertain'])
+        restored = align()
+        self.assertIn(restored['b_start'], self.b.grid.bars)
+        self.assertLess(restored['b_start'], self.p['b_start'])
+        self.assertEqual(restored['vocal_entry']['source_sec'], self.row['at'])
+        self.assertEqual(restored['t_exit'], self.p['t_exit'])
+        self.assertTrue(align(24.)['entry_uncertain'])
+        self.assertTrue(align(accepted_recipe_reused=True)['entry_uncertain'])
+        self.b.curves.drums_db[:] = -45.
+        self.assertTrue(align()['entry_uncertain'])
+
+    def test_shift_keeps_lead_bar_count_and_hot_window(self):
+        def earlier():
+            return earlier_phrase_clip(self.b, self.clips[1], [self.row])
+        # 起音在 20.06 秒，必须给 19.96 秒的字头留出位置。
+        self.assertEqual(earlier(), Clip(18., 74., 28))
+        with patch.object(self.b.grid, 'tempo_stable', return_value=False):
+            self.assertIsNone(earlier())
+        self.b.curves.percentile[:] = .1
+        self.assertIsNone(earlier())
+
+    def test_drop_measures_the_audible_stem_after_delay_and_gains(self):
+        # 原混完全平坦。交接在源 46 秒结束，拿掉人声后，前 7 秒只剩 1/10 电平。
+        voice = np.zeros_like(self.b.audio)
+        voice[4600:5300] = .09
+        def read(path, audio, sr, start, end):
+            return voice[round(start*sr):round(end*sr)]
+        def drop(plans):
+            return _entry_drop([self.a, self.b], self.clips, plans, [1., 4.],
+                               [(0., 0.), (3., -2.)], 0)
+        with (patch('autodj.render.has_stems', return_value=True),
+              patch('autodj.render.slice_vocals', side_effect=read)):
+            self.assertAlmostEqual(drop([self.p]), 19., places=4)
+            self.assertIsNone(drop([self.p, {'ramp_at': 57.9}]))
+            self.assertAlmostEqual(drop([dict(self.p, b_delay_sec=0.)]), -1., places=4)
+
+    def test_retry_ignores_healthy_beds_and_rejects_incomplete_or_failed_replans(self):
+        def retry():
+            return _recover_entries([self.b, self.a], [1, 0], list(reversed(self.clips)),
+                                    [self.p], [0., 0.], self.bal, 90.)
+        with (patch('autodj.render._entry_drop', return_value=1.) as drop,
+              patch('autodj.render._match_gains', return_value=[1., 1.]) as gains,
+              patch('autodj.render.plan_all', return_value=[self.p]) as replan):
+            self.assertIs(retry()[0][0], self.clips[1])
+            gains.assert_not_called()
+            drop.return_value = 15.
+            self.assertIs(retry()[0][0], self.clips[1])
+            self.assertEqual(gains.call_args.args[1][1], Clip(18., 74., 28))
+            replan.side_effect = ValueError('unstable')
+            self.assertIs(retry()[0][0], self.clips[1])
+            self.p['accepted_recipe_reused'] = True
+            self.assertIs(retry()[0][0], self.clips[1])
+            self.assertEqual(replan.call_count, 2)
+
+    def test_shift_cannot_change_the_gain_of_an_unrelated_accepted_pair(self):
+        fixed = dict(self.p, accepted_recipe_reused=True,
+                     vocal_entry={'evidence': 'phrase_catalog'})
+        tracks = [self.a, self.b, self.a, self.b]
+        clips = self.clips * 2
+        plans = [self.p, dict(fixed, accepted_recipe_reused=False), fixed]
+        with (patch('autodj.render._entry_drop', return_value=18.),
+              patch('autodj.render._match_gains', return_value=[1., 1., 1., .99]),
+              patch('autodj.render.plan_all') as replan):
+            result = _recover_entries(tracks, list(range(4)), clips, plans,
+                                      [0.]*4, self.bal * 2, 180.)
+        self.assertIs(result[0], clips)
+        self.assertIs(result[1], plans)
+        replan.assert_not_called()
+
+    def test_rewind_only_after_duration_search_and_within_budget(self):
+        self.clips[1] = Clip(0., 96., 48)
+        restored = _align_phrase_entry(self.a, self.b, self.clips[1], self.p,
+                                       0., 0., *self.bal, allow_earlier=True)
+        def retry(target):
+            return _recover_entries([self.a, self.b], [0, 1], self.clips,
+                                    [self.p], [0., 0.], self.bal, target)
+        with (patch('autodj.render._match_gains', return_value=[1., 1.]),
+              patch('autodj.render.plan_all', return_value=[restored])):
+            # 原方案 98 秒，找回句首多播约 22 秒。不能破坏已达到的时长目标。
+            self.assertIs(retry(98.)[1][0], self.p)
+            clips, plans = retry(120.)
+            self.assertEqual(clips, self.clips)
+            self.assertEqual(plans[0]['vocal_entry']['source_sec'], self.row['at'])
 
 
 class TestRenderedPhrase(TestCase):

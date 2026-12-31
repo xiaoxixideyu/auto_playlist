@@ -131,6 +131,15 @@ def late_trim(before, after):
     return -float(np.clip(min(last[1]-3., last[0]-1.), 0., 2.))
 
 
+def median_rms_db(audio, sr):
+    """按整秒分别计算双声道功率，再取电平中位数。"""
+    n = len(audio) // sr
+    if not n:
+        return float('nan')
+    avg = np.mean(audio[:n*sr].reshape(n, -1)**2, axis=1, dtype=np.float64)
+    return float(np.median(10.*np.log10(np.maximum(avg, 1e-12))))
+
+
 def balance_regions(audio, sr, transitions, protected):
     """在变速与分轨完成后，按成品时轴微调相邻长段。每侧最多 1.6 dB。
 
@@ -144,8 +153,7 @@ def balance_regions(audio, sr, transitions, protected):
 
     def measure(start):
         block = audio[start:start + 10*sr]
-        avg = np.mean(block.reshape(10, -1)**2, axis=1, dtype=np.float64)
-        rms = np.median(10.*np.log10(np.maximum(avg, 1e-12)))
+        rms = median_rms_db(block, sr)
         lu = meter.integrated_loudness(block)
         return float(rms), float(lu)
 

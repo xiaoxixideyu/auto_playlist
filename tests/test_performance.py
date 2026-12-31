@@ -13,10 +13,56 @@ import soundfile as sf
 from autodj import cache, clip_cache, io, mastering, pipeline
 from autodj.analyze import asr_phrases, stems
 from autodj.clip import Clip
-from autodj.handoff import entry_gain
-from autodj.render import _clip_lufs, render
+from autodj.handoff import double_drop_cost, entry_gain, short_peak_level
+from autodj.render import _clip_lufs, _PlanMeasurements, render
 from autodj.types import TrackAnalysis
 from test_invariants import mk_curves, mk_grid
+
+
+class TestPlanMeasurements(TestCase):
+    def setUp(self):
+        self.audio = np.full((9600, 2), .1, dtype='f')
+        self.grid = mk_grid(np.arange(49)*2.)
+        self.a, self.b = [TrackAnalysis(name, self.audio*gain, 100, self.grid, -14.,
+                                        curves=mk_curves(48, 2.))
+                          for name, gain in [('A', 1.), ('B', .1)]]
+
+    def test_only_same_audio_grid_and_window_share_beat_alignment(self):
+        from copy import copy
+        measurements = _PlanMeasurements()
+        with patch('autodj.render.local_beat_alignment', return_value=(.4, 1.)) as align:
+            self.assertTrue(measurements.off_beat(self.a, 0., 8.))
+            self.assertTrue(measurements.off_beat(copy(self.a), 0., 8.))
+            align.assert_called_once()
+            shifted = copy(self.a)
+            shifted.grid = mk_grid(self.grid.bars + .25)
+            align.return_value = (1., .4)
+            for track, end in ((shifted, 8.), (self.b, 8.), (self.a, 8.01)):
+                self.assertFalse(measurements.off_beat(track, 0., end))
+            self.assertFalse(_PlanMeasurements().off_beat(self.a, 0., 8.))
+            self.assertEqual(align.call_count, 5)
+
+    def test_window_peaks_are_reused_but_gain_decisions_are_recomputed(self):
+        measurements = _PlanMeasurements()
+        def cost(db, **kwargs):
+            return double_drop_cost(self.a, self.b, 20., 4., 2., 2., 8., 4, 0., db,
+                                    (0., 0.), (0., 0.), **kwargs)
+        with patch('autodj.render.short_peak_level', wraps=short_peak_level) as peak:
+            quiet = cost(0., peak_level=measurements.peak_level)
+            loud = cost(20., peak_level=measurements.peak_level)
+            self.assertEqual(peak.call_count, 2)
+        self.assertGreater(quiet, loud)
+        self.assertEqual((quiet, loud), (cost(0.), cost(20.)))
+
+    def test_phrase_phase_depends_on_curves_and_both_clip_edges(self):
+        measurements = _PlanMeasurements()
+        with patch('autodj.render.phrase_offset', side_effect=range(4)) as phase:
+            for _ in range(2):
+                self.assertEqual(measurements.offset(self.a.curves, Clip(2., 82., 40)), 0)
+            self.assertEqual(measurements.offset(self.a.curves, Clip(0., 82., 41)), 1)
+            self.assertEqual(measurements.offset(self.a.curves, Clip(2., 84., 41)), 2)
+            self.assertEqual(measurements.offset(self.b.curves, Clip(2., 82., 40)), 3)
+            self.assertEqual(phase.call_count, 4)
 
 
 class TestClipMeasurements(TestCase):

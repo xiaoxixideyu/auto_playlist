@@ -366,7 +366,8 @@ def backing_dropout_cost(track, t_exit: float, a_fade_sec: float) -> float:
 def double_drop_cost(a, b, t_exit: float, b_start: float,
                      a_bar: float, b_bar: float, a_fade_sec: float, fade: int,
                      ga_db: float, gb_db: float,
-                     bal_a: tuple[float, float], bal_b: tuple[float, float]) -> float:
+                     bal_a: tuple[float, float], bal_b: tuple[float, float], *,
+                     peak_level=short_peak_level) -> float:
     """联合检查交接窗内是否出现「双侧同时撤鼓/空洞 + 入口电平塌陷」。
 
     单独检查 A 侧停鼓或前后 10 秒电平差，仍可能把「A 撤鼓段」接到「B 对白/停顿段」
@@ -404,8 +405,8 @@ def double_drop_cost(a, b, t_exit: float, b_start: float,
     if max_run >= 2:
         cost += 3.5 + 1.5 * (max_run - 2)
     # 若同时 B 入口前两秒相对 A 退出前四秒暴跌 > 6 dB（对白/静音停顿），追加惩罚
-    am = short_peak_level(a, t_exit - 4.0, t_exit) + ga_db
-    bm = short_peak_level(b, b_start, b_start + min(2.5, b_bar)) + gb_db
+    am = peak_level(a, t_exit - 4.0, t_exit) + ga_db
+    bm = peak_level(b, b_start, b_start + min(2.5, b_bar)) + gb_db
     if np.isfinite(am) and np.isfinite(bm) and am > -45.0 and bm < am - 6.0:
         dip = am - bm - 6.0
         cost += (0.8 if max_run >= 1 else 0.35) * dip

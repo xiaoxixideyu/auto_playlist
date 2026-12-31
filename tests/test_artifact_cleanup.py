@@ -32,6 +32,15 @@ class LosslessArchives(TestCase):
             result = comparison(root/'ab/manifest.json',1)
             self.assertEqual([p['version'] for p in result['parts']], [70,71])
             self.assertEqual(result['parts'][0]['audio'], result['parts'][1]['audio'])
+            manifest = root/'ab/manifest.json'
+            rows = json.loads(manifest.read_text())
+            rows[0]['before']['transition']['vocal_entry'] = {'evidence': 'instrumental'}
+            manifest.write_text(json.dumps(rows))
+            before, after = comparison(manifest, 1)['parts']
+            self.assertIsNone(before['voice'])
+            self.assertTrue(before['instrumental'])
+            self.assertFalse(after['instrumental'])
+            self.assertEqual(after['voice'], .2)
 
     def test_archive_replaces_old_rounding_and_retains_original_pcm(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -34,8 +34,8 @@ from autodj.handoff import (backing_dropout_cost, double_drop_cost, entry_gain, 
                            rhythm_handoff, short_peak_level, vocal_events, vocal_pickup,
                            vocal_present_near_exit, vocal_release)
 from autodj.preferences import accepted_recipe
-from autodj.phrases import (exit_gain, protect_entry, recording, select_exit, space_vocals,
-                             vocal_gain)
+from autodj.phrases import (complete_phrase, exit_gain, protect_entry, recording, select_exit,
+                            space_vocals, vocal_gain)
 from autodj.sequence import stretch_ratio
 from autodj.types import TrackAnalysis, Transition
 
@@ -839,7 +839,7 @@ ENTRY_CANDIDATE_LOOKBACK_BARS = (4, 8)
 
 
 def _entry_candidates(b: TrackAnalysis, b_clip: Clip, fade: int,
-                      level_check: bool = True) -> list[tuple[float, str]]:
+                      level_check: bool = True, *, off: int | None = None) -> list[tuple[float, str]]:
     """B 的进入点候选列表,返回 [(时刻, 角色), ...]。第一个是 vocal 起点,
     其余是它前面 4/8 小节的乐句头(纯鼓进场)。
 
@@ -852,7 +852,8 @@ def _entry_candidates(b: TrackAnalysis, b_clip: Clip, fade: int,
     if not len(bars):
         return [(float(b_clip.start), "vocal")]
     med = float(np.median(c.rms_db[c.bars_in(b_clip.start, clip_end)]))
-    off = phrase_offset(c, b_clip.start, clip_end)
+    if off is None:
+        off = phrase_offset(c, b_clip.start, clip_end)
     first_ok: float | None = None
     vocal_t: float | None = None
     for t in bars:
@@ -1036,8 +1037,8 @@ def refine_phrase_transition(a: TrackAnalysis, b: TrackAnalysis, b_clip: Clip,
     return p
 
 
-def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b):
-    """首句要等到交接结束以后时，先在同一录音里找更贴近它的伴奏入口。"""
+def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b, *, allow_earlier=False):
+    """首句太晚或已经错过时，在同一片段内找更贴近它的伴奏入口。"""
     p = protect_entry(a, b, clip, plan)
     entry, bar, fade = p['b_start'], p['b_bar'], p['fade']
     delay = p.get('b_delay_sec', 0.)
@@ -1071,14 +1072,18 @@ def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b):
     if fade < 4:
         return p
 
-    # 没有可靠句首时，可向后查到本片段内最后一个仍有退场空间的小节。
-    # 如果已经有句首，只在邻近乐句中寻找更合适的伴奏开头。
+    # 先沿用向后查找的结果。只有全段将被消去主唱时，才允许退回片段内
+    # 更早的小节线。已有句首的交接仍只向后移动，不更换歌词。
     latest = clip.end - (MIN_ENTRY_TAIL_BARS + fade) * bar
+    bars = b.grid.bars
+    eligible = bars > entry
     if first is not None:
         latest = min(latest, first + delay, entry + 3 * PHRASE_BARS * bar)
+    elif allow_earlier:
+        eligible |= (bars >= clip.start) & (bars < entry)
     off = phrase_offset(b.curves, clip.start, clip.end)
     choices = []
-    for t in b.grid.bars[(b.grid.bars > entry) & (b.grid.bars <= latest + 1e-6)]:
+    for t in bars[eligible & (bars <= latest + 1e-6)]:
         t = float(t)
         period = b.grid.bar_period_over(t, t + duration)
         # 只允许小节网格的量化抖动。若周期略变，所有时长、速度、留白
@@ -1103,12 +1108,12 @@ def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b):
         if (onset is None or onset > t + fade*period - q['b_delay_sec']
                 or (first is not None and onset != first)):
             continue
-        if within and (late(t) or beat_at(t) < -28.):
+        if (within and late(t)) or ((within or t < entry) and beat_at(t) < -28.):
             continue
         i = int(np.argmin(np.abs(b.curves.bars - t)))
         # 先保留完整句，再考虑有无鼓、首字与交接点的距离和乐句位置。
         wait = (onset-t+q['b_delay_sec'])/period
-        choices.append(((onset, beat_at(t) < -28., wait > .8*fade,
+        choices.append(((t < entry, onset, beat_at(t) < -28., wait > .8*fade,
                          i % PHRASE_BARS != off, abs(wait-.5*fade), t), q))
     if not choices:
         return p
@@ -1127,12 +1132,44 @@ def _align_phrase_entry(a, b, clip, plan, ga_db, gb_db, bal_a, bal_b):
     return q
 
 
+class _PlanMeasurements:
+    """只在一次规划内共享。原曲、网格和曲线全程只读，试选段的浅拷贝也共用它们。
+
+    只记与增益和曲序无关的标量。两轮即使选中同一个窗口，也会按新配平重算交接。
+    """
+    def __init__(self):
+        self._alignment = {}
+        self._peaks = {}
+        self._offsets = {}
+
+    def off_beat(self, track, start, stop):
+        audio, sr, bars = getattr(track, 'audio', None), getattr(track, 'sr', 0), track.grid.bars
+        key = (id(audio), sr, id(bars), start, stop)
+        if key not in self._alignment:
+            scores = local_beat_alignment(audio, sr, bars, start, stop)
+            self._alignment[key] = scores is not None and scores[0] < scores[1] * .98
+        return self._alignment[key]
+
+    def peak_level(self, track, start, stop):
+        key = (id(getattr(track, 'audio', None)), getattr(track, 'sr', 0), start, stop)
+        if key not in self._peaks:
+            self._peaks[key] = short_peak_level(track, start, stop)
+        return self._peaks[key]
+
+    def offset(self, curves, clip):
+        key = (id(curves), clip.start, clip.end)
+        if key not in self._offsets:
+            self._offsets[key] = phrase_offset(curves, clip.start, clip.end)
+        return self._offsets[key]
+
+
 @measure('plan_transition')
 def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Clip,
                     ga_db: float, gb_db: float, a_floor: float = 0.0,
                     bal_a: tuple[float, float] = (0.0, 0.0),
                     bal_b: tuple[float, float] = (0.0, 0.0),
-                    recent: list[str] | None = None) -> dict:
+                    recent: list[str] | None = None, *, allow_earlier: bool = False,
+                    measurements: _PlanMeasurements | None = None) -> dict:
     """决定一处过渡的全部参数,都在各自的本地时间轴上。
 
     单独成函数是因为验证脚本原本复制了这段逻辑,复制品跟着漂了 —— 它漏掉了
@@ -1162,7 +1199,10 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
     # vocal_handoff 吃掉 47%。把候选扩到「人声起点前 4/8 小节的乐句头」(纯鼓
     # 进场),`b_immediate_vocal` 和 `_b_entry_role` 才有真分叉 —— 联合网格
     # (exit × entry) 选最优组合,约 24 × 3 = 72 个候选,很便宜。
-    entry_cands = _entry_candidates(b, b_clip, fade)
+    measurements = measurements or _PlanMeasurements()
+    a_phrase_off = measurements.offset(a.curves, a_clip)
+    b_off = measurements.offset(b.curves, b_clip)
+    entry_cands = _entry_candidates(b, b_clip, fade, off=b_off)
     b_start_fixed = entry_cands[0][0]
 
     # 八度折叠时 A 侧 crossfade 的源片段长度 = `fade × b_bar × ratio`,
@@ -1188,17 +1228,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
     visited: set[tuple[int, int]] = set()
     allow_phrase_drop = True
     bars_locked = False
-    # 同一曲对迭代 bars/fade 时，很多候选仍是同一段音频。只复用相同起止点的
-    # 网格对照结果，鼓是否在响和实际增益仍按本轮窗口判断。
-    alignment = {}
-
-    def off_beat(track, start, stop):
-        key = (id(track), start, stop)
-        if key not in alignment:
-            scores = local_beat_alignment(getattr(track, 'audio', None), getattr(track, 'sr', 0),
-                                          track.grid.bars, start, stop)
-            alignment[key] = scores is not None and scores[0] < scores[1] * 0.98
-        return alignment[key]
+    off_beat = measurements.off_beat
 
     for iteration in range(12):
         want = a_clip.end - a_fade_sec - a.grid.bar_period * TAIL_BARS
@@ -1216,7 +1246,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
             allow_phrase_drop = False
             visited.clear()
             fade = 4
-            entry_cands = _entry_candidates(b, b_clip, fade)
+            entry_cands = _entry_candidates(b, b_clip, fade, off=b_off)
             b_start_fixed = entry_cands[0][0]
             b_bar = b.grid.bar_period_over(
                 b_start_fixed, b_start_fixed + b.grid.local_bar_period(b_start_fixed) * fade)
@@ -1233,8 +1263,6 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         if breaks:
             limit = min(limit, breaks[0][0])
         hot_end = first_hot_end(a.curves, max(a_floor, a_clip.start), limit)
-        a_phrase_off = phrase_offset(a.curves, a_clip.start, a_clip.end)
-        b_off = phrase_offset(b.curves, b_clip.start, b_clip.end)
         a_med = float(np.median(a.curves.rms_db)) + lift_mix_bump(
             a.curves, float(a.curves.bars[0]), float(a.curves.bars[-1]), bal_a)
         best = None  # (cost, t_exit, p, ramp_at, b_start, b_bar, b_role,
@@ -1331,7 +1359,8 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
                 if drums_on and off_beat(a, t_exit, t_exit + max(a_fade_sec, 4.0 * p)):
                     a_align_pen = 1.5
                 dd_cost = double_drop_cost(a, b, t_exit, b_start, p, b_bar,
-                                           a_fade_sec, fade, ga_db, gb_db, bal_a, bal_b)
+                                           a_fade_sec, fade, ga_db, gb_db, bal_a, bal_b,
+                                           peak_level=measurements.peak_level)
                 gain_delta = gb_db + bump_b - (ga_db + bump_a)
                 cost = (risk + dd_cost + b_align_pen + a_align_pen
                         + dynamics.sustained_risk(after, before, gain_delta)
@@ -1432,7 +1461,8 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
                 "a_tail_phase": a_tail_phase, "b_onset_phase": b_onset_phase,
                 "a_fade_sec": a_fade_sec, **space}
             plan = refine_phrase_transition(a, b, b_clip, plan, ga_db, gb_db, bal_a, bal_b)
-            plan = _align_phrase_entry(a, b, b_clip, plan, ga_db, gb_db, bal_a, bal_b)
+            plan = _align_phrase_entry(a, b, b_clip, plan, ga_db, gb_db, bal_a, bal_b,
+                                       allow_earlier=allow_earlier)
             # 曲线预估的入口衰减来自 B 源头两秒。若这些词根本不播放，
             # 只用合成后的真实入口复核，不让静音掉的词把鼓也压下去。
             if (plan.get('b_vocal_start_sec') or 0.) > plan.get('b_delay_sec', 0.) + 2.:
@@ -1447,7 +1477,7 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
             continue
         bars, fade = nxt_bars, nxt_fade
         # fade 变了,进入点也要重新算(fade 影响稳定窗口和 voc 测量长度)
-        entry_cands = _entry_candidates(b, b_clip, fade)
+        entry_cands = _entry_candidates(b, b_clip, fade, off=b_off)
         b_start_fixed = entry_cands[0][0]
         # a_fade_sec 也要重算(fade 改了)
         b_bar = b.grid.bar_period_over(
@@ -1475,10 +1505,13 @@ def phase2_plan(a: TrackAnalysis, b: TrackAnalysis, plan: dict) -> dict:
 def plan_all(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
              gdb: list[float],
              bal: list[tuple[float, float]] | None = None, *,
+             allow_earlier: bool = True,
+             measurements: _PlanMeasurements | None = None,
              retained: dict[tuple[int, int], dict] | None = None) -> list[dict]:
     """把整条链上每处过渡都规划一遍。不碰音频,只查网格和曲线,所以很快。"""
     from autodj.preferences import pair_rejected
     plans = []
+    measurements = measurements or _PlanMeasurements()
     bal = bal or [(0.0, 0.0)] * len(order)
     floor = clips[order[0]].start
     recent: list[str] = []
@@ -1491,7 +1524,7 @@ def plan_all(analyses: list[TrackAnalysis], order: list[int], clips: list[Clip],
         if p is None or p['ramp_at'] < floor - 1.e-6:
             p = plan_transition(a, b, clips[order[k - 1]], clips[order[k]],
                                 gdb[k - 1], gdb[k], floor, bal[k - 1], bal[k],
-                                recent=recent)
+                                recent=recent, allow_earlier=allow_earlier, measurements=measurements)
         plans.append(p)
         recent = (recent + [p["tech"]])[-2:]   # 序列约束只看最近两处
         floor = (p["b_start"] + p["fade"] * p["b_bar"] - p.get("b_delay_sec", 0.0)
@@ -1548,6 +1581,107 @@ def predict_duration(order: list[int], clips: list[Clip], plans: list[dict],
     return total + max(0.0, clips[order[-1]].end - prev)
 
 
+def _entry_drop(ordered, clips, plans, gdb, bal, k):
+    """估计 A 退出前与 B 正文开头的落差。只看实际有空间播放的原曲窗口。"""
+    p = plans[k]
+    a, b = ordered[k:k+2]
+    start = p['b_start'] + p['fade'] * p['b_bar'] - p.get('b_delay_sec', 0.)
+    limit = plans[k+1]['ramp_at'] if k+1 < len(plans) else clips[k+1].end
+    end = start + LEVEL_WINDOW_SEC
+    if (end > limit or p['t_exit'] < LEVEL_WINDOW_SEC or not has_stems(b.source_path)
+            or (k and plans[k-1]['vocal_entry']['evidence'] == 'instrumental')):
+        return None
+    before = _lift_span(a.audio, a.source_path, a.sr, p['t_exit']-LEVEL_WINDOW_SEC,
+                        p['t_exit'], bal[k])
+    gate = p['vocal_entry']
+    if gate['evidence'] == 'instrumental':
+        # 整混的响度会把清唱当成有伴奏。与成品一样，用同一帧的原混减去人声。
+        vocals = slice_vocals(b.source_path, b.audio, b.sr, start, end)
+        i = int(start * b.sr)
+        after = (b.audio[i:i+len(vocals)] - vocals) * 10.**(bal[k+1][1]/20.)
+    elif gate['source_sec'] <= start:
+        after = _lift_span(b.audio, b.source_path, b.sr, start, end, bal[k+1])
+    else:
+        return None
+    return ((dynamics.median_rms_db(before, a.sr) + gdb[k])
+            - (dynamics.median_rms_db(after, b.sr) + gdb[k+1]))
+
+
+@measure('recover_entries')
+def _recover_entries(analyses, order, clips, plans, gdb, bal, target, *, measurements=None):
+    """只在自动选段后重试一次。向前移整段时同时复核本场配平、前后交接和首句。"""
+    from copy import copy
+    from autodj.clip import _energies, _populate_clip_acoustics, earlier_phrase_clip
+
+    ordered = [analyses[j] for j in order]
+    selected = [clips[j] for j in order]
+    rewind = set()
+    changes = {}
+    for k, p in enumerate(plans):
+        if (p['vocal_entry']['evidence'] != 'instrumental'
+                or any(q.get('accepted_recipe_reused') for q in plans[k:k+2])):
+            continue
+        b, clip = ordered[k+1], selected[k+1]
+        starts = [v for v in recording(b).get('starts', []) if complete_phrase(v)]
+        if (p['fade'] >= 4 and p['b_start'] > clip.start and
+                any(clip.start <= v['at'] <= p['b_start'] + p['fade'] * p['b_bar']
+                    and v['end'] <= clip.end for v in starts)):
+            rewind.add(k)
+            continue
+        alternative = earlier_phrase_clip(b, clip, starts)
+        if alternative is None:
+            continue
+        drop = _entry_drop(ordered, selected, plans, gdb, bal, k)
+        if drop is not None and drop > ENTRY_LEVEL_MAX_DB:
+            changes[k] = alternative
+    if not rewind and not changes:
+        return clips, plans
+
+    # 试算的 LUFS 曲线不能泄漏回原方案。音频数组只读，共用同一份。
+    trial = [copy(c) for c in clips]
+    tracks = [copy(a) for a in analyses]
+    for k, candidate in changes.items():
+        trial[order[k+1]] = candidate
+    oa = [tracks[j] for j in order]
+    oc = [trial[j] for j in order]
+    trial_db = [20.*np.log10(g) for g in _match_gains(oa, oc)]
+    balances = vocal_lift(oa, oc)
+    # 换段会改变全批中位数。即使认可配方仍能命中，也不能让它的两侧换一套增益。
+    for k, p in enumerate(plans):
+        if p.get('accepted_recipe_reused') and (
+                trial_db[k:k+2] != gdb[k:k+2] or balances[k:k+2] != bal[k:k+2]):
+            return clips, plans
+    try:
+        revised = plan_all(tracks, order, trial, trial_db, balances, measurements=measurements)
+    except (ValueError, RuntimeError):
+        return clips, plans
+    for old, new in zip(plans, revised):
+        if ((old.get('accepted_recipe_reused') and not new.get('accepted_recipe_reused'))
+                or (old['vocal_entry']['evidence'] == 'phrase_catalog'
+                    and new['vocal_entry']['evidence'] != 'phrase_catalog')):
+            return clips, plans
+    recovered = {k for k in rewind | changes.keys()
+                 if revised[k]['vocal_entry']['evidence'] == 'phrase_catalog'}
+    if not recovered or changes.keys() - recovered:
+        return clips, plans
+    for k in changes:
+        drop = _entry_drop(oa, oc, revised, trial_db, balances, k)
+        if drop is None or not np.isfinite(drop) or abs(drop) >= ENTRY_LEVEL_MAX_DB:
+            return clips, plans
+    error = abs(predict_duration(order, trial, revised, oa[0].sr) - target)
+    # 已经达到目标的场次须保持 15 秒内。原本达不到的只容许一小节量化余量。
+    old_error = abs(predict_duration(order, clips, plans, oa[0].sr) - target)
+    budget = 15. if old_error <= 15. else old_error + max(revised[k]['b_bar'] for k in recovered)
+    if error > budget:
+        return clips, plans
+    if changes:
+        _energies(analyses, trial)
+        _populate_clip_acoustics(analyses, trial)
+    for a, t in zip(analyses, tracks):
+        a.levels = t.levels
+    return trial, revised
+
+
 @measure('plan_set')
 def plan_set(analyses: list[TrackAnalysis], total_sec: float | None = None,
              tries: int = 6, *, style_filter: bool = True,
@@ -1591,27 +1725,32 @@ def plan_set(analyses: list[TrackAnalysis], total_sec: float | None = None,
         raise ValueError(f"筛选后只剩 {n} 首,没法排 set")
     want = float(np.clip(total_sec / n + 25.0, MIN_SEC, MAX_SEC))
     best = None
+    measurements = _PlanMeasurements()
     for _ in range(tries):
         clips, order = plan_clips(analyses, want)
         oa, oc = [analyses[i] for i in order], [clips[i] for i in order]
         gdb = [20.0 * np.log10(g) for g in _match_gains(oa, oc)]
-        plans = plan_all(analyses, order, clips, gdb, vocal_lift(oa, oc))
+        bal = vocal_lift(oa, oc)
+        # 先收敛时长，再找回错过的首句。否则一个入口提前会让下一轮重选全场片段。
+        plans = plan_all(analyses, order, clips, gdb, bal, allow_earlier=False,
+                         measurements=measurements)
         dur = predict_duration(order, clips, plans, oa[0].sr)
         if best is None or abs(dur - total_sec) < abs(best[0] - total_sec):
-            best = (dur, clips, order, plans)
+            best = (dur, clips, order, plans, gdb, bal)
         if abs(dur - total_sec) < 15.0:
             break
         nxt = float(np.clip(want + (total_sec - dur) / n, MIN_SEC, MAX_SEC))
         if abs(nxt - want) < 0.5:        # 已经顶到 MIN/MAX,再调也不会动
             break
         want = nxt
-    dur = best[0]
+    _, clips, order, plans, gdb, bal = best
+    clips, plans = _recover_entries(analyses, order, clips, plans, gdb, bal, total_sec,
+                                    measurements=measurements)
+    dur = predict_duration(order, clips, plans, analyses[0].sr)
     if dur > total_sec + 30.0:
-        print(f"\n目标 {total_sec / 60:.0f} 分钟达不到:碎片最长就 MIN_SEC=55 秒,"
-              f"{len(analyses)} 首扣掉 {len(best[3])} 处过渡重叠后,"
-              f"最短也得 {dur / 60:.0f} 分钟。要么把 --minutes 调大,"
-              f"要么源目录少放几首。")
-    return best[1], best[2], best[3], kept
+        print(f"\n目标 {total_sec / 60:g} 分钟，{n} 首扣掉 {len(plans)} 处过渡重叠后，"
+              f"预计 {dur / 60:.2f} 分钟。可调大 --minutes 或减少歌曲。")
+    return clips, order, plans, kept
 
 
 @dataclass

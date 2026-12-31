@@ -18,7 +18,7 @@
 <div class="row"><button id="play" type="button">播放</button><div id="jump"><button id="at">交接前</button><button id="rhythm">换鼓前</button><button id="voice">开口前</button></div></div>
 <div role="alert" id="error"></div>
 </section>
-<footer><span>空格 播放或暂停　·　A / B 切换版本</span><span>原始 WAV 摘录　·　保留整场音量</span></footer>
+<footer><span>空格 播放或暂停　·　A / B 切换版本</span><span>按交接点对齐　·　保留曲间音量差</span></footer>
 </main>
 <script type="application/json" id="data"><!--COMPARISONS--></script>
 <script>
@@ -34,6 +34,7 @@ function resolveColors(){
 }
 let group=0, side=1, context, sources=[], origin=0, position=0, frame=0, pending=false, serial=0;
 const parts=()=>items[group].parts, current=()=>parts()[side], duration=()=>current().duration;
+const version=p=>Number.isInteger(p.version)?'v'+p.version:p.version;
 const now=()=>sources.length ? Math.min(duration(),Math.max(position, context.currentTime-origin)) : position;
 function paint(){
   const t=now(), p=current(), w=wave.width, h=wave.height, g=wave.getContext('2d');
@@ -47,7 +48,7 @@ function paint(){
   g.globalAlpha=1;g.fillStyle=color('mark');g.fillRect(p.at/duration()*w,0,2*devicePixelRatio,h);
   g.fillStyle=color('ink');g.fillRect(t/duration()*w,0,devicePixelRatio,h);
   seek.value=t;el('clock').textContent=fmt(t)+' / '+fmt(duration());
-  el('absolute').textContent='v'+p.version+'　'+fmt(p.start+t);
+  el('absolute').textContent=version(p)+'　'+fmt(p.start+t);
 }
 function tick(){
   if(!sources.length)return;
@@ -94,6 +95,9 @@ async function start(){
 }
 function choose(i){
   side=i;versions.forEach((button,j)=>button.setAttribute('aria-pressed',String(i===j)));
+  const voice=el('voice');
+  voice.disabled=current().voice==null;
+  voice.textContent=current().instrumental?'仅伴奏':'开口前';
   sources.forEach(({gain},j)=>{
     const t=context.currentTime,g=gain.gain, v=g.value;
     g.cancelScheduledValues(t);g.setValueAtTime(v,t);g.linearRampToValueAtTime(Number(i===j),t+.035);
@@ -103,7 +107,7 @@ function loadPair(i){
   pause();group=i;position=0;const item=items[i];seek.max=duration();
   el('name').textContent=item.title;el('note').textContent=item.note;
   versions.forEach((button,j)=>{
-    const part=parts()[j], tag=document.createElement('small');tag.textContent=(j?'B':'A')+'　v'+part.version;
+    const part=parts()[j], tag=document.createElement('small');tag.textContent=(j?'B':'A')+'　'+version(part);
     const text=parts()[0].label===parts()[1].label?'换鼓 '+fmt(part.start+part.rhythm):part.label;
     button.replaceChildren(tag,document.createTextNode(text));
   });choose(1);

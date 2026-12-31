@@ -144,6 +144,27 @@ def choose_clip(a: TrackAnalysis, target_sec: float = 90.0,
     return Clip(float(edges[i]), float(edges[j]), j - i)
 
 
+def earlier_phrase_clip(track: TrackAnalysis, clip: Clip, phrases) -> Clip | None:
+    """从完整句首的预留字头往前取小节线，平移同样多的小节，保留与原片段的交集。"""
+    if clip.bars < MIN_BARS:
+        return None
+    grid = track.grid
+    for phrase in sorted(phrases, key=lambda p: p['at']):
+        if phrase['at'] >= clip.start:
+            break
+        i = int(np.searchsorted(grid.bars, phrase['at'] - phrase['lead'], side='right')) - 1
+        j = i + clip.bars
+        if i < 0 or j >= len(grid.bars):
+            continue
+        start, end = float(grid.bars[i]), float(grid.bars[j])
+        if (end <= clip.start or end < phrase['end'] or not MIN_SEC <= end-start <= MAX_SEC
+                or not grid.tempo_stable(start, clip.end)):
+            continue
+        if np.any(hot_windows(track.curves.percentile[i:j]) >= HOT_PCT):
+            return Clip(start, end, clip.bars)
+    return None
+
+
 def clip_energy(a: TrackAnalysis, clip: Clip, bpm_lo: float = 0.0, bpm_hi: float = 0.0) -> float:
     """片段的代表能量 0-1（倍速不变）。
 

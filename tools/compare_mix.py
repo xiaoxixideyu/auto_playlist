@@ -18,10 +18,13 @@ def excerpt(row, side):
     if len(audio) != round((part['end'] - part['start']) * sr):
         raise ValueError(f'摘录长度与记录不符 {path}')
     peaks = [round(float(np.abs(block).max()), 3) for block in np.array_split(audio, 184)]
+    entry = cue.get('vocal_entry') or {}
+    voice = entry.get('mix_sec')
     return dict(version=part['version'], start=part['start'], duration=len(audio)/sr,
                 label=part.get('label', cue['to']), peaks=peaks,
                 at=cue['at']-part['start'], rhythm=cue['rhythm_at']-part['start'],
-                voice=cue['vocal_entry']['mix_sec']-part['start'],
+                instrumental=entry.get('evidence') == 'instrumental',
+                voice=voice-part['start'] if voice is not None and part['start'] <= voice < part['end'] else None,
                 audio=base64.b64encode(path.read_bytes()).decode('ascii'))
 
 

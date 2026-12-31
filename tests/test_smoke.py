@@ -107,6 +107,18 @@ class TestPlanSetSmoke(unittest.TestCase):
         # N 首之间的过渡数 = N-1
         self.assertEqual(len(self.plans), len(self.order) - 1)
 
+    def test_recover_complete_entry_instead_of_quiet_backing(self):
+        # 这对录音旧选段 74.74 秒起，两处人工句首都在此前，去人声后落差达 31 dB。
+        pair = ('ddd44bb88d73381f81ce9b5ac4efd14a1ffb634478b5f0cdb51f72249546c7d1',
+                'bd0e3159ce363c16d548fedad85ae39a8e0fddbfc623f8646d53a8d0400be95d')
+        if tuple(self.analyses[i].pcm_sha256 for i in self.order[:2]) != pair:
+            self.skipTest('当前测试集没有使用同一对开场录音')
+        entry = self.plans[0]['vocal_entry']
+        self.assertEqual(entry['evidence'], 'phrase_catalog')
+        self.assertEqual(entry['recording_sha256'], pair[1])
+        self.assertLessEqual(self.clips[self.order[1]].start, entry['phrase_start_sec'])
+        self.assertLessEqual(entry['phrase_end_sec'], entry['play_until_sec'])
+
     def test_ramp_bars_in_bounds(self):
         for k, p in enumerate(self.plans):
             self.assertGreaterEqual(p["bars"], TRANSITION_BARS_MIN,
