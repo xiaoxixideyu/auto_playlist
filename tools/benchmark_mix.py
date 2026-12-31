@@ -1,4 +1,4 @@
-"""按相同输入运行离线 CLI 或固定曲序的后台交接，校验浮点 PCM、导出文件和规划。"""
+"""按相同输入测量分轨、离线混音或实时交接，校验浮点 PCM、导出文件和规划。"""
 from __future__ import annotations
 
 import argparse
@@ -111,6 +111,47 @@ def live(root, limit):
                 transitions=digest(transitions)), elapsed
 
 
+def stem_run(source, directory):
+    """单独计空缓存分轨和热读。两轮精度不同，各自与基线核对。"""
+    def fingerprint(samples):
+        h = hashlib.sha256()
+        for start in range(0, len(samples), 65536):
+            h.update(np.ascontiguousarray(samples[start:start + 65536]))
+        return h.hexdigest()
+
+    def fingerprints(parts):
+        if set(parts) != {*stems.STORED, 'other', 'instrumental'}:
+            raise ValueError('分轨不完整')
+        if any(y.shape != audio.shape or y.dtype != np.float32 for y in parts.values()):
+            raise ValueError('分轨长度、声道或精度异常')
+        return {k: fingerprint(y) for k, y in parts.items()}
+
+    path = source.resolve(strict=True)
+    audio = io.load_audio(path, io.SAMPLE_RATE)
+    identity = dict(frames=len(audio), pcm=fingerprint(audio))
+    random.seed(438)
+    np.random.seed(438)
+    with (patch.object(stems, 'STEM_DIR', directory/'stems'),
+          patch.object(stems, '_store', measure('stem_write')(stems._store))):
+        started = time.perf_counter()
+        parts = stems.separate(path, audio, io.SAMPLE_RATE)
+        elapsed = time.perf_counter() - started
+        identity['cold'] = fingerprints(parts)
+        del parts
+        files = {}
+        for name in ['meta.json', *(f'{k}.flac' for k in stems.STORED)]:
+            with (stems._dir(path) / name).open('rb') as stream:
+                files[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        identity['cache'] = files
+        with (patch.object(stems, '_separator', side_effect=AssertionError('热读未命中')),
+              measure('stem_read')):
+            parts = stems.separate(path, audio, io.SAMPLE_RATE)
+        identity['warm'] = fingerprints(parts)
+    if fingerprint(audio) != identity['pcm']:
+        raise ValueError('分轨改动了原曲')
+    return identity, elapsed
+
+
 def first_run(source, directory):
     """空分析缓存、真实模型、无声卡。单独计首次 play 和全部后台特征完成。"""
     path = source.resolve(strict=True)
@@ -218,6 +259,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--offline', type=Path, help='本地音频目录')
+    source.add_argument('--stems', type=Path, help='单曲空缓存分轨，核对五轨、缓存文件与热读结果')
     source.add_argument('--first', type=Path, help='清空临时缓存后测单个本地文件首次开播，原缓存不受影响')
     source.add_argument('--live', type=Path, help='包含 library.json、local、cache 和 stems 的目录')
     source.add_argument('--queue', type=Path, help='同 --live 的本地目录，测批量入队和 15 秒处手动切歌')
@@ -234,6 +276,11 @@ def main():
     with monitor.collect(), tempfile.TemporaryDirectory() as tmp:
         if args.offline:
             identity, elapsed = offline(args.offline, args.minutes, Path(tmp))
+        elif args.stems:
+            identity, elapsed = stem_run(args.stems, Path(tmp))
+            timings = monitor.snapshot()['seconds']
+            print(f"分轨推理 {timings['demucs']['last']:.2f} 秒，写入 {timings['stem_write']['last']:.2f} 秒，"
+                  f"热读 {timings['stem_read']['last']:.2f} 秒，以下为空缓存分轨总耗时及原曲指纹")
         elif args.first:
             identity, elapsed, monitor = first_run(args.first, Path(tmp))
             print(f"首次开播 {monitor.snapshot()['seconds']['first_play']['last']:.2f} 秒，以下为全部特征就绪耗时")

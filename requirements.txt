@@ -16,3 +16,6 @@ pyrubberband==0.4.0
 beat-this==1.1.0
 torch==2.13.0
 torchaudio==2.11.0
+
+# 首次分轨使用 htdemucs。单模型推理与此版本的 Separator 做过逐样本对照。
+demucs==4.1.0

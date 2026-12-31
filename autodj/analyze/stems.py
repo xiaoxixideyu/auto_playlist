@@ -24,15 +24,26 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import soundfile as sf
 
+from autodj.analyze.gpu_lock import GPU_LOCK
+from autodj.parallel import submit, worker_limit
+from autodj.performance import measure
+
 STEM_DIR = Path(".cache/stems")
 STEM_VERSION = 1
+_BLOCK_FRAMES = 262144   # 双声道 float32 每条编码线程最多暂存 2 MiB
+_MODEL_OPTIONS = dict(shifts=1, split=True, overlap=0.25, segment=None, progress=False)
 
 # 只存三个,第四个(other)用「原混减掉这三个」还原。这样既省一份存储,
 # 又保证互补是精确的 —— htdemucs 的四轨相加只是近似等于原混,而
@@ -47,19 +58,47 @@ def _dir(path: Path) -> Path:
     return STEM_DIR / hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
-from autodj.performance import measure
-from autodj.analyze.gpu_lock import GPU_LOCK
-
-
 class _LockedSeparator:
     """把 Demucs MPS 推理包裹在全局 GPU_LOCK 内，避免与后台 CLAP/beat_this 并发触发 Metal SIGSEGV。"""
 
-    def __init__(self, inner):
-        self._inner = inner
+    def __init__(self, device):
+        import demucs
+        from demucs.api import Separator
+
+        self._device = device
+        self._inner = Separator(model="htdemucs", device=device, **_MODEL_OPTIONS)
+        self._single = None
+        # 只有已核对过归一化公式、且不需要模型加权的配置才省略整曲的集成副本。
+        if getattr(demucs, '__version__', None) == '4.1.0':
+            from demucs.apply import BagOfModels
+            bag = self._inner.model
+            if (isinstance(bag, BagOfModels) and len(bag.models) == 1
+                    and bag.weights == [[1.] * len(bag.sources)]):
+                self._single = bag.models[0]
 
     def separate_tensor(self, wav, sr):
+        import torch
+
         with GPU_LOCK, measure('demucs'):
-            return self._inner.separate_tensor(wav, sr)
+            model = self._single
+            if (model is None or sr != model.samplerate or wav.ndim != 2
+                    or wav.shape[0] != model.audio_channels or wav.dtype != torch.float32):
+                return self._inner.separate_tensor(wav, sr)
+
+            from demucs.apply import apply_model
+            original_device = next(model.parameters()).device
+            with torch.inference_mode():
+                # 与 Separator.separate_tensor 一样按全曲归一。只复用临时张量，原声还要参与相减。
+                ref = wav.mean(0)
+                mean, std = ref.mean(), ref.std() + 1e-8
+                del ref
+                try:
+                    out = apply_model(model, (wav - mean).div_(std)[None],
+                                      device=self._device, **_MODEL_OPTIONS)
+                finally:
+                    model.to(original_device)  # 和 BagOfModels 一样，交还模型占用的显存
+                out.mul_(std).add_(mean)
+                return wav, dict(zip(model.sources, out[0]))
 
 
 def _separator():
@@ -67,45 +106,87 @@ def _separator():
     with GPU_LOCK:
         if _sep is None:
             import torch
-            from demucs.api import Separator
             dev = "mps" if torch.backends.mps.is_available() else "cpu"
-            _sep = _LockedSeparator(Separator(model="htdemucs", device=dev, progress=False))
+            _sep = _LockedSeparator(dev)
         return _sep
 
 
 def has_stems(path: Path | None) -> bool:
     """只有分轨已落盘才允许并行读，避免同时启动两个首次分离任务。"""
+    if path is None:
+        return False
     try:
-        return path is not None and (_dir(Path(path)) / 'meta.json').is_file()
+        d = _dir(Path(path))
+        with _cache_lock(d, fcntl.LOCK_SH):
+            return (d / 'meta.json').is_file()
     except OSError:
         return False
 
 
-def _load_cached(d: Path, n: int) -> dict[str, np.ndarray] | None:
-    meta_f = d / "meta.json"
-    if not meta_f.exists():
-        return None
+@contextmanager
+def _cache_lock(d: Path, mode: int):
+    """只锁同一首歌的文件发布和读取，避免峰值与三条 FLAC 来自不同次分离。"""
+    fd = os.open(d, os.O_RDONLY)
     try:
-        meta = json.loads(meta_f.read_text())
-        out = {}
-        for name in STORED:
-            y, _ = sf.read(d / f"{name}.flac", dtype="float32", always_2d=True)
-            out[name] = y[:n] * float(meta["peak"][name])
-        return out
-    except Exception:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _map_stems(fn, frames: int):
+    workers = worker_limit() if frames > _BLOCK_FRAMES else 1
+    if workers == 1:
+        return {name: fn(name) for name in STORED}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='dj-flac') as pool:
+        tasks = {name: submit(pool, fn, name) for name in STORED}
+        return {name: task.result() for name, task in tasks.items()}
+
+
+def _load_cached(d: Path, n: int) -> dict[str, np.ndarray] | None:
+    def read(name):
+        y, sr = sf.read(d / f"{name}.flac", frames=n, dtype="float32", always_2d=True)
+        if sr != 44100 or y.shape != (n, 2):
+            raise ValueError('分轨缓存与原曲不匹配')
+        y *= float(meta["peak"][name])
+        return y
+
+    try:
+        with _cache_lock(d, fcntl.LOCK_SH):
+            meta = json.loads((d / 'meta.json').read_text())
+            return _map_stems(read, n)
+    except (OSError, ValueError, KeyError, TypeError, sf.SoundFileError):
         return None            # 缓存坏了当没有,重算一次即可
+
+
+def _write_flac(path: Path, y: np.ndarray) -> float:
+    # 仍按整轨峰值归一，分块交织双声道，避免 abs、归一和转置各复制一整轨。
+    peak = max(-float(y.min()), float(y.max()))
+    peak = peak if peak > 0 else 1.0
+    buf = np.empty_like(y[:_BLOCK_FRAMES], order='C')
+    with sf.SoundFile(path, 'w', 44100, y.shape[1], subtype='PCM_16') as stream:
+        for start in range(0, len(y), _BLOCK_FRAMES):
+            block = y[start:start + _BLOCK_FRAMES]
+            stream.write(np.divide(block, peak, out=buf[:len(block)]))
+    return peak
 
 
 def _store(d: Path, stems: dict[str, np.ndarray]) -> None:
     d.mkdir(parents=True, exist_ok=True)
-    peak = {}
-    for name, y in stems.items():
-        p = float(np.abs(y).max())
-        peak[name] = p if p > 0 else 1.0
-        # 峰值归一后再写 16-bit FLAC。分离结果可能超过 ±1,直接写会削掉;
-        # 归一化的量存在 meta 里,读回时乘回去,量化噪声相对该轨峰值 -96dB。
-        sf.write(d / f"{name}.flac", y / peak[name], 44100, subtype="PCM_16")
-    (d / "meta.json").write_text(json.dumps({"peak": peak}))
+    with TemporaryDirectory(dir=d) as tmp:
+        stage = Path(tmp)
+
+        def write(name):
+            return _write_flac(stage / f'{name}.flac', stems[name])
+
+        peaks = _map_stems(write, len(stems['vocals']))
+        (stage / 'meta.json').write_text(json.dumps({'peak': peaks}))
+        # 所有编码都成功后才换文件。中途退出时，缺少 meta 的缓存会在下次重建。
+        with _cache_lock(d, fcntl.LOCK_EX):
+            (d / 'meta.json').unlink(missing_ok=True)
+            for name in STORED:
+                (stage / f'{name}.flac').replace(d / f'{name}.flac')
+            (stage / 'meta.json').replace(d / 'meta.json')
 
 
 def separate(path: Path, audio: np.ndarray, sr: int) -> dict[str, np.ndarray]:
@@ -142,14 +223,14 @@ def _read_stored(path: Path, audio: np.ndarray, sr: int, t0: float, t1: float,
     i1 = min(len(audio), int(t1 * sr))
     if not (d / "meta.json").exists():
         separate(path, audio, sr)            # 先把缓存建起来
-    meta = json.loads((d / "meta.json").read_text())
-
     out = {}
-    for name in names:
-        y, _ = sf.read(d / f"{name}.flac", dtype="float32", always_2d=True,
-                       start=i0, frames=i1 - i0)
-        y *= float(meta["peak"][name])
-        out[name] = y
+    with _cache_lock(d, fcntl.LOCK_SH):
+        meta = json.loads((d / "meta.json").read_text())
+        for name in names:
+            y, _ = sf.read(d / f"{name}.flac", dtype="float32", always_2d=True,
+                           start=i0, frames=i1 - i0)
+            y *= float(meta["peak"][name])
+            out[name] = y
     seg = audio[i0:i1]
     n = min(len(seg), *(len(v) for v in out.values()))
     return seg[:n], {k: v[:n] for k, v in out.items()}
