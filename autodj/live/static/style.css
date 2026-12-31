@@ -161,13 +161,6 @@ header {
   letter-spacing: -0.02em;
   line-height: 1;
 }
-.brand .wordmark-sub {
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 450;
-  letter-spacing: 0.03em;
-  color: var(--muted);
-}
 
 /* Inline Architectural Engine Telemetry */
 .brand-telemetry {
@@ -1554,9 +1547,6 @@ button.danger:hover { background: rgba(236, 108, 108, 0.24); border-color: var(-
   .decks { grid-template-columns: minmax(0, 1fr) 256px minmax(0, 1fr); }
   .pill-btn { padding-inline: 6px; }
 }
-@media (max-width: 1040px) {
-  .brand .wordmark-sub { display: none; }
-}
 @media (max-width: 1000px) {
   .btn-play { width: 70px; padding-inline: 6px; }
   .btn-mix { padding-inline: 9px; }
@@ -1596,7 +1586,6 @@ button.danger:hover { background: rgba(236, 108, 108, 0.24); border-color: var(-
   .brand, .controls { width: 100%; }
   .brand-telemetry { margin-left: auto; border-left: none; padding-left: 0; }
   .transport-group { margin-left: auto; }
-  .brand .wordmark-sub { display: inline; }
   .chip-status { max-width: 112px; }
   .ingest-grid, .bottom-grid { grid-template-columns: minmax(0, 1fr); }
   .ingest-grid > .dropzone { padding-right: 0; border-right: none; border-bottom: 1px solid var(--rule); }
@@ -1645,7 +1634,6 @@ button.danger:hover { background: rgba(236, 108, 108, 0.24); border-color: var(-
   :root { --gutter: 12px; --panel-height: 298px; }
   html { scroll-padding-top: 10px; }
   header { position: static; }
-  .brand .wordmark-sub { display: none; }
   .toolbar-row { display: grid; grid-template-columns: 1fr 1.15fr; gap: 8px; }
   .autofill-control { grid-column: 1 / -1; justify-content: space-between; margin-left: 0; }
   .autofill-select { width: 56%; }

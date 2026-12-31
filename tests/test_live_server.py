@@ -24,7 +24,7 @@ class TestLiveServer(unittest.TestCase):
 
             r = client.get("/")
             self.assertEqual(r.status_code, 200)
-            self.assertIn("Elision 智能 DJ 台", r.text)
+            self.assertIn("<title>Elision</title>", r.text)
 
             st = client.get("/api/state").json()
             self.assertIn("telemetry", st)

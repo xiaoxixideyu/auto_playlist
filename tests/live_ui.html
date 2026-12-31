@@ -43,8 +43,8 @@ async function run() {
   const app = frame.contentWindow;
   const doc = frame.contentDocument;
   const get = selector => doc.querySelector(selector);
-  const libraries = ['经典 Melodic Trap', '热门 Hip-Hop', '独立 Trap / Rap', '主曲库', '在线点歌缓存']
-    .map((name, i) => ({id: String(i), name, online: true, builtin: i === 4,
+  const libraries = ['我的 Trap', '我的 Hip-Hop', '收藏歌曲', '本地音乐', '聚会歌单']
+    .map((name, i) => ({id: String(i), name, online: true, builtin: false,
       count: 14, indexed_count: 14, use_for_recommend: true, instant_count: 1, path: '/test/' + i}));
   const track = {id: 'a', title: 'Artist - Test', energy: 0.88, bpm: 81.6, local_sec: 12};
   const state = {

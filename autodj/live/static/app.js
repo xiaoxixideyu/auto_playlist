@@ -724,10 +724,11 @@ function createLibraryButton(lib) {
 
 function renderLibraries() {
   const el = document.getElementById('presets');
-  if (!_libraries.length) {
+  const personalLibraries = _libraries.filter(lib => !lib.builtin && !lib.id.startsWith('dev_'));
+  if (!personalLibraries.length) {
     if (!el.querySelector('.empty')) el.innerHTML = '<div class="empty">添加曲库目录后，可从这里选歌开播</div>';
   } else {
-    syncRows(el, _libraries, lib => lib.id, createLibraryButton, (button, lib) => {
+    syncRows(el, personalLibraries, lib => lib.id, createLibraryButton, (button, lib) => {
       const indexing = lib.online && lib.indexed_count < lib.count && lib.use_for_recommend;
       const count = lib.online ? `${lib.count} 首` : '离线';
       const detail = lib.online ? ` · 已索引 ${lib.indexed_count}/${lib.count}` : '';

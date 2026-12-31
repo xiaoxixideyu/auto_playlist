@@ -136,7 +136,7 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
-        .with_title("Elision · 智能 DJ 台")
+        .with_title("Elision")
         .with_theme(Some(Theme::Dark))
         .with_inner_size(LogicalSize::new(1320.0, 860.0))
         .with_min_inner_size(LogicalSize::new(920.0, 640.0))
