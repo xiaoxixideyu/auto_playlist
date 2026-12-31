@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from autodj import io
+from autodj import io, language
 from autodj.clip import target_energy
 from autodj.phrases import asr_phrase_scope, export_phrase_catalog, phrase_catalog_scope
 from autodj.pipeline import analyze_all
@@ -46,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-auto-phrases", action="store_true",
                     help="关闭未建档新录音的本地 ASR 语义句界自动提取")
     ap.add_argument("--no-style-filter", action="store_true", help="关闭自动风格筛选，仍尊重试听反馈")
+    ap.add_argument("--exclude-chinese", action="store_true", help="排除主要用中文演唱的歌曲，语种不确定时保留")
     ap.add_argument("--select-only", action="store_true", help="只输出筛歌清单，不排序和渲染")
     ap.add_argument('--continuous-accepted', action='store_true',
                     help='保留认可配方的选段与手法，也为这几处试用连续浮点变速')
@@ -69,8 +70,21 @@ def _run(args) -> int:
         print(f"至少需要 2 首歌,找到 {len(paths)} 首", file=sys.stderr)
         return 1
 
+    source_paths = paths
+    if args.exclude_chinese:
+        paths = [p for p in paths if not language.chinese_file(p)]
+        if len(paths) < 2:
+            print(f"排除中文歌后剩余 {len(paths)} 首，混音至少需要 2 首歌", file=sys.stderr)
+            return 1
     print(f"分析 {len(paths)} 首(首次含音源分离,之后走缓存)...")
     analyses = analyze_all(paths, io.SAMPLE_RATE)
+    if args.exclude_chinese:
+        analyses = [a for a in analyses if not language.chinese_track(a, detect=not args.no_auto_phrases)]
+        paths = [a.source_path for a in analyses]
+        print(f"按语种跳过 {len(source_paths) - len(paths)} 首中文歌")
+        if len(paths) < 2:
+            print(f"排除中文歌后剩余 {len(paths)} 首，混音至少需要 2 首歌", file=sys.stderr)
+            return 1
 
     print("\n筛选曲目 ...")
     report = {}
@@ -82,9 +96,23 @@ def _run(args) -> int:
     else:
         seconds = None if args.minutes is None else args.minutes * 60.
         clips, order, plans, kept = plan_set(analyses, seconds, **options)
+    if args.exclude_chinese:
+        # 规划针对筛后曲库，清单中的原始下标和近邻仍指向输入目录。
+        positions = {p: i for i, p in enumerate(source_paths)}
+        original = [positions[p] for p in paths]
+        rows = [dict(index=i, track=_clean(p.stem), kept=False, reason='chinese')
+                for i, p in enumerate(source_paths)]
+        for row in report['tracks']:
+            row['index'] = original[row['index']]
+            if 'neighbors' in row:
+                row['neighbors'] = [original[i] for i in row['neighbors']]
+            if 'tempo_neighbor' in row:
+                row['tempo_neighbor'] = original[row['tempo_neighbor']]
+            rows[row['index']] = row
+        report.update(exclude_chinese=True, tracks=rows)
     selection.parent.mkdir(parents=True, exist_ok=True)
     selection.write_text(json.dumps(report, ensure_ascii=False, indent=2)+chr(10), encoding='utf-8')
-    print(f"保留 {len(kept)}/{len(paths)} 首，筛选清单 {selection}")
+    print(f"保留 {len(kept)}/{len(source_paths)} 首，筛选清单 {selection}")
     if args.select_only:
         return 0
     ans = [analyses[i] for i in kept]

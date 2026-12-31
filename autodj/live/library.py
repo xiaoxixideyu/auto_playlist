@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict, dataclass
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -31,7 +32,7 @@ import uuid
 
 import numpy as np
 
-from autodj import cache, io
+from autodj import cache, io, language
 from autodj.analyze.genre import GENRE_ISOLATION_THRESHOLD, compute_lightweight_clap
 from autodj.live.lx_source import DOWNLOAD_DIR
 from autodj.live.recommend import _song_name_only_key, normalize_song_key, parse_artist_title
@@ -210,6 +211,7 @@ class LibraryManager:
         self._status_cache_counts = (0, 0, 0)
 
         self._libraries: list[LibraryEntry] = []
+        self.exclude_chinese = False
         self._init_db()
         self._load_or_init_config(discover_dev_dirs=discover_dev_dirs)
 
@@ -290,6 +292,7 @@ class LibraryManager:
                         for item in (raw.get("libraries") or [])
                         if item.get("id") and item.get("path")
                     ]
+                    self.exclude_chinese = raw.get("exclude_chinese") is True
                 except Exception:
                     entries = []
             else:
@@ -321,14 +324,20 @@ class LibraryManager:
             self._libraries = entries
             self._save_config_locked()
 
-    def _save_config_locked(self) -> None:
+    def _save_config_locked(self, *, exclude_chinese: bool | None = None) -> None:
         payload = {
             "version": 1,
+            "exclude_chinese": self.exclude_chinese if exclude_chinese is None else exclude_chinese,
             "libraries": [e.to_config_dict() for e in self._libraries],
         }
         tmp = self.config_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.config_path)
+
+    def set_exclude_chinese(self, enabled: bool) -> None:
+        with self._lock:
+            self._save_config_locked(exclude_chinese=enabled)
+            self.exclude_chinese = enabled
 
     # ── 曲库 CRUD ────────────────────────────────────────────────────────────
 
@@ -895,7 +904,7 @@ class LibraryManager:
                 lookup[tr.norm_key] = tr
         return lookup
 
-    def search_tracks(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
+    def search_tracks(self, query: str, *, limit: int = 8, exclude_chinese: bool = False) -> list[dict[str, Any]]:
         """毫秒级搜索本地已挂载曲库（支持多关键词与歌名/歌手模糊匹配，优先返回秒接曲目）。"""
         q = (query or "").strip().lower()
         if not q:
@@ -911,6 +920,8 @@ class LibraryManager:
                 continue
             hay = f"{tr.title} {tr.artist} {tr.song}".lower()
             if not all(tok in hay for tok in tokens):
+                continue
+            if exclude_chinese and language.chinese_file(Path(tr.path), quick=True):
                 continue
             k = tr.norm_key or tr.path
             if k in seen_keys:
@@ -934,7 +945,8 @@ class LibraryManager:
                 "norm_key": tr.norm_key,
             }))
         scored.sort(key=lambda x: x[0])
-        return [it for _, it in scored[:limit]]
+        hits = (it for _, it in scored if not exclude_chinese or not language.chinese_file(Path(it['path'])))
+        return list(islice(hits, max(0, limit)))
 
     def list_library_paths(self, lib_id: str) -> list[Path]:
         """返回某曲库下当前磁盘上存在的所有音频路径。"""
@@ -956,21 +968,30 @@ class LibraryManager:
         anchor_bpm: float | None = None,
         anchor_emb: np.ndarray | None = None,
         exclude_paths: set[str] | None = None,
+        exclude_chinese: bool = False,
     ) -> list[Path]:
         """从曲库中智能精选一批最和谐的歌曲开播（大目录防爆，减少待定区拦截）。"""
         count = max(1, min(int(count), 40))
         ex = {str(Path(p).resolve()) for p in (exclude_paths or set())}
+
+        def sample_paths(paths: list[Path], seed: int) -> list[Path]:
+            rng = random.Random(seed)
+            if not exclude_chinese:
+                return paths if len(paths) <= count else rng.sample(paths, count)
+            # 先打乱，只查入围文件的标签。碰到中文歌就按原随机顺序继续补位。
+            if len(paths) > count:
+                rng.shuffle(paths)
+            return list(islice((p for p in paths if not language.chinese_file(p)), count))
+
         tracks = [
             t for t in self.query_tracks(library_id=lib_id, only_recommend_enabled=False, min_tier=0)
             if t.path not in ex and Path(t.path).is_file()
+            and not (exclude_chinese and language.chinese_file(Path(t.path), quick=True))
         ]
         if not tracks:
             # 兜底直接扫盘
             raw = [p for p in self.list_library_paths(lib_id) if str(p.resolve()) not in ex]
-            if len(raw) <= count:
-                return raw
-            rng = random.Random(int(time.time() // 60))
-            return rng.sample(raw, count)
+            return sample_paths(raw, int(time.time() // 60))
 
         if genre:
             g_tracks = [t for t in tracks if t.genre_label == genre]
@@ -1029,6 +1050,8 @@ class LibraryManager:
                 ak = (t.artist or "").lower()
                 if ak and art_counts.get(ak, 0) >= 2 and len(scored) > count:
                     continue
+                if exclude_chinese and language.chinese_file(Path(t.path)):
+                    continue
                 if ak:
                     art_counts[ak] = art_counts.get(ak, 0) + 1
                 picked.append(Path(t.path))
@@ -1037,7 +1060,4 @@ class LibraryManager:
             return picked
 
         # 情况 2：全新目录尚未建完索引 → 均匀随机抽取（避免每次都是字母 A 开头）
-        if len(tracks) <= count:
-            return [Path(t.path) for t in tracks]
-        rng = random.Random(int(time.time() // 30))
-        return [Path(t.path) for t in rng.sample(tracks, count)]
+        return sample_paths([Path(t.path) for t in tracks], int(time.time() // 30))

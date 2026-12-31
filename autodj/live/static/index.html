@@ -119,6 +119,10 @@
       </div>
       <div class="panel-top">
         <h2 class="panel-title">个人曲库</h2>
+        <label class="language-filter" title="筛选搜索、推荐和新加入的歌曲。已排好的歌曲不变，语种不确定时保留。">
+          <input id="excludeChinese" type="checkbox" role="switch" onchange="setExcludeChinese(this.checked)">
+          排除中文歌
+        </label>
         <button class="indexer-pill" id="indexerPill" type="button" disabled onclick="toggleIndexerPause()">读取索引中…</button>
       </div>
       <div class="toolbar-row">

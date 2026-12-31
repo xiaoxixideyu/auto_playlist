@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import pyloudnorm
 
-from autodj import io
+from autodj import io, language
 from autodj.analyze.asr_phrases import extract_track_asr_phrases, has_cached_asr_phrases
 from autodj.analyze.genre import populate_genre_features
 from autodj.clip import _clip_from_start, _populate_clip_features, choose_clip
@@ -206,6 +206,15 @@ class LiveDJController:
     def auto_fill(self, enabled: bool) -> None:
         self.auto_fill_mode = "hybrid" if enabled else "off"
 
+    @property
+    def exclude_chinese(self) -> bool:
+        return self.library.exclude_chinese
+
+    def set_exclude_chinese(self, enabled: bool) -> None:
+        self.library.set_exclude_chinese(enabled)
+        self.notify_queue_context_changed(bump_epoch=True)
+        self._log("已开启排除中文歌，已排好的歌曲不变" if enabled else "已关闭排除中文歌")
+
     def _set_autopilot_status(self, text: str) -> None:
         self._autopilot_status = text
 
@@ -233,6 +242,16 @@ class LiveDJController:
         decks = [it for it in (self.queue.playing, self.queue.cued) if it is not None]
         return [*decks, *self.queue.upcoming, *self.queue.parked, *self._analysis_items_locked()]
 
+    def _filter_paths(self, paths: list[Path]) -> list[Path]:
+        # 读文件标签不占调度锁。异步选曲和点歌完成时按当前开关重新筛选。
+        if not self.exclude_chinese:
+            return paths
+        paths = [p for p in paths if p.suffix.lower() in io.AUDIO_SUFFIXES and p.is_file()]
+        kept = [p for p in paths if not language.chinese_file(p.resolve())]
+        if len(kept) < len(paths):
+            self._log(f"已跳过 {len(paths) - len(kept)} 首中文歌")
+        return kept
+
     def enqueue_paths(
         self,
         paths: list[Path],
@@ -242,6 +261,11 @@ class LiveDJController:
         history_cooldown: int | None = _AUTOFILL_HISTORY,
     ) -> list[dict]:
         """将音频文件送入后台分析队列，自动过滤无效文件及同路径/同名（含不同版本搬运）的重复曲目。"""
+        return self._queue_filtered(self._filter_paths(paths), auto_added=auto_added,
+                                    replaces_id=replaces_id, history_cooldown=history_cooldown)
+
+    def _queue_filtered(self, paths: list[Path], *, auto_added: bool, history_cooldown: int | None,
+                        replaces_id: str | None = None) -> list[dict]:
         created = []
         skipped_dup = 0
         with self._analyze_cond:
@@ -323,6 +347,13 @@ class LiveDJController:
                                           audio=reader.read(item.path, following))
                     if self._stop_flag.is_set():
                         return
+                    if self.exclude_chinese and language.chinese_track(track):
+                        with self._lock:
+                            if self.exclude_chinese:
+                                self.queue.discard_pending(item)
+                                self._log(f"已跳过中文歌「{item.title}」")
+                                del track
+                                continue
                     populate_genre_features([track])
                     with self._lock:
                         will_be_first = self.deck_a is None and self.queue.playing is None
@@ -533,6 +564,7 @@ class LiveDJController:
             bpm=float(tail_item.track.grid.bpm) if (tail_item and tail_item.track) else None,
             genre=getattr(tail_item.track, "genre_label", None) if (tail_item and tail_item.track) else None,
             vibe_mode=self.queue.vibe_mode,
+            exclude_chinese=self.exclude_chinese,
             genre_embedding=getattr(tail_item.track, "genre_embedding", None)
             if (tail_item and tail_item.track) else None,
             vocal_tonal=getattr(tail_item.track, "vocal_tonal", None)
@@ -668,6 +700,7 @@ class LiveDJController:
     ) -> int:
         if not picks:
             return 0
+        paths = self._filter_paths([p.path for p in picks])
         with self._lock:
             # 试音期间可能有手动点歌、模式切换或 Deck B 锁定，按提交时的实际缺口补。
             depth = self._autofill_depth_locked()
@@ -676,9 +709,8 @@ class LiveDJController:
             # 紧急续播期间如果已有新的接班曲，就不再缩短冷却窗或放宽速度与曲风限制。
             if tier in ("recycle_history", "relax_all", "recycle_history_relaxed") and (depth or self.queue.cued):
                 return 0
-            added = self.enqueue_paths(
-                [p.path for p in picks[:_AUTOFILL_TARGET - depth]],
-                auto_added=True, history_cooldown=history_cooldown,
+            added = self._queue_filtered(
+                paths[:_AUTOFILL_TARGET - depth], auto_added=True, history_cooldown=history_cooldown,
             )
         added_paths = {it["path"] for it in added}
         for p in picks:
@@ -1274,6 +1306,7 @@ class LiveDJController:
                 "vibe_mode": q_snap["vibe_mode"],
                 "auto_fill": self.auto_fill,
                 "auto_fill_mode": self.auto_fill_mode,
+                "exclude_chinese": self.exclude_chinese,
                 "autopilot_status": self._autopilot_status,
                 "library_indexer": lib_indexer,
                 "critic": self.critic.status(),
@@ -1319,6 +1352,7 @@ class LiveDJController:
             anchor_bpm=ctx.anchor.bpm,
             anchor_emb=ctx.anchor.genre_embedding,
             exclude_paths=ctx.exclude_paths,
+            exclude_chinese=ctx.anchor.exclude_chinese,
         )
         enqueued = self.enqueue_paths(picked)
         if enqueued:
@@ -1327,6 +1361,8 @@ class LiveDJController:
 
     def enqueue_lx_async(self, track_id: str, name: str, artist: str) -> None:
         """后台从洛雪音源下载完整 320k MP3 并自动送入智能 DJ 分析与 Mix 队列。"""
+        if self.exclude_chinese and language.chinese_title(name):
+            raise ValueError("已开启排除中文歌，关闭后可点播此曲")
         with self._lock:
             if track_id in self._downloading_ids or any(it.lx_id == track_id for it in self._active_items_locked()):
                 return
@@ -1394,7 +1430,7 @@ class LiveDJController:
         q = (query or "").strip()
         if not q:
             return []
-        local_hits = self.library.search_tracks(q, limit=min(6, limit))
+        local_hits = self.library.search_tracks(q, limit=min(6, limit), exclude_chinese=self.exclude_chinese)
         seen_keys = {it.get("norm_key") for it in local_hits if it.get("norm_key")}
         results: list[dict[str, Any]] = [
             {k: v for k, v in it.items() if k != "norm_key"}
@@ -1403,7 +1439,7 @@ class LiveDJController:
         online_need = max(0, limit - len(results))
         if online_need > 0:
             try:
-                online_hits = lx_source.search_tracks(q, limit=online_need + 4)
+                online_hits = self.search_online(q, limit=online_need + 4)
             except Exception:
                 online_hits = []
             for s in online_hits:
@@ -1423,6 +1459,12 @@ class LiveDJController:
                 if len(results) >= limit:
                     break
         return results
+
+    def search_online(self, query: str, *, limit: int) -> list[dict]:
+        hits = lx_source.search_tracks(query, limit=limit)
+        if self.exclude_chinese:
+            hits = [s for s in hits if not language.chinese_title(s.get("name") or "")]
+        return hits
 
     def close(self) -> None:
         with self._analyze_cond:

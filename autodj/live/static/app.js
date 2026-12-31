@@ -279,6 +279,9 @@ let _isMuted = false;
 let _indexerState = {paused: false, running: false, total: 0, indexed: 0, pending: 0};
 let _autoFillMode = 'off';
 let _pendingAutoFill = null;
+let _excludeChinese = false;
+let _pendingLanguage = null;
+let _lastSearch = '';
 let _rightTab = 'search';
 let _recMode = 'all';
 let _recLibId = '';
@@ -378,7 +381,7 @@ async function uploadFiles(files) {
     const res = await fetch('/api/upload', {method: 'POST', body: fd});
     if (!res.ok) throw new Error('歌曲导入失败，请重试');
     const {enqueued} = await res.json();
-    showToast(enqueued.length ? `已导入 ${enqueued.length} 首歌曲，正在后台分析…` : '没有可加入的新曲目');
+    showToast(enqueued.length ? `已导入 ${enqueued.length} 首歌曲，正在后台分析…` : noNewTracks());
   } catch (e) {
     showToast(e.message || '歌曲导入失败', 'warn');
   } finally {
@@ -388,7 +391,8 @@ async function uploadFiles(files) {
 
 async function queueAction(url, message, method = 'POST') {
   try {
-    await api(url, null, method);
+    const data = await api(url, null, method);
+    if (data.enqueued && !data.enqueued.length) showToast(noNewTracks());
     if (message) showToast(message, 'good');
   } catch (e) {
     showToast(e.message || '队列更新失败，请重试', 'warn');
@@ -558,6 +562,7 @@ async function addResult(item, button) {
 }
 
 function recEmptyText(ix) {
+  if (_excludeChinese && (ix.total || _recMode !== 'local')) return '已开启排除中文歌，暂无匹配歌曲';
   if (_recMode !== 'local') return '暂无新推荐，试试其他筛选条件或换一批';
   if (!ix.total) return '添加本地曲库目录后，即可匹配歌曲';
   if (ix.pending > 0) return `正在建立本地索引（${ix.indexed}/${ix.total}），稍后可点「换一批」`;
@@ -607,17 +612,21 @@ async function loadRecs(nextBatch, background = false) {
 async function searchLx() {
   const q = document.getElementById('lxInput').value.trim();
   if (!q) return;
+  _lastSearch = q;
   const requestId = ++_searchRequestId;
   const box = document.getElementById('lxResults');
+  box.setAttribute('aria-busy', 'true');
   renderResults(box, [], '正在搜索本地曲库与在线音源…');
   try {
     const res = await fetch('/api/search?q=' + encodeURIComponent(q) + '&limit=10');
     if (!res.ok) throw new Error();
     const data = await res.json();
     if (requestId !== _searchRequestId) return;
-    renderResults(box, data.items || [], '本地与在线均未找到匹配歌曲');
+    renderResults(box, data.items || [], _excludeChinese ? '已开启排除中文歌，未找到匹配歌曲' : '本地与在线均未找到匹配歌曲');
   } catch (e) {
     if (requestId === _searchRequestId) renderResults(box, [], '搜索失败，请检查网络后重试');
+  } finally {
+    if (requestId === _searchRequestId) box.removeAttribute('aria-busy');
   }
 }
 
@@ -662,7 +671,7 @@ window.__AUTODJ_NATIVE_DROP__ = async (paths) => {
       return;
     }
   } catch (e) {}
-  await api('/api/enqueue_any', {paths});
+  await enqueueDroppedRaw(paths);
 };
 
 async function mountAndPlaySmart(path, name) {
@@ -670,8 +679,7 @@ async function mountAndPlaySmart(path, name) {
   const lib = await api('/api/libraries', {path, name, recursive: true, use_for_recommend: true});
   await refreshLibraries();
   if (lib && lib.id) {
-    await api(`/api/libraries/${lib.id}/play_smart`, {count: 10});
-    showToast(`已从「${name}」精选 10 首开播`, 'good');
+    await playSmartLib(lib.id, 10, null);
   }
 }
 async function mountOnly(path, name) {
@@ -682,7 +690,8 @@ async function mountOnly(path, name) {
 }
 async function enqueueDroppedRaw(paths) {
   closeModal();
-  await api('/api/enqueue_any', {paths});
+  const {enqueued} = await api('/api/enqueue_any', {paths});
+  if (!enqueued?.length) showToast(noNewTracks());
 }
 
 async function refreshLibraries() {
@@ -810,7 +819,7 @@ async function playSmartLib(libId, count, genre) {
   closeModal();
   try {
     const {enqueued} = await api(`/api/libraries/${libId}/play_smart`, {count, genre});
-    showToast(enqueued.length ? `已精选 ${enqueued.length} 首歌曲入队` : '没有可加入的新曲目', enqueued.length ? 'good' : '');
+    showToast(enqueued.length ? `已精选 ${enqueued.length} 首歌曲入队` : noNewTracks(), enqueued.length ? 'good' : '');
   } catch (e) {
     showToast(e.message || '曲库选歌失败', 'warn');
   }
@@ -924,6 +933,55 @@ async function toggleIndexerPause() {
     _indexerTogglePending = false;
     pill.removeAttribute('aria-busy');
   }
+}
+
+function noNewTracks() {
+  return _excludeChinese ? '已开启排除中文歌，没有可加入的新曲目' : '没有可加入的新曲目';
+}
+
+const languageSwitch = document.getElementById('excludeChinese');
+function syncLanguageFilter(enabled) {
+  if (languageSwitch.checked !== enabled) languageSwitch.checked = enabled;
+  if (_excludeChinese === enabled) return;
+  _excludeChinese = enabled;
+  // 设置变化时淘汰旧请求，避免较晚返回的搜索或推荐再次显示已过滤的歌曲。
+  ++_recommendRequestId;
+  recBox.removeAttribute('aria-busy');
+  _recLoadedOnce = false;
+  _recRefresh = 0;
+  if (_rightTab === 'rec') loadRecs(false);
+  if (_lastSearch) {
+    ++_searchRequestId;
+    if (_lastSearch === document.getElementById('lxInput').value.trim()) searchLx();
+    else {
+      const box = document.getElementById('lxResults');
+      box.removeAttribute('aria-busy');
+      renderResults(box, [], '输入歌名或歌手后搜索');
+    }
+  }
+}
+
+async function setExcludeChinese(enabled) {
+  const sending = _pendingLanguage !== null;
+  _pendingLanguage = enabled;
+  if (sending) return;
+  languageSwitch.setAttribute('aria-busy', 'true');
+  let saved = _excludeChinese;
+  while (_pendingLanguage !== null) {
+    const requested = _pendingLanguage;
+    try {
+      const res = await api('/api/language_filter', {exclude_chinese: requested});
+      saved = res.exclude_chinese;
+      if (_pendingLanguage === requested) {
+        showToast(requested ? '新选的歌曲将排除中文歌，已排好的歌曲不变' : '已关闭排除中文歌');
+      }
+    } catch (e) {
+      if (_pendingLanguage === requested) showToast(e.message || '未能保存语种设置', 'warn');
+    }
+    if (_pendingLanguage === requested) _pendingLanguage = null;
+  }
+  syncLanguageFilter(saved);
+  languageSwitch.removeAttribute('aria-busy');
 }
 
 function displayAutoFill(mode) {
@@ -1113,6 +1171,7 @@ const autopilotNote = document.getElementById('autopilotPill');
 const dropHint = autopilotNote.textContent;
 
 function renderLibraryState(s) {
+  if (_pendingLanguage === null) syncLanguageFilter(!!s.exclude_chinese);
   _autoFillMode = s.auto_fill_mode || (s.auto_fill ? 'hybrid' : 'off');
   if (_pendingAutoFill === null && document.activeElement?.id !== 'autoFillSelect') displayAutoFill(_autoFillMode);
   const status = s.autopilot_status || dropHint;

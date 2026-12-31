@@ -58,7 +58,7 @@ async function run() {
   await app.refreshLibraries();
   app.renderState(state);
   await doc.fonts.ready;
-  const selectors = ['#indexerPill','#muteBtn','#playPauseBtn','#mixNowBtn','#volSlider','.toolbar-row button','.toolbar-row button + button',
+  const selectors = ['#excludeChinese','#indexerPill','#muteBtn','#playPauseBtn','#mixNowBtn','#volSlider','.toolbar-row button','.toolbar-row button + button',
     '#autoFillSelect','#presets button','#presets button:nth-child(4)','#tabSearch','#tabRec','#lxSearchBar button','#deckACard','#tabParked',
     '#clearQueueBtn','#upcomingList button:last-child','#historyList button'];
   function rect(selector) {
@@ -90,7 +90,7 @@ async function run() {
     for (let i = 0; i < 6; i++) {
       const busy = i % 3 !== 2;
       const ix = {total: 70, indexed: busy ? 65 : 70, running: busy, pending: busy ? 5 : 0, paused:i % 2 === 1};
-      app.renderState({...state, playhead_sec: 6200, vibe_mode: busy ? 'warmup' : 'chill',
+      app.renderState({...state, exclude_chinese: busy, playhead_sec: 6200, vibe_mode: busy ? 'warmup' : 'chill',
         deck_a: busy ? {...track,title:'Artist'.repeat(50) + ' - ' + '歌名'.repeat(80)} : null,
         deck_b: busy ? null : {...state.deck_b, mixing:true}, library_indexer: ix,
         autopilot_status: i % 2 ? '声学安检 (1/3) · ' + 'Long artist name '.repeat(14) : '',
@@ -271,6 +271,40 @@ async function run() {
   app.switchRightTab('search');
   assert(filter.hidden, '搜索模式残留曲库筛选');
 
+  const language = get('#excludeChinese');
+  assert(!language.checked, '默认不应排除中文歌');
+  language.focus({preventScroll:true});
+  const choices = [];
+  let searches = 0;
+  app.fetch = (url, options) => {
+    if (url.startsWith('/api/search?')) {
+      searches++;
+      return Response.json({items: choices.at(-1) ? [] : [recording,online]});
+    }
+    assert(url === '/api/language_filter', '语种开关接口错误');
+    choices.push(JSON.parse(options.body).exclude_chinese);
+    return choices.length === 1 ? delayed() : Response.json({exclude_chinese:choices.at(-1)});
+  };
+  language.click();
+  app.renderState(state);
+  assert(language.checked && language.hasAttribute('aria-busy'), '旧快照覆盖了待保存的设置');
+  language.click();
+  release({exclude_chinese:true});
+  await untilIdle(language);
+  assert(choices.join() === 'true,false' && !language.checked && doc.activeElement === language, '语种开关没有保留最后选择或焦点');
+  language.click();
+  await untilIdle(language);
+  await untilIdle(get('#lxResults'));
+  assert(searches && !get('#lxResults button') && get('#lxResults').textContent.includes('排除中文歌'), '切换语种后未更新之前的搜索结果');
+  language.click();
+  await untilIdle(language);
+  await untilIdle(get('#lxResults'));
+  assert(get('#lxResults button'), '关闭后未恢复之前的搜索结果');
+  app.fetch = async () => Response.json({detail:'保存失败'}, {status:500});
+  language.click();
+  await untilIdle(language);
+  assert(!language.checked, '设置失败后未复原语种开关');
+
   const gains = [];
   app.fetch = (url, options) => {
     gains.push(JSON.parse(options.body).gain);
@@ -329,7 +363,7 @@ async function run() {
   assert(!list.textContent.includes('Deck B') && list.textContent.includes('拖入或点播'), '关闭自动续歌后仍显示正在补歌');
   app.renderState(populated);
   app.fetch = async () => Response.json({libraries});
-  results.push('弹窗、扫描、搜索、入队、续歌、推荐筛选、音量、队列重排和日志滚动检查完毕');
+  results.push('弹窗、扫描、搜索、入队、续歌、语种开关、推荐筛选、音量、队列重排和日志滚动检查完毕');
 }
 try {
   await run();

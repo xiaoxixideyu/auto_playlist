@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from math import gcd
+from pathlib import Path
 import re
 import threading
 
@@ -44,10 +45,25 @@ _FILLERS = {
 
 
 @lru_cache(maxsize=2)
-def _load_model(model_size: str = "base"):
+def _cpu_model(directory: str):
     from faster_whisper import WhisperModel
     # 限制 CPU 线程数为 4，保证后台预热转写时为声卡、UI 与系统留足核心余量
-    return WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=4)
+    return WhisperModel(directory, device="cpu", compute_type="int8", cpu_threads=4)
+
+
+@lru_cache(maxsize=4)
+def _load_model(model_size: str = "base", *, local_only: bool = False):
+    from faster_whisper.utils import download_model
+    directory = (model_size if Path(model_size).is_dir() else
+                 download_model(model_size, local_files_only=local_only))
+    return _cpu_model(directory)
+
+
+def detect_language(sample: np.ndarray) -> tuple[str, float]:
+    """仅用已安装模型。与转写共用 CPU 工作线程，不等待整首转写的缓存写锁。"""
+    model = _load_model('base', local_only=True)
+    lang, prob, _ = model.detect_language(audio=sample)
+    return lang, prob
 
 
 def _clean_text(text: str) -> str:
@@ -310,12 +326,24 @@ def transcribe_vocal_stem(vocals: np.ndarray, sr: int, *,
     return out
 
 
-def _cached_raw_asr(path, vocals: np.ndarray, sr: int, pcm_sha: str,
-                    model_size: str, language: str | None) -> list[dict]:
+def _raw_key(pcm_sha: str, model_size: str, language: str | None):
     from autodj.pipeline import _algo_version
 
     version = _algo_version(ASR_RAW_VERSION, transcribe_vocal_stem)
     salt = f"raw:s{STEM_VERSION}:{model_size}:{language or 'auto'}:{pcm_sha[:16]}"
+    return version, salt
+
+
+def cached_transcript(track) -> list[dict]:
+    """只读自动语种的原始转写，不启动整曲识别或句界精修。"""
+    version, salt = _raw_key(track.pcm_sha256, 'base', None)
+    hit = cache.load(track.source_path, 'asr_raw', version, salt)
+    return hit[1].get('segments', []) if hit else []
+
+
+def _cached_raw_asr(path, vocals: np.ndarray, sr: int, pcm_sha: str,
+                    model_size: str, language: str | None) -> list[dict]:
+    version, salt = _raw_key(pcm_sha, model_size, language)
     hit = cache.load(path, "asr_raw", version, salt)
     if hit is not None:
         return hit[1]["segments"]

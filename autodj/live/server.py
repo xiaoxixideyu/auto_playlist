@@ -21,12 +21,11 @@ import threading
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 import uvicorn
 
 from autodj import io
 from autodj.performance import resources
-from autodj.live import lx_source
 from autodj.live.autopilot import AUTOPILOT_MODES
 from autodj.live.controller import LiveDJController
 from autodj.live.library import pick_folder_dialog
@@ -90,6 +89,10 @@ class IndexerBody(BaseModel):
 class AutoFillBody(BaseModel):
     enabled: bool | None = None
     mode: str | None = None
+
+
+class LanguageFilterBody(BaseModel):
+    exclude_chinese: StrictBool
 
 
 def create_app(controller: LiveDJController | None = None) -> FastAPI:
@@ -260,6 +263,14 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
 
     # ── 自动续歌与歌曲入队 ────────────────────────────────────────────────────
 
+    @app.post("/api/language_filter")
+    def language_filter(body: LanguageFilterBody):
+        try:
+            ctrl.set_exclude_chinese(body.exclude_chinese)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="无法保存语种设置") from exc
+        return {"exclude_chinese": ctrl.exclude_chinese}
+
     @app.post("/api/auto_fill")
     def toggle_auto_fill(body: AutoFillBody):
         if body.mode is not None:
@@ -309,7 +320,7 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
             dst = UPLOAD_DIR / name
             dst.write_bytes(await f.read())
             saved.append(dst)
-        return {"enqueued": ctrl.enqueue_paths(saved)}
+        return {"enqueued": await asyncio.to_thread(ctrl.enqueue_paths, saved)}
 
     @app.post("/api/enqueue_paths")
     def enqueue_paths(body: PathsBody):
@@ -433,13 +444,16 @@ def create_app(controller: LiveDJController | None = None) -> FastAPI:
     @app.get("/api/lx/search")
     def lx_search(q: str):
         try:
-            return {"items": lx_source.search_tracks(q, limit=8)}
+            return {"items": ctrl.search_online(q, limit=8)}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"搜索失败: {exc}")
 
     @app.post("/api/lx/add")
     def lx_add(body: LxAddBody):
-        ctrl.enqueue_lx_async(body.id, body.name, body.artist)
+        try:
+            ctrl.enqueue_lx_async(body.id, body.name, body.artist)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True}
 
     @app.websocket("/ws")

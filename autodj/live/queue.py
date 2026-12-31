@@ -138,6 +138,10 @@ class LiveQueue:
         self._items[item.id] = item
         return item
 
+    def discard_pending(self, item: QueueItem) -> None:
+        if item.status == TrackStatus.ANALYZING:
+            self._items.pop(item.id, None)
+
     def _active_ready_pool(self) -> list[QueueItem]:
         pool = []
         if self.playing and self.playing.track is not None:

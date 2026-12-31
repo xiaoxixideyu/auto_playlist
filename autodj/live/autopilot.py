@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from autodj import language
 from autodj.analyze.genre import GENRE_ISOLATION_THRESHOLD
 from autodj.live import lx_source, recommend
 from autodj.live.library import BUILTIN_DOWNLOADS_ID, IndexedTrack, LibraryManager
@@ -208,6 +209,7 @@ def audition_track(
 def _select_chain_best(
     scored_pool: list[tuple[float, IndexedTrack, AutopilotPick]],
     want: int,
+    *, exclude_chinese: bool = False,
 ) -> list[AutopilotPick]:
     """从全部通过安检的候选中择优挑出 `want` 首，兼顾单曲匹配度、歌手多样性与曲间顺滑衔接。"""
     if not scored_pool or want <= 0:
@@ -219,6 +221,8 @@ def _select_chain_best(
     while remaining and len(chosen) < want:
         if not chosen:
             _, tr, pick = remaining.pop(0)
+            if exclude_chinese and language.chinese_file(pick.path):
+                continue
             chosen.append((tr, pick))
             if tr.artist:
                 chosen_artists.add(tr.artist.strip().lower())
@@ -245,6 +249,8 @@ def _select_chain_best(
         if best_idx is None:
             break
         _, tr, pick = remaining.pop(best_idx)
+        if exclude_chinese and language.chinese_file(pick.path):
+            continue
         chosen.append((tr, pick))
         if tr.artist:
             chosen_artists.add(tr.artist.strip().lower())
@@ -374,6 +380,8 @@ class AutopilotEngine:
             rp = tr.path
             if not rp or rp in ex_paths or not Path(rp).is_file():
                 continue
+            if ctx.anchor.exclude_chinese and language.chinese_file(Path(rp), quick=True):
+                continue
             noisy_name = any(ch in tr.title for ch in ("【", "「", "】", "」", "百万级"))
             if tr.bpm and tr.bpm > 0:
                 ok, score, detail = audition_track(
@@ -414,14 +422,16 @@ class AutopilotEngine:
                         ),
                     ))
 
-        if scored:
-            return _select_chain_best(scored, want)
-        if not fallbacks:
-            return []
+        # 只为入选曲目打开文件核对语种。若有英文标题但标为中文的曲目，继续挑选补足名额。
+        picks = _select_chain_best(scored, want, exclude_chinese=ctx.anchor.exclude_chinese)
+        if picks or not fallbacks:
+            return picks
         fallbacks.sort(key=lambda x: x[0])
         chosen_fb: list[AutopilotPick] = []
         for _, fb in fallbacks:
             if any(recommend.is_same_song(fb.title, p.title) for p in chosen_fb):
+                continue
+            if ctx.anchor.exclude_chinese and language.chinese_file(fb.path):
                 continue
             chosen_fb.append(fb)
             if len(chosen_fb) >= want:
@@ -482,6 +492,8 @@ class AutopilotEngine:
             sid = str(c.get("id") or "")
             if not sid or sid in skip_ids:
                 continue
+            if ctx.anchor.exclude_chinese and language.chinese_title(c.get("name") or ""):
+                continue
             art = (c.get("artist_text") or "").split(",")[0].strip().lower()
             if art and art in recent_cool:
                 cooled_cands.append(c)
@@ -505,6 +517,8 @@ class AutopilotEngine:
             norm_k = recommend.normalize_song_key(name, artist)
 
             existing_tr = local_lookup.get(norm_k)
+            if ctx.anchor.exclude_chinese and existing_tr and language.chinese_file(Path(existing_tr.path)):
+                continue
             if (
                 allow_existing_local
                 and existing_tr is not None
@@ -604,6 +618,8 @@ class AutopilotEngine:
                     rp = str(path.resolve())
                     new_downloaded_paths.add(rp)
                     if rp in seen_paths:
+                        continue
+                    if ctx.anchor.exclude_chinese and language.chinese_file(path):
                         continue
 
                     # 谁先下完谁立刻过 GPU Tier 1 安检（此时其余候选仍在后台并发下载）

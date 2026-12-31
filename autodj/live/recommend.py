@@ -25,7 +25,7 @@ import urllib.request
 
 import numpy as np
 
-from autodj import cache, io
+from autodj import cache, io, language
 from autodj.analyze.genre import GENRE_ISOLATION_THRESHOLD
 from autodj.live.lx_source import DOWNLOAD_DIR, HEADERS, _BAD_WORDS
 from autodj.pipeline import _GRID_V
@@ -85,6 +85,7 @@ class RecommendAnchor:
     vibe_mode: str = "auto"
     genre_embedding: np.ndarray | None = None
     vocal_tonal: float | None = None
+    exclude_chinese: bool = False
 
 
 def _cosine_distance(a: np.ndarray | None, b: np.ndarray | None) -> float | None:
@@ -404,6 +405,8 @@ def recommend_local(
             rp = tr.path
             if rp in ex_paths or not Path(rp).is_file():
                 continue
+            if anchor.exclude_chinese and language.chinese_file(Path(rp), quick=True):
+                continue
             title = tr.title
             k = tr.norm_key or normalize_song_key(title)
             if not k or k in seen_keys or k in ex_keys:
@@ -508,6 +511,8 @@ def recommend_local(
                 rp = str(p.resolve())
                 if rp in ex_paths:
                     continue
+                if anchor.exclude_chinese and language.chinese_file(Path(rp), quick=True):
+                    continue
                 title = clean_name(p.stem)
                 k = normalize_song_key(title)
                 if not k or k in seen_keys or k in ex_keys:
@@ -567,6 +572,8 @@ def recommend_local(
     out: list[dict] = []
     art_counts: dict[str, int] = {}
     for item in ordered:
+        if anchor.exclude_chinese and language.chinese_file(Path(item['path'])):
+            continue
         ak = item["artist_text"].lower()
         if ak != "本地曲库" and art_counts.get(ak, 0) >= 2:
             continue
@@ -608,6 +615,8 @@ def recommend_online(
         atext = str(song.get("artist_text") or "")
         if not sid or sid in seen_ids:
             return
+        if anchor.exclude_chinese and language.chinese_title(name):
+            return
         full_title = f"{atext} - {name}" if atext else name
         k = normalize_song_key(name, atext)
         if k in seen_keys or k in ex_keys:
@@ -622,6 +631,8 @@ def recommend_online(
         # 若本地曲库已有同一首歌，直接转为本地直连入队，免下载
         hit_local = (local_lookup or {}).get(k)
         if hit_local is not None and hit_local.path not in ex_paths and Path(hit_local.path).is_file():
+            if anchor.exclude_chinese and language.chinese_file(Path(hit_local.path)):
+                return
             if matches_audio(hit_local.bpm, hit_local.clap_emb, exclude_audio):
                 return
             pool.append({
