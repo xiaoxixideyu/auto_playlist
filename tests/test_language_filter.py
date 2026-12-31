@@ -26,6 +26,7 @@ class Files(TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.folder = self.root / '歌曲'
         self.folder.mkdir()
+        self.enterContext(patch.object(language.cache, 'CACHE_DIR', self.root/'cache'))
         self.addCleanup(language._evidence.cache_clear)
 
     def audio(self, name):
@@ -102,6 +103,49 @@ class LanguageTest(Files):
             detect.return_value = ('zh', .95)
             self.assertTrue(language.chinese_track(tr))
 
+    def test_probe_survives_restart_but_new_words_and_replaced_source_take_priority(self):
+        path = self.audio('Guest - Unknown')
+        track = SimpleNamespace(source_path=path, sr=44100, pcm_sha256='c'*64)
+        with patch.object(language, '_detect_vocals', return_value=True) as detect:
+            self.assertTrue(language.chinese_track(track))
+            language._evidence.cache_clear()
+            self.assertTrue(language.chinese_file(path))
+            self.assertTrue(language.chinese_track(track))
+            detect.assert_called_once()
+            language._evidence.cache_clear()
+            words = [{'text': s} for s in ('Check the samples', 'Open the folder', 'Close the window')]
+            with patch.object(language, 'recording', return_value={'starts': words}):
+                self.assertFalse(language.chinese_file(path))
+            path.write_bytes(b'replaced')
+            self.assertFalse(language.chinese_file(path))
+
+    def test_quick_filter_respects_cached_non_chinese_vocals_despite_han_title(self):
+        path = self.audio('Guest - 汉字')
+        track = SimpleNamespace(source_path=path, sr=44100, pcm_sha256='e'*64)
+        with patch.object(language, '_detect_vocals', return_value=False) as detect:
+            self.assertFalse(language.chinese_track(track))
+            language._evidence.cache_clear()
+            self.assertFalse(language.chinese_file(path, quick=True))
+            self.assertFalse(language.chinese_track(track))
+            detect.assert_called_once()
+
+    def test_probe_caches_both_languages_but_never_unknown_or_failed_results(self):
+        path = self.audio('Guest - Test')
+        track = SimpleNamespace(source_path=path, sr=44100, pcm_sha256='d'*64)
+        with patch.object(language, '_detect_vocals', side_effect=[None, True, False]) as detect:
+            self.assertFalse(language.chinese_track(track))
+            language._evidence.cache_clear()
+            with patch.object(language.cache, 'save', side_effect=OSError('read only')):
+                self.assertTrue(language.chinese_track(track))
+            for _ in range(2):
+                language._evidence.cache_clear()
+                self.assertFalse(language.chinese_track(track))
+            self.assertEqual(detect.call_count, 3)
+        language._evidence.cache_clear()
+        next(language.cache.CACHE_DIR.glob('language-*.npz')).write_bytes(b'incomplete')
+        with patch.object(language, '_detect_vocals', return_value=True):
+            self.assertTrue(language.chinese_track(track))
+
     def test_cli_preserves_original_indices_and_reports_chinese_before_planning(self):
         paths = [self.audio(s) for s in ('A - 春天', 'B - One', 'C - Two', 'D - Three')]
         tracks = [SimpleNamespace(source_path=p, name=p.stem) for p in paths[1:]]
@@ -149,6 +193,17 @@ class LiveLanguageTest(Files):
 
     def toggle(self, value):
         return self.api.post('/api/language_filter', json={'exclude_chinese':value})
+
+    def test_search_keeps_unicode_literal_tokens_and_replaces_missing_duplicates(self):
+        first = self.audio('Åke - SKY 100%_')
+        self.audio('Åke - Sky 100Xa')
+        alternate = self.audio('Åke - SKY 100%_ (Explicit)')
+        self.lib.scan_library(self.lib_id)
+        first.unlink()
+        with patch.object(self.lib, 'query_tracks', side_effect=AssertionError('full table')):
+            items = self.lib.search_tracks('100%_ åKE', limit=1)
+        self.assertEqual([row['path'] for row in items], [str(alternate)])
+        self.assertEqual(self.lib.search_tracks('Guest', limit=0), [])
 
     def test_default_persistence_validation_and_save_failure(self):
         self.assertFalse(self.api.get('/api/state').json()['exclude_chinese'])

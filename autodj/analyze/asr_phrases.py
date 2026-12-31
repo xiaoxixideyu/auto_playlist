@@ -326,12 +326,15 @@ def transcribe_vocal_stem(vocals: np.ndarray, sr: int, *,
     return out
 
 
-def _raw_key(pcm_sha: str, model_size: str, language: str | None):
+@lru_cache(maxsize=1)
+def _raw_version():
     from autodj.pipeline import _algo_version
+    return _algo_version(ASR_RAW_VERSION, transcribe_vocal_stem)
 
-    version = _algo_version(ASR_RAW_VERSION, transcribe_vocal_stem)
+
+def _raw_key(pcm_sha: str, model_size: str, language: str | None):
     salt = f"raw:s{STEM_VERSION}:{model_size}:{language or 'auto'}:{pcm_sha[:16]}"
-    return version, salt
+    return _raw_version(), salt
 
 
 def cached_transcript(track) -> list[dict]:

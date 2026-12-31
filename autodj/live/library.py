@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from itertools import islice
 import json
@@ -835,6 +836,13 @@ class LibraryManager:
 
     # ── 供推荐引擎与智能开播使用的毫秒级查询接口 ─────────────────────────────────
 
+    def _online_ids(self, library_id: str | None, only_recommend_enabled: bool) -> list[str]:
+        with self._lock:
+            return [e.id for e in self._libraries
+                    if (library_id is None or e.id == library_id)
+                    and (not only_recommend_enabled or e.use_for_recommend)
+                    and Path(e.path).expanduser().is_dir()]
+
     def query_tracks(
         self,
         *,
@@ -844,15 +852,9 @@ class LibraryManager:
     ) -> list[IndexedTrack]:
         """从 SQLite 一次性取出指定范围的曲库记录（2000 首以内 <5ms）。"""
         with self._lock:
-            target_libs = [
-                e for e in self._libraries
-                if (library_id is None or e.id == library_id)
-                and (not only_recommend_enabled or e.use_for_recommend)
-                and Path(e.path).expanduser().is_dir()
-            ]
-            if not target_libs:
+            lib_ids = self._online_ids(library_id, only_recommend_enabled)
+            if not lib_ids:
                 return []
-            lib_ids = [e.id for e in target_libs]
             placeholders = ",".join("?" for _ in lib_ids)
             with self._connect() as conn:
                 rows = conn.execute(
@@ -907,46 +909,64 @@ class LibraryManager:
     def search_tracks(self, query: str, *, limit: int = 8, exclude_chinese: bool = False) -> list[dict[str, Any]]:
         """毫秒级搜索本地已挂载曲库（支持多关键词与歌名/歌手模糊匹配，优先返回秒接曲目）。"""
         q = (query or "").strip().lower()
-        if not q:
+        if not q or limit <= 0:
             return []
-        tokens = [tok for tok in q.split() if tok]
-        if not tokens:
+        tokens = q.split()
+        ids = self._online_ids(None, False)
+        if not ids:
             return []
-        tracks = self.query_tracks(only_recommend_enabled=False, min_tier=0)
-        scored: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
-        seen_keys: set[str] = set()
-        for tr in tracks:
-            if not Path(tr.path).is_file():
+
+        def matches(title, artist, song):
+            # 保留 Python 对非 ASCII 字母的大小写处理，% 和 _ 都是普通字符。
+            hay = f"{title} {artist} {song}".lower()
+            return all(tok in hay for tok in tokens)
+
+        # 搜索无需读取每首歌的 512 维向量。先按文字筛选，释放 SQLite 后才访问音频文件。
+        placeholders = ",".join("?" for _ in ids)
+        with closing(self._connect()) as conn:
+            conn.create_function("matches_title", 3, matches)
+            rows = conn.execute(
+                f"""SELECT path, title, artist, song, norm_key, bpm, duration_sec, tier
+                    FROM library_tracks WHERE library_id IN ({placeholders}) AND tier >= 0
+                    AND matches_title(title, artist, song)""", ids,
+            ).fetchall()
+
+        def usable(row):
+            path = Path(row["path"])
+            return path.is_file() and not (exclude_chinese and language.chinese_file(path))
+
+        # 同名音源仍按查库顺序保留首个可用版本。其余文件只在即将返回时查盘。
+        unique = {}
+        for row in rows:
+            key = row["norm_key"] or row["path"]
+            if key not in unique or not usable(unique[key]):
+                unique[key] = row
+
+        def rank(row):
+            title = row["title"].lower()
+            return (q not in row["song"].lower() and q not in title, -row["tier"], title)
+
+        hits = []
+        for row in sorted(unique.values(), key=rank):
+            if not usable(row):
                 continue
-            hay = f"{tr.title} {tr.artist} {tr.song}".lower()
-            if not all(tok in hay for tok in tokens):
-                continue
-            if exclude_chinese and language.chinese_file(Path(tr.path), quick=True):
-                continue
-            k = tr.norm_key or tr.path
-            if k in seen_keys:
-                continue
-            seen_keys.add(k)
-            exact_song = 0 if (q in (tr.song or "").lower() or q in tr.title.lower()) else 1
-            rank = (exact_song, -tr.tier, tr.title.lower())
-            bpm_bit = f" · {tr.bpm:.1f} BPM" if tr.bpm else ""
-            ready = "instant" if tr.tier >= 2 else ("indexed" if tr.tier >= 1 else "unindexed")
-            reason = f"{'本地秒接' if tr.tier >= 2 else '本地曲库'}{bpm_bit}"
-            scored.append((rank, {
+            tier, bpm = row["tier"], row["bpm"]
+            bpm_bit = f" · {bpm:.1f} BPM" if bpm else ""
+            hits.append({
                 "kind": "local",
-                "path": tr.path,
-                "title": tr.title,
-                "name": tr.song or tr.title,
-                "artist_text": tr.artist or "本地曲库",
-                "bpm": round(tr.bpm, 1) if tr.bpm else None,
-                "duration_sec": tr.duration_sec,
-                "ready_level": ready,
-                "reason": reason,
-                "norm_key": tr.norm_key,
-            }))
-        scored.sort(key=lambda x: x[0])
-        hits = (it for _, it in scored if not exclude_chinese or not language.chinese_file(Path(it['path'])))
-        return list(islice(hits, max(0, limit)))
+                "path": row["path"],
+                "title": row["title"],
+                "name": row["song"] or row["title"],
+                "artist_text": row["artist"] or "本地曲库",
+                "bpm": round(bpm, 1) if bpm else None,
+                "duration_sec": row["duration_sec"],
+                "ready_level": "instant" if tier >= 2 else ("indexed" if tier >= 1 else "unindexed"),
+                "reason": f"{'本地秒接' if tier >= 2 else '本地曲库'}{bpm_bit}",
+                "norm_key": row["norm_key"],
+            })
+            if len(hits) == limit:
+                break
+        return hits
 
     def list_library_paths(self, lib_id: str) -> list[Path]:
         """返回某曲库下当前磁盘上存在的所有音频路径。"""

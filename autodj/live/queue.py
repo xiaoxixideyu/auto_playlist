@@ -18,7 +18,7 @@ import uuid
 import numpy as np
 
 from autodj.analyze.genre import GENRE_ISOLATION_THRESHOLD, genre_distance, populate_genre_features
-from autodj.clip import Clip, _clip_from_start, _populate_clip_features, choose_clip
+from autodj.clip import Clip, _clip_from_start, _populate_clip_acoustics, choose_clip
 from autodj.energy import score_batch_energies
 from autodj.live import recommend
 from autodj.live.levels import live_track_gain, live_vocal_balance
@@ -234,13 +234,19 @@ class LiveQueue:
         clip: Clip | None = None,
         gain: float | None = None,
         balance: tuple[float, float] | None = None,
+        defer_first_genre: bool = False,
     ) -> QueueItem | None:
         """后台分析完成后将曲目注入队列，自动选段、算绝对增益并触发滚动重排。
 
         调用方可在锁外提前算好 `clip / gain / balance` 并预热特征缓存，使锁内入队降至 <1ms。
         自动续歌分析期间队列可能已变动，复查发现同曲时返回 None，保留现有队列。
         """
-        populate_genre_features([track])
+        # 空台手动开场没有其他曲目要比较，主控在开播后、分析下一首之前回填曲风。
+        if defer_first_genre:
+            if not is_first or item.auto_added or self._active_ready_pool():
+                raise ValueError('只有手动开场曲可以延后识别曲风')
+        else:
+            populate_genre_features([track])
         if item.auto_added and recommend.matches_audio(
             track.grid.bpm,
             getattr(track, "genre_embedding", None),
@@ -369,7 +375,7 @@ class LiveQueue:
         energies = score_batch_energies(p_tracks, p_clips)
         for p, e in zip(pool, energies):
             p.clip.energy = float(e)
-        _populate_clip_features(p_tracks, p_clips)
+        _populate_clip_acoustics(p_tracks, p_clips)
 
     def reorder_upcoming(self) -> None:
         """锚定当前已锁定的尾曲（cued 或 playing），对 upcoming 做曲风+速度+能量贪心+2-opt 滚动优化。

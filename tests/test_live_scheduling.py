@@ -13,11 +13,34 @@ import numpy as np
 from autodj.analyze import asr_phrases
 from autodj.clip import Clip
 from autodj.live import controller, prefetch
+from autodj.live.audio_bridge import SoftClockBridge
 from autodj.live.library import LibraryManager
 from autodj.live.queue import TrackStatus
 from autodj.live.renderer import HandoffChunk, render_first_deck
 from autodj.phrases import _ASR_AUTO, asr_phrase_scope
 from autodj.types import Transition
+
+
+class PlaybackClockTest(TestCase):
+    def test_polling_advances_without_a_seek_and_preserves_fractional_frames(self):
+        with patch('autodj.live.audio_bridge.time.monotonic_ns', return_value=0) as now:
+            clock = SoftClockBridge(100)
+            clock.splice(0, np.zeros((200, 2)))
+            clock.play()
+            for tick in range(101):
+                now.return_value = tick * 1_000_000
+                self.assertEqual(clock.telemetry['sample'], tick // 10)
+            clock.pause()
+            now.return_value += 3_000_000_000
+            self.assertEqual(clock.telemetry['sample'], 10)
+            clock.seek(190)
+            clock.play()
+            now.return_value += 50_000_000
+            clock.splice(199, np.zeros((51, 2)))
+            self.assertEqual(clock.telemetry['sample'], 195)
+            now.return_value += 600_000_000
+            self.assertEqual(clock.telemetry['sample'], 250)
+            self.assertFalse(clock.telemetry['playing'])
 
 
 class PrefetchTest(TestCase):
@@ -263,3 +286,45 @@ class ScheduleTest(TestCase):
         self.assertEqual([it.path for it in ctrl._analyze_queue],
                          [p.resolve() for p in paths[2:] + paths[:2]])
         self.assertIs(ctrl.queue.cued, self.b)
+
+    def test_opening_audio_starts_before_genre_but_recommendations_wait_for_seed(self):
+        ctrl = self.ctrl
+        ctrl.queue.playing = ctrl.queue.cued = ctrl.deck_a = None
+        ctrl.audio.stop()
+        track = self.a.track
+        track.grid = SimpleNamespace(bpm=90.)
+        track.genre_embedding = track.curves = track.timbre = None
+        start, finish = Event(), Event()
+
+        def classify(tracks):
+            start.set()
+            finish.wait(5)
+            tracks[0].genre_embedding = np.array([1., 0.], dtype='f')
+            tracks[0].genre_label = 'Test'
+
+        with (patch.object(controller, 'analyze_track', return_value=track),
+              patch.object(controller, '_clip_from_start', return_value=self.a.clip),
+              patch.object(controller, 'live_track_gain', return_value=1.),
+              patch.object(controller, 'populate_genre_features', side_effect=classify),
+              patch.object(ctrl.library, 'record_analyzed_track'),
+              patch.object(prefetch.AudioPrefetch, 'read', return_value=track.audio),
+              ThreadPoolExecutor(2) as pool):
+            ctrl.enqueue_paths([self.a.path])
+            worker = pool.submit(ctrl._analyze_loop)
+            try:
+                self.assertTrue(start.wait(2))
+                self.assertTrue(ctrl.audio.telemetry['playing'])
+                self.assertEqual(ctrl.state_snapshot()['analyzing_count'], 0)
+                result = pool.submit(ctrl._recommend_context)
+                with self.assertRaises(TimeoutError):
+                    result.result(.05)
+                self.assertTrue(ctrl._lock.acquire(timeout=.5))
+                ctrl._lock.release()
+                finish.set()
+                ctx = result.result(2)
+                self.assertEqual(ctx.anchor.genre, 'Test')
+                np.testing.assert_array_equal(ctx.session_seed_emb, [1., 0.])
+            finally:
+                finish.set()
+                ctrl.close()
+                worker.result(2)

@@ -426,10 +426,15 @@ def _populate_clip_features(analyses: list[TrackAnalysis],
     `plan_clips` 迭代中因片段微调反复读盘或引起排序震荡。
     """
     from autodj.analyze.genre import populate_genre_features
-    from autodj.clip_cache import clip_timbre
-    from autodj.style import MIN_SCALE, sample_windows
 
     populate_genre_features(analyses)
+    _populate_clip_acoustics(analyses, clips)
+
+
+def _populate_clip_acoustics(analyses: list[TrackAnalysis], clips: list[Clip]) -> None:
+    """只写片段属性，可和整曲的曲风推理独立执行。"""
+    from autodj.clip_cache import clip_timbre
+    from autodj.style import MIN_SCALE, sample_windows
 
     need_style = any(
         (

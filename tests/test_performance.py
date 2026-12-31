@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ import numpy as np
 import pyloudnorm
 import soundfile as sf
 
-from autodj import cache, clip_cache, io, mastering
+from autodj import cache, clip_cache, io, mastering, pipeline
 from autodj.analyze import asr_phrases, stems
 from autodj.clip import Clip
 from autodj.handoff import entry_gain
@@ -79,6 +80,41 @@ class TestClipMeasurements(TestCase):
             with patch.object(sf, 'read', wraps=sf.read) as read:
                 np.testing.assert_array_equal(stems.slice_vocals(*args), full['vocals'])
                 self.assertEqual([c.args[0].name for c in read.call_args_list], ['vocals.flac'])
+
+    def test_cold_analysis_overlaps_only_cpu_work_and_preserves_curves(self):
+        t = self.track
+        caller = get_ident()
+        measuring, separating = Event(), Event()
+        features = pipeline.extract_transition_features
+
+        def separate(path, audio, sr):
+            self.assertEqual(get_ident(), caller)
+            self.assertIs(audio, t.audio)
+            separating.set()
+            self.assertTrue(measuring.wait(3))
+            return None
+
+        def spectrum(*args):
+            self.assertNotEqual(get_ident(), caller)
+            measuring.set()
+            self.assertTrue(separating.wait(3))
+            return features(*args)
+
+        args = (t.source_path, t.audio, t.sr, t.grid, pyloudnorm.Meter(t.sr))
+        with (patch.object(pipeline, 'has_stems', return_value=False),
+              patch.object(pipeline, 'worker_limit', return_value=1) as workers,
+              patch.object(pipeline, 'separate', return_value=None),
+              patch.object(cache, 'save') as save):
+            serial = pipeline._rest(*args)
+            workers.return_value = 2
+            with (patch.object(pipeline, 'separate', side_effect=separate),
+                  patch.object(pipeline, 'extract_transition_features', side_effect=spectrum)):
+                parallel = pipeline._rest(*args)
+            self.assertEqual(save.call_count, 2)
+        self.assertEqual(serial[0], parallel[0])
+        np.testing.assert_array_equal(serial[1], parallel[1])
+        for k, field in vars(serial[2]).items():
+            np.testing.assert_array_equal(field, getattr(parallel[2], k))
 
     def test_asr_and_boundary_refinement_share_one_decode(self):
         with (patch.object(asr_phrases, '_MEM_CACHE', {}),

@@ -25,7 +25,8 @@ import pyloudnorm
 from autodj import io, language
 from autodj.analyze.asr_phrases import extract_track_asr_phrases, has_cached_asr_phrases
 from autodj.analyze.genre import populate_genre_features
-from autodj.clip import _clip_from_start, _populate_clip_features, choose_clip
+from autodj.analyze.stems import has_stems
+from autodj.clip import _clip_from_start, _populate_clip_acoustics, choose_clip
 from autodj.energy import acoustic_energy_vector
 from autodj.live import lx_source, recommend
 from autodj.live.audio_bridge import RustAudioBridge, SoftClockBridge
@@ -49,6 +50,7 @@ from autodj.live.renderer import (
     render_handoff_segment,
     render_short_handoff,
 )
+from autodj.parallel import together, worker_limit
 from autodj.phrases import asr_phrase_scope, recording
 from autodj.pipeline import analyze_track
 from autodj.performance import Performance, measure
@@ -343,6 +345,7 @@ class LiveDJController:
                 with self.performance.collect(), asr_phrase_scope(True):
                     # 全部重度计算（节拍、分轨、CLAP、LUFS、波形、能量 FFT、音色/9 维律动、首曲渲染）
                     # 一律在 self._lock 之外完成，把锁内临界区从 ~720ms 压到 <2ms，彻底消除 UI 卡顿
+                    cold = not has_stems(item.path)
                     track = analyze_track(item.path, self.sr, meter,
                                           audio=reader.read(item.path, following))
                     if self._stop_flag.is_set():
@@ -354,18 +357,31 @@ class LiveDJController:
                                 self._log(f"已跳过中文歌「{item.title}」")
                                 del track
                                 continue
-                    populate_genre_features([track])
                     with self._lock:
                         will_be_first = self.deck_a is None and self.queue.playing is None
+                        defer_genre = (will_be_first and not item.auto_added and not self.queue.cued
+                                       and not self.queue.upcoming and not self.queue.parked)
                     clip = (
                         _clip_from_start(track, self.queue.clip_target_sec)
                         if will_be_first else choose_clip(track, self.queue.clip_target_sec)
                     )
-                    gain = live_track_gain(track, clip)
-                    balance = live_vocal_balance(track, clip)
-                    waveform = _waveform_peaks(track, clip)
-                    acoustic_energy_vector(track, clip)
-                    _populate_clip_features([track], [clip])
+
+                    def prepare_clip():
+                        with measure('prepare_clip'):
+                            gain = live_track_gain(track, clip)
+                            balance = live_vocal_balance(track, clip)
+                            waveform = _waveform_peaks(track, clip)
+                            acoustic_energy_vector(track, clip)
+                            _populate_clip_acoustics([track], [clip])
+                            return gain, balance, waveform
+
+                    if defer_genre:
+                        gain, balance, waveform = prepare_clip()
+                    else:
+                        _, (gain, balance, waveform) = together(
+                            lambda: populate_genre_features([track]), prepare_clip,
+                            enabled=cold and not self._rendering_handoff and worker_limit() > 1,
+                        )
                     pre_first_deck = (
                         render_first_deck(track, item.path, clip, gain, balance)
                         if will_be_first else None
@@ -388,6 +404,7 @@ class LiveDJController:
                         registered = self.queue.register_analyzed(
                             item, track, is_first=was_empty,
                             clip=clip, gain=gain, balance=balance,
+                            defer_first_genre=defer_genre and was_empty,
                         )
                         # 记录用户手动点播/开场曲的 CLAP 语义作为本场种子锚点（保留最近 3 首手动曲），防止自动续歌步步漂移
                         if not item.auto_added and item.status != TrackStatus.PARKED:
@@ -444,6 +461,16 @@ class LiveDJController:
                         self._first_frame_since = item.enqueued_at
                         self.audio.splice(0, need_first_splice.audio)
                         self.audio.play()
+                        if defer_genre and not self._stop_flag.is_set():
+                            # 曲风不参与首曲选段、配平或渲染。分析线程在这里等齐种子，
+                            # 自动续歌和下一首的曲风检查仍使用完整数据。
+                            try:
+                                populate_genre_features([track])
+                            except Exception as exc:
+                                self._log(f"开场曲曲风识别失败：{exc}", level="warn")
+                            with self._lock:
+                                if self.queue.playing is item and track.genre_embedding is not None:
+                                    self._session_seed_embs = [np.asarray(track.genre_embedding, dtype=np.float32)]
                     self._asr_wake.set()
                     # 锁外回写曲库 SQLite，把已完整分轨分析的曲目升级为 Tier 2「⚡ 秒接」
                     try:
@@ -455,9 +482,10 @@ class LiveDJController:
                 item.error = str(exc)
                 self._log(f"分析失败 {item.title}: {exc}", level="error")
             finally:
-                with self._lock:
+                with self._analyze_cond:
                     self._analyzing_item = None
                     self._analyzing_active = False
+                    self._analyze_cond.notify_all()
 
     def _prewarm_one(self) -> bool:
         """优先补齐本次交接两端。批量导入时也为在播曲和队首留出一个 CPU 转写任务。"""
@@ -1331,6 +1359,13 @@ class LiveDJController:
             anchor_override=self.queue.playing or self.queue.cued, history_cooldown=None,
         )
 
+    def _recommend_context(self) -> AutopilotContext:
+        # 等待时释放主锁，音量、暂停和状态推送不受开场曲分析影响。
+        with self._analyze_cond:
+            self._analyze_cond.wait_for(lambda: self._closed or self.queue.playing is None
+                                        or self._analyzing_item is not self.queue.playing)
+            return self._build_recommend_context_locked()
+
     def play_smart_from_library(
         self,
         lib_id: str,
@@ -1339,8 +1374,7 @@ class LiveDJController:
         genre: str | None = None,
     ) -> dict[str, Any]:
         """从指定曲库智能精选一批最搭的曲目入队，避免大目录把分析队列塞爆。"""
-        with self._lock:
-            ctx = self._build_recommend_context_locked()
+        ctx = self._recommend_context()
         lib = self.library.get_library(lib_id)
         if lib is None:
             raise KeyError(f"曲库不存在: {lib_id}")
@@ -1396,8 +1430,7 @@ class LiveDJController:
         library_id: str | None = None,
     ) -> dict[str, Any]:
         """基于当前播发曲目、BPM、CLAP 曲风与情绪模式生成推荐列表（锁外请求网络）。"""
-        with self._lock:
-            ctx = self._build_recommend_context_locked()
+        ctx = self._recommend_context()
 
         anchor = ctx.anchor
         items = recommend.recommend_tracks(

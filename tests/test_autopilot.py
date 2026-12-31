@@ -287,6 +287,20 @@ class TestAutopilotEngine(unittest.TestCase):
         self.assertTrue(audition_track(base, follow, already_queued=True)[0])
         self.assertTrue(audition_track(replace(tracks[2], clap_emb=None), follow)[0])
 
+    def test_chain_keeps_first_tie_and_skips_candidates_that_cannot_win(self):
+        pool = []
+        for score, artist, song in [(-.08, 'Al', 'Start'), (-.05, 'Al', 'Return'),
+                                    (.03, 'Bo', 'First'), (.03, 'Cy', 'Tied'), (.5, 'Di', 'Last')]:
+            title = f'{artist} - {song}'
+            track = IndexedTrack(path=title, library_id='lib', title=title, artist=artist, song=song,
+                                 norm_key=title, song_key=song, duration_sec=160, bpm=90.,
+                                 genre_label=None, energy=.6, clap_emb=None, tier=1)
+            pool.append((score, track, AutopilotPick(Path(title), title, 'local', '')))
+        with patch.object(recommend, 'is_same_song', wraps=recommend.is_same_song) as compare:
+            picks = _select_chain_best(pool, 2)
+        self.assertEqual([pick.title for pick in picks], ['Al - Start', 'Bo - First'])
+        self.assertEqual([call.args[0] for call in compare.call_args_list], ['Al - Return', 'Bo - First'])
+
     def test_online_audition_skips_genre_and_bpm_mismatches_and_picks_clean_match(self):
         """在线续歌必须先下载并做 Tier 1 声学安检：跳过曲风/BPM 不搭的候选，选中合格曲目。"""
         with tempfile.TemporaryDirectory() as td:

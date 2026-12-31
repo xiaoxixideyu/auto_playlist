@@ -7,6 +7,7 @@ from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
+import random
 import sys
 import tempfile
 import time
@@ -110,6 +111,54 @@ def live(root, limit):
                 transitions=digest(transitions)), elapsed
 
 
+def first_run(source, directory):
+    """空分析缓存、真实模型、无声卡。单独计首次 play 和全部后台特征完成。"""
+    path = source.resolve(strict=True)
+    library = LibraryManager(config_dir=directory/'config', downloads_dir=directory/'downloads',
+                             discover_dev_dirs=False)
+    with (patch.object(cache, 'CACHE_DIR', directory/'cache'),
+          patch.object(stems, 'STEM_DIR', directory/'stems'),
+          patch.object(LiveDJController, '_scheduler_loop', return_value=None),
+          closing(LiveDJController(library_manager=library, use_rust_engine=False,
+                                   start_library_indexer=False)) as ctrl):
+        # Demucs 的随机平移只在独立基准进程固定，生产推理保持原样。
+        random.seed(438)
+        np.random.seed(438)
+        play = ctrl.audio.play
+        started = time.monotonic()
+
+        def observe_play():
+            ok = play()
+            ctrl.performance.record('first_play', time.monotonic() - started)
+            return ok
+
+        with patch.object(ctrl.audio, 'play', observe_play):
+            if not ctrl.enqueue_paths([path]):
+                raise ValueError('未加入有效的本地音频')
+            with ctrl._analyze_cond:
+                while ctrl._analyze_queue or ctrl._analyzing_active:
+                    if time.monotonic() - started > 600:
+                        raise TimeoutError('首曲分析超时')
+                    ctrl._analyze_cond.wait(.01)
+        elapsed = time.monotonic() - started
+        deck = ctrl.deck_a
+        if deck is None or ctrl.performance.snapshot()['seconds'].get('first_play', {}).get('count') != 1:
+            raise RuntimeError(f'未正常开播 {ctrl.events[-1:]}')
+        track = deck.track
+
+        def fingerprint(x):
+            return hashlib.sha256(np.ascontiguousarray(x)).hexdigest() if x is not None else None
+
+        identity = dict(frames=len(deck.audio), pcm=fingerprint(deck.audio), source=track.pcm_sha256,
+                        clip=digest(asdict(deck.clip)), gain=deck.gain, balance=list(deck.balance),
+                        grid=track.grid.source, beats=fingerprint(track.grid.beats), bars=fingerprint(track.grid.bars),
+                        curves={k: fingerprint(v) for k, v in vars(track.curves).items() if isinstance(v, np.ndarray)},
+                        loudness=track.loudness, timbre=fingerprint(track.timbre), clip_timbre=fingerprint(track.clip_timbre),
+                        genre=track.genre_label, embedding=fingerprint(track.genre_embedding),
+                        vocal_tonal=track.vocal_tonal, waveform=digest(ctrl._waveforms[ctrl.queue.playing.id]))
+        return identity, elapsed, ctrl.performance
+
+
 def queue_run(root, limit, directory):
     """用独立曲库和软件时钟实测入队。暂停自动调度，在同一位置执行一次手动交接。"""
     rows = json.loads((root / 'library.json').read_bytes())['series'][:limit]
@@ -169,6 +218,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--offline', type=Path, help='本地音频目录')
+    source.add_argument('--first', type=Path, help='清空临时缓存后测单个本地文件首次开播，原缓存不受影响')
     source.add_argument('--live', type=Path, help='包含 library.json、local、cache 和 stems 的目录')
     source.add_argument('--queue', type=Path, help='同 --live 的本地目录，测批量入队和 15 秒处手动切歌')
     parser.add_argument('--limit', type=int, default=11, help='实时对照的前 N 首')
@@ -184,6 +234,9 @@ def main():
     with monitor.collect(), tempfile.TemporaryDirectory() as tmp:
         if args.offline:
             identity, elapsed = offline(args.offline, args.minutes, Path(tmp))
+        elif args.first:
+            identity, elapsed, monitor = first_run(args.first, Path(tmp))
+            print(f"首次开播 {monitor.snapshot()['seconds']['first_play']['last']:.2f} 秒，以下为全部特征就绪耗时")
         elif args.queue:
             identity, elapsed, monitor = queue_run(args.queue.resolve(), args.limit, Path(tmp))
         else:

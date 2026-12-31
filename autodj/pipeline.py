@@ -15,6 +15,7 @@ import numpy as np
 import pyloudnorm
 
 from autodj.performance import measure
+from autodj.parallel import together, worker_limit
 from autodj import cache, io
 from autodj.analyze import BeatGrid, analyze_beats_file, extract_transition_features
 from autodj.analyze.curves import (
@@ -23,7 +24,7 @@ from autodj.analyze.curves import (
     curves_from_arrays,
     curves_to_arrays,
 )
-from autodj.analyze.stems import separate
+from autodj.analyze.stems import has_stems, separate
 from autodj.analyze.harmony import bar_chroma
 from autodj.analyze.rhythm import rhythm_levels
 from autodj.types import TrackAnalysis
@@ -83,12 +84,19 @@ def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
         timbre = arrays.pop("timbre")
         return scalars["loudness"], timbre, curves_from_arrays(arrays)
 
-    loudness = float(meter.integrated_loudness(audio))
-    # 整曲音色。取全曲而不是「intro / outro 区域」:早期版本用能量阈值猜段落
-    # 边界,实测把每首歌的 outro 都判在结束前 2~4 秒(那是淡出的尾巴),
-    # intro 一半判在 0 秒 —— 拿那种窗口算出的距离是噪声。
-    timbre = extract_transition_features(audio, sr, 0.0, len(audio) / sr)
-    curves = compute_curves(audio, sr, grid.bars, separate(path, audio, sr))
+    # 两边只读同一份 PCM。模型仍由原线程串行调用，逐小节曲线等分轨就绪再算。
+    def measure_mix():
+        with measure('mix_features'):
+            loudness = float(meter.integrated_loudness(audio))
+            timbre = extract_transition_features(audio, sr, 0.0, len(audio) / sr)
+        return loudness, timbre
+
+    if not has_stems(path) and worker_limit() > 1:
+        parts, (loudness, timbre) = together(lambda: separate(path, audio, sr), measure_mix, enabled=True)
+    else:
+        loudness, timbre = measure_mix()
+        parts = separate(path, audio, sr)
+    curves = compute_curves(audio, sr, grid.bars, parts)
 
     cache.save(path, "track", _TRACK_V,
                {**curves_to_arrays(curves), "timbre": timbre},

@@ -186,9 +186,9 @@ class _SongKeys:
     annotated: bool
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16384)
 def _song_keys(title: str) -> _SongKeys:
-    # 一首候选会与本场所有标题比较，避免在队列锁内按曲对重复解析。
+    # 容纳万首曲库的一轮顺序扫描，避免下一轮又把每个歌名解析一遍。
     base, artists = _song_version(title)
     primary, song = parse_artist_title(title)
     # 例如 Power (What Yall Wanna Do) 的另一音源只保留了括号里的歌名。

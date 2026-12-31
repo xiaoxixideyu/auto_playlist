@@ -69,26 +69,30 @@ class RustAudioBridge:
     def running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def start(self) -> bool:
+    def start(self, *, headless: bool = False) -> bool:
         with self._lock:
             if self.running:
                 return True
             if not self.binary.exists():
                 return False
+            args = [str(self.binary), "--sr", str(self.sr)]
+            if headless:
+                args.append("--headless")
             self._proc = subprocess.Popen(
-                [str(self.binary), "--sr", str(self.sr)],
+                args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
-            self.telemetry["backend"] = "rust-cpal"
-            self._reader = threading.Thread(target=self._read_loop, daemon=True,
+            backend = "rust-headless" if headless else "rust-cpal"
+            self.telemetry["backend"] = backend
+            self._reader = threading.Thread(target=self._read_loop, args=(backend,), daemon=True,
                                             name="autodj-engine-telemetry")
             self._reader.start()
             return True
 
-    def _read_loop(self) -> None:
+    def _read_loop(self, backend: str = "rust-cpal") -> None:
         proc = self._proc
         if proc is None or proc.stdout is None:
             return
@@ -97,7 +101,7 @@ class RustAudioBridge:
                 break
             try:
                 data = json.loads(raw_line.decode("utf-8", errors="ignore"))
-                data["backend"] = "rust-cpal"
+                data["backend"] = backend
                 self.telemetry = data
                 if self._on_telemetry is not None:
                     self._on_telemetry(data)
@@ -172,15 +176,11 @@ class SoftClockBridge:
 
     def __init__(self, sr: int = 44100):
         self.sr = int(sr)
+        self._lock = threading.Lock()
         self._playing = False
         self._sample = 0
         self._total = 0
-        self._last_ts = time.monotonic()
-        self.telemetry: dict = {
-            "playing": False, "sample": 0, "total_samples": 0,
-            "vu_l": -60.0, "vu_r": -60.0, "gr_db": 0.0, "tp_db": -60.0,
-            "backend": "software-clock",
-        }
+        self._started_ns = 0
 
     @property
     def running(self) -> bool:
@@ -189,35 +189,62 @@ class SoftClockBridge:
     def start(self) -> bool:
         return True
 
-    def _tick(self) -> None:
-        now = time.monotonic()
+    def _position(self) -> int:
+        # 以最近一次播放或定位为原点。频繁读取不会逐次丢掉不足一帧的时间。
         if self._playing:
-            self._sample = min(self._total, self._sample + int((now - self._last_ts) * self.sr))
-            if self._sample >= self._total and self._total > 0:
-                self._playing = False
-        self._last_ts = now
-        self.telemetry.update(playing=self._playing, sample=self._sample, total_samples=self._total)
+            elapsed = time.monotonic_ns() - self._started_ns
+            frame = self._sample + elapsed * self.sr // 1_000_000_000
+            if frame < self._total:
+                return frame
+            self._playing = False
+            self._sample = self._total
+        return self._sample
+
+    @property
+    def telemetry(self) -> dict:
+        with self._lock:
+            sample = self._position()
+            return {
+                "playing": self._playing, "sample": sample, "total_samples": self._total,
+                "vu_l": -60.0, "vu_r": -60.0, "gr_db": 0.0, "tp_db": -60.0,
+                "backend": "software-clock",
+            }
 
     def splice(self, at_sample: int, pcm: np.ndarray) -> bool:
-        self._tick()
-        self._total = max(0, int(at_sample)) + len(pcm)
-        self.telemetry["total_samples"] = self._total
+        with self._lock:
+            self._position()
+            self._total = max(0, int(at_sample)) + len(pcm)
+            self._sample = min(self._sample, self._total)
         return True
 
     def play(self) -> bool:
-        self._tick(); self._playing = True; self.telemetry["playing"] = True; return True
+        with self._lock:
+            if not self._playing and self._sample < self._total:
+                self._started_ns = time.monotonic_ns()
+                self._playing = True
+        return True
 
     def pause(self) -> bool:
-        self._tick(); self._playing = False; self.telemetry["playing"] = False; return True
+        with self._lock:
+            self._sample = self._position()
+            self._playing = False
+        return True
 
     def stop(self) -> bool:
-        self._playing = False; self._sample = 0; self._total = 0; self._tick(); return True
+        with self._lock:
+            self._playing = False
+            self._sample = self._total = 0
+        return True
 
     def seek(self, sample: int) -> bool:
-        self._tick(); self._sample = int(np.clip(sample, 0, self._total)); self._tick(); return True
+        with self._lock:
+            self._position()
+            self._sample = max(0, min(int(sample), self._total))
+            self._started_ns = time.monotonic_ns()
+        return True
 
     def set_volume(self, gain: float) -> bool:
         return True
 
     def close(self) -> None:
-        self._playing = False
+        self.pause()

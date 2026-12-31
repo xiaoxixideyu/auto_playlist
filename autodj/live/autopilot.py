@@ -233,14 +233,20 @@ def _select_chain_best(
         best_idx = None
         best_val = float("inf")
         for idx, (base_score, tr, _) in enumerate(remaining):
+            # 剩余候选按基础代价升序排列，速度、曲风和同歌手惩罚都非负。
+            # 相同代价保留原先的首选，因此后续候选已经不可能胜出。
+            if base_score >= best_val:
+                break
+            step_bpm = float(tempo_distance(prev_tr.bpm, tr.bpm)) if (prev_tr.bpm and tr.bpm) else 0.0
+            art_low = (tr.artist or "").strip().lower()
+            same_art = 0.25 if (art_low and art_low in chosen_artists) else 0.0
+            if base_score + step_bpm * 0.45 + same_art >= best_val:
+                continue
             if any(recommend.is_same_song(tr.title, t.title) for t, _ in chosen):
                 continue
             if recommend.matches_audio(tr.bpm, tr.clap_emb, profiles):
                 continue
-            step_bpm = float(tempo_distance(prev_tr.bpm, tr.bpm)) if (prev_tr.bpm and tr.bpm) else 0.0
             step_clap = recommend._cosine_distance(prev_tr.clap_emb, tr.clap_emb) or 0.0
-            art_low = (tr.artist or "").strip().lower()
-            same_art = 0.25 if (art_low and art_low in chosen_artists) else 0.0
             val = base_score + step_bpm * 0.45 + step_clap * 0.30 + same_art
             if val < best_val:
                 best_val = val
