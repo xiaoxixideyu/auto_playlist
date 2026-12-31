@@ -16,6 +16,7 @@ import time
 import numpy as np
 
 from autodj.parallel import together, worker_limit
+from autodj.render_cache import StretchTiming
 from autodj.performance import measure
 from autodj import blend, dynamics, tempo
 from autodj.analyze.rhythm import beat_shift
@@ -310,10 +311,13 @@ def render_handoff_segment(
         a_mix = blend.sweep_filter(a_mix, sr, "highpass", 60.0, 1200.0)
 
     def outgoing():
+        timing = StretchTiming()
         stretch_start = time.monotonic()
         seg, stretched = _outgoing(ramp, a_mix * carry_gain, sr, ratio,
-                                   n_fade + round(echo_tail_sec * sr), frozen=frozen, shift_sec=shift_sec)
-        return seg, stretched, time.monotonic() - stretch_start
+                                   n_fade + round(echo_tail_sec * sr), frozen=frozen, shift_sec=shift_sec,
+                                   timing=timing)
+        # 读缓存的耗时不能当作下一条独立人声也能即时变速的依据。
+        return seg, stretched, max(time.monotonic() - stretch_start, timing.uncached_sec)
 
     def incoming(n):
         env_b = blend.envelopes(

@@ -22,7 +22,7 @@ import pyrubberband
 
 from autodj.parallel import submit, worker_limit
 from autodj.performance import count, measure
-from autodj import blend, dynamics, tempo
+from autodj import blend, dynamics, render_cache, tempo
 from autodj.analyze.stems import has_stems, slice_stems, slice_vocals
 from autodj.analyze.harmony import local_compatibility
 from autodj.analyze.rhythm import beat_shift, local_beat_alignment
@@ -380,7 +380,8 @@ def _restore_level(src: np.ndarray, out: np.ndarray) -> np.ndarray:
 
 def _outgoing(ramp: np.ndarray, tail: np.ndarray, sr: int, rate: float,
               tail_frames: int, *, frozen: bool = False,
-              shift_sec: float = 0.) -> tuple[np.ndarray, np.ndarray]:
+              shift_sec: float = 0.,
+              timing: render_cache.StretchTiming | None = None) -> tuple[np.ndarray, np.ndarray]:
     """渐变速与施过分轨包络的 A 尾段一次连续变速，按映射里的目标帧拆开。
 
     在交接起点重启变速器会丢失前半段的相位和瞬态上下文。两段独立恢复
@@ -399,7 +400,7 @@ def _outgoing(ramp: np.ndarray, tail: np.ndarray, sr: int, rate: float,
     dest = split + tail_frames
     mapping = np.vstack((mapping, [len(src), dest]))
     mapping = tempo.shift_handoff(mapping, round(shift_sec * sr))
-    out = _restore_level(src, tempo.process(src, sr, dest, mapping))
+    out = _restore_level(src, render_cache.stretch(src, sr, dest, mapping, timing))
     # 入口仍接原速原声。前 12ms 的速度差可忽略，让变速器平滑接管，
     # 避免把首个分析帧的淡入/相位差接到非零的干声上。
     m = min(int(.012 * sr), len(ramp), split)
