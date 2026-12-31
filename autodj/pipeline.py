@@ -60,11 +60,21 @@ _TRACK_V = _algo_version(TRACK_VERSION, compute_curves, extract_transition_featu
                          separate, rhythm_levels, bar_chroma)
 
 
-def _grid(path: Path) -> BeatGrid:
+def _cached_grid(path: Path) -> BeatGrid | None:
     hit = cache.load(path, "grid", _GRID_V)
-    if hit is not None:
-        arrays, scalars = hit
+    if hit is None:
+        return None
+    arrays, scalars = hit
+    try:
         return BeatGrid(beats=arrays["beats"], bars=arrays["bars"], **scalars)
+    except (KeyError, TypeError):  # 能打开但缺字段的缓存也按未命中处理。
+        return None
+
+
+def _grid(path: Path) -> BeatGrid:
+    grid = _cached_grid(path)
+    if grid is not None:
+        return grid
 
     with measure('beat_this'):
         grid = analyze_beats_file(path)
@@ -74,15 +84,24 @@ def _grid(path: Path) -> BeatGrid:
     return grid
 
 
+def _cached_rest(path: Path, salt: str) -> tuple[float, np.ndarray, BarCurves] | None:
+    hit = cache.load(path, "track", _TRACK_V, salt)
+    if hit is None:
+        return None
+    arrays, scalars = hit
+    try:
+        return scalars["loudness"], arrays["timbre"], curves_from_arrays(arrays)
+    except (KeyError, TypeError):
+        return None
+
+
 def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
           meter: pyloudnorm.Meter) -> tuple[float, np.ndarray, BarCurves]:
     """响度、整曲音色、逐小节曲线。曲线依赖网格,所以拿网格指纹做 salt。"""
     salt = cache.fingerprint(grid.bars)
-    hit = cache.load(path, "track", _TRACK_V, salt)
+    hit = _cached_rest(path, salt)
     if hit is not None:
-        arrays, scalars = hit
-        timbre = arrays.pop("timbre")
-        return scalars["loudness"], timbre, curves_from_arrays(arrays)
+        return hit
 
     # 两边只读同一份 PCM。模型仍由原线程串行调用，逐小节曲线等分轨就绪再算。
     def measure_mix():
@@ -104,17 +123,30 @@ def _rest(path: Path, audio: np.ndarray, sr: int, grid: BeatGrid,
     return loudness, timbre, curves
 
 
+def _track(path, audio, sr, grid, features) -> TrackAnalysis:
+    loudness, timbre, curves = features
+    return TrackAnalysis(
+        name=path.stem, audio=audio, sr=sr, grid=grid,
+        loudness=loudness, timbre=timbre, curves=curves, source_path=path,
+    )
+
+
+def cached_track(path: Path, sr: int, audio: np.ndarray) -> TrackAnalysis | None:
+    """预分析只读当前版本的缓存，缺任何一项都留给正式分析，不启动模型。"""
+    grid = _cached_grid(path)
+    if grid is None:
+        return None
+    features = _cached_rest(path, cache.fingerprint(grid.bars))
+    return _track(path, audio, sr, grid, features) if features is not None else None
+
+
 @measure('analyze_track')
 def analyze_track(path: Path, sr: int, meter: pyloudnorm.Meter, *,
                   audio: np.ndarray | None = None) -> TrackAnalysis:
     if audio is None:
         audio = io.load_audio(path, sr)
     grid = _grid(path)
-    loudness, timbre, curves = _rest(path, audio, sr, grid, meter)
-    return TrackAnalysis(
-        name=path.stem, audio=audio, sr=sr, grid=grid,
-        loudness=loudness, timbre=timbre, curves=curves, source_path=path,
-    )
+    return _track(path, audio, sr, grid, _rest(path, audio, sr, grid, meter))
 
 
 @measure('analyze_all')

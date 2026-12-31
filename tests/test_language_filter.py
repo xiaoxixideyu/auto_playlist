@@ -1,5 +1,5 @@
 """使用临时文件、模拟在线元数据和本地软件时钟验证语种筛选。"""
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import closing, redirect_stdout, redirect_stderr
 from io import StringIO
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ import numpy as np
 
 from autodj import cli, language, style
 from autodj.analyze import asr_phrases, stems
-from autodj.live import controller, lx_source, recommend
+from autodj.live import controller, lx_source, prefetch, recommend
 from autodj.live.autopilot import AutopilotPick
 from autodj.live.library import LibraryManager
 from autodj.live.server import create_app
@@ -293,14 +293,38 @@ class LiveLanguageTest(Files):
         ctrl = self.ctrl
         item, = ctrl.enqueue_paths([self.en])
         reader = Mock()
-        def exclude(track):
-            ctrl._stop_flag.set()
-            return True
-        with (patch.object(controller, 'analyze_track'), patch.object(language, 'chinese_track', side_effect=exclude),
+        reader.read.return_value = prefetch.Decoded(np.zeros((2, 2), dtype='f'))
+        with (patch.object(controller, 'analyze_track') as analyze,
+              patch.object(ctrl._analyze_cond, 'wait', side_effect=lambda **kw: ctrl._stop_flag.set()),
+              patch.object(language, 'chinese_track', return_value=True),
               patch.object(controller, 'render_first_deck') as render):
             ctrl._analyze_pending(reader)
+        analyze.assert_called_once()
         render.assert_not_called()
         self.assertIsNone(ctrl.queue.playing)
         self.assertEqual(ctrl._autofill_depth_locked(), 0)
         self.assertNotIn(item['id'], ctrl.queue._items)
         self.assertIn('跳过中文歌', ctrl.events[-1]['msg'])
+
+    def test_enabling_filter_after_prefetch_still_checks_recording_before_registration(self):
+        ctrl = self.ctrl
+        item, = ctrl.enqueue_paths([self.en])
+        track = SimpleNamespace(audio=np.zeros((2, 2), dtype='f'), pcm_sha256='a' * 64)
+
+        with (patch.object(prefetch, 'worker_limit', return_value=2),
+              patch.object(prefetch.io, 'load_audio', return_value=track.audio) as load,
+              patch.object(prefetch.pipeline, 'cached_track', return_value=track),
+              patch.object(controller, 'analyze_track') as analyze,
+              patch.object(ctrl._analyze_cond, 'wait', side_effect=lambda **kw: ctrl._stop_flag.set()),
+              patch.object(language, 'chinese_track', return_value=True) as detect,
+              patch.object(ctrl.queue, 'register_analyzed') as register,
+              closing(prefetch.AudioPrefetch(ctrl.sr)) as reader):
+            reader.prime(self.en)
+            reader._job.result(timeout=3)
+            self.toggle(True)
+            ctrl._analyze_pending(reader)
+        load.assert_called_once()
+        analyze.assert_not_called()
+        detect.assert_called_once_with(track)
+        register.assert_not_called()
+        self.assertNotIn(item['id'], ctrl.queue._items)

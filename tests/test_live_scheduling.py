@@ -17,6 +17,7 @@ from autodj.live.audio_bridge import SoftClockBridge
 from autodj.live.library import LibraryManager
 from autodj.live.queue import TrackStatus
 from autodj.live.renderer import HandoffChunk, render_first_deck
+from autodj.performance import Performance
 from autodj.phrases import _ASR_AUTO, asr_phrase_scope
 from autodj.types import Transition
 
@@ -55,57 +56,139 @@ class PrefetchTest(TestCase):
             self.assertEqual(load.call_count, 2)
 
     def test_only_next_file_and_invalidate_on_change(self):
-        ready = Event()
         with TemporaryDirectory() as tmp:
             a, b, c = [Path(tmp) / name for name in 'abc']
             for path in (a, b, c):
                 path.write_bytes(path.name.encode())
 
             def read(path, sr):
-                data = path.read_bytes()
-                if path == b:
-                    ready.set()
-                return data
+                return np.full((2, 2), path.stat().st_size, dtype='f')
 
-            with (patch.object(prefetch.io, 'load_audio', side_effect=read) as load,
+            perf = Performance()
+            with (perf.collect(), patch.object(prefetch.io, 'load_audio', side_effect=read) as load,
+                  patch.object(prefetch.pipeline, 'cached_track', return_value=SimpleNamespace(pcm_sha256='old')),
                   patch.object(prefetch, 'worker_limit', return_value=2),
                   closing(prefetch.AudioPrefetch(44100)) as reader):
-                self.assertEqual(reader.read(a, b), b'a')
-                self.assertTrue(ready.wait(3))
+                np.testing.assert_array_equal(reader.read(a, lambda: b).audio, 1.)
+                reader._job.result(timeout=3)
                 self.assertEqual(load.call_count, 2)
                 b.write_bytes(b'new recording')
-                self.assertEqual(reader.read(b, c), b'new recording')
-                self.assertEqual(reader.read(c, None), b'c')
+                replaced = reader.read(b, lambda: c)
+                np.testing.assert_array_equal(replaced.audio, len(b'new recording'))
+                self.assertIsNone(replaced.track)
+                np.testing.assert_array_equal(reader.read(c).audio, 1.)
                 self.assertEqual(load.call_count, 4)
+            self.assertEqual(perf.snapshot()['counts'], {'prefetch_stale': 1, 'prefetch_hit': 1,
+                                                         'preanalyze_cached': 1})
 
     def test_retry_failed_decode_and_ignore_replaced_queue_head(self):
+        attempts = []
+
+        def read(path, sr):
+            attempts.append(path)
+            if path == b and attempts.count(b) == 1:
+                raise OSError()
+            return samples[path]
+
+        perf = Performance()
         with (TemporaryDirectory() as tmp,
+              perf.collect(),
               patch.object(prefetch, 'worker_limit', return_value=2),
-              patch.object(prefetch.io, 'load_audio', side_effect=[1, OSError(), 2, 3, 4]),
+              patch.object(prefetch.io, 'load_audio', side_effect=read),
               closing(prefetch.AudioPrefetch(44100)) as reader):
             a, b, c = [Path(tmp) / name for name in 'abc']
+            samples = {p: np.full((2, 2), i, dtype='f') for i, p in enumerate((a, b, c))}
             for path in (a, b, c):
                 path.touch()
-            self.assertEqual(reader.read(a, b), 1)
-            self.assertEqual(reader.read(b, c), 2)
+            self.assertIs(reader.read(a, lambda: b).audio, samples[a])
+            self.assertIs(reader.read(b, lambda: c).audio, samples[b])
             reader._job.result(timeout=3)
-            self.assertEqual(reader.read(a, None), 4)
+            self.assertIs(reader.read(a).audio, samples[a])
+            self.assertCountEqual(attempts, [a, a, b, b, c])
+            self.assertEqual(perf.snapshot()['counts'], {'prefetch_error': 1, 'prefetch_stale': 1})
+
+    def test_inserted_song_does_not_wait_for_or_duplicate_next_decode(self):
+        started, finish = Event(), Event()
+
+        def read(path, sr):
+            if path == b:
+                started.set()
+                finish.wait(5)
+            return samples[path]
+
+        with (TemporaryDirectory() as tmp, patch.object(prefetch, 'worker_limit', return_value=2),
+              patch.object(prefetch.io, 'load_audio', side_effect=read) as load,
+              closing(prefetch.AudioPrefetch(44100)) as reader, ThreadPoolExecutor(1) as pool):
+            a, b = [Path(tmp) / name for name in 'ab']
+            b.touch()
+            samples = {a: np.zeros((2, 2), dtype='f'), b: np.ones((2, 2), dtype='f')}
+            reader.prime(b)
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertIs(pool.submit(reader.read, a, lambda: b).result(2).audio, samples[a])
+            finally:
+                finish.set()
+            self.assertIs(reader.read(b).audio, samples[b])
+            self.assertEqual(load.call_count, 2)
+
+    def test_next_decode_can_finish_first_without_changing_order(self):
+        started, finish, second = Event(), Event(), Event()
+
+        def read(path, sr):
+            if path == a:
+                started.set()
+                finish.wait(5)
+            else:
+                second.set()
+            return samples[path]
+
+        with (TemporaryDirectory() as tmp, patch.object(prefetch, 'worker_limit', return_value=2),
+              patch.object(prefetch.io, 'load_audio', side_effect=read),
+              closing(prefetch.AudioPrefetch(44100)) as reader, ThreadPoolExecutor(1) as pool):
+            a, b = [Path(tmp) / name for name in 'ab']
+            a.touch()
+            b.touch()
+            samples = {a: np.zeros((2, 2), dtype='f'), b: np.ones((2, 2), dtype='f')}
+            reader.prime(a)
+            try:
+                self.assertTrue(started.wait(2))
+                current = pool.submit(reader.read, a, lambda: b)
+                self.assertTrue(second.wait(2))
+                self.assertFalse(current.done())
+            finally:
+                finish.set()
+            self.assertIs(current.result(2).audio, samples[a])
+            self.assertIs(reader.read(b).audio, samples[b])
 
     def test_no_worker_under_memory_pressure(self):
+        audio = np.zeros((2, 2), dtype='f')
         with (patch.object(prefetch, 'worker_limit', return_value=1),
-              patch.object(prefetch.io, 'load_audio', return_value='decoded'),
+              patch.object(prefetch.io, 'load_audio', return_value=audio),
               patch.object(prefetch, 'submit') as submit,
               closing(prefetch.AudioPrefetch(44100)) as reader):
-            self.assertEqual(reader.read(Path('a'), Path('b')), 'decoded')
+            self.assertIs(reader.read(Path('a'), lambda: Path('b')).audio, audio)
             submit.assert_not_called()
 
+    def test_memory_pressure_stops_further_prefetch_but_keeps_current_result(self):
+        with (TemporaryDirectory() as tmp,
+              patch.object(prefetch, 'worker_limit', side_effect=[2, 1]),
+              patch.object(prefetch.io, 'load_audio', return_value=np.zeros((2, 2), dtype='f')) as load,
+              closing(prefetch.AudioPrefetch(44100)) as reader):
+            a, b = [Path(tmp) / name for name in 'ab']
+            a.touch()
+            reader.prime(a)
+            self.assertIs(reader.read(a, lambda: b).audio, load.return_value)
+            load.assert_called_once_with(a, 44100)
+            self.assertIsNone(reader._job)
+
     def test_worker_start_failure_never_drops_the_current_track(self):
+        a, b = np.zeros((2, 2), dtype='f'), np.ones((2, 2), dtype='f')
         with (patch.object(prefetch, 'worker_limit', return_value=2),
-              patch.object(prefetch.io, 'load_audio', side_effect=['first', 'second']),
+              patch.object(prefetch.io, 'load_audio', side_effect=[a, b]),
               patch.object(prefetch, 'submit', side_effect=RuntimeError()),
               closing(prefetch.AudioPrefetch(44100)) as reader):
-            self.assertEqual(reader.read(Path('a'), Path('b')), 'first')
-            self.assertEqual(reader.read(Path('b'), None), 'second')
+            self.assertIs(reader.read(Path('a'), lambda: Path('b')).audio, a)
+            self.assertIs(reader.read(Path('b')).audio, b)
 
 
 class ScheduleTest(TestCase):
@@ -287,6 +370,24 @@ class ScheduleTest(TestCase):
                          [p.resolve() for p in paths[2:] + paths[:2]])
         self.assertIs(ctrl.queue.cued, self.b)
 
+    def test_decode_rechecks_handoff_and_shutdown_before_starting_next(self):
+        ctrl = self.ctrl
+        ctrl._analyze_queue.append(self.item('charlie'))
+
+        def load(path, sr):
+            action()
+            return self.a.track.audio
+
+        with (patch.object(prefetch, 'worker_limit', return_value=2),
+              patch.object(prefetch.io, 'load_audio', side_effect=load),
+              patch.object(prefetch, 'submit') as submit,
+              closing(prefetch.AudioPrefetch(ctrl.sr)) as reader):
+            for action in (lambda: setattr(ctrl, '_rendering_handoff', True), ctrl.close):
+                ctrl._rendering_handoff = False
+                self.assertIsNotNone(ctrl._prefetch_path())
+                reader.read(self.a.path, ctrl._prefetch_path)
+                submit.assert_not_called()
+
     def test_opening_audio_starts_before_genre_but_recommendations_wait_for_seed(self):
         ctrl = self.ctrl
         ctrl.queue.playing = ctrl.queue.cued = ctrl.deck_a = None
@@ -294,7 +395,14 @@ class ScheduleTest(TestCase):
         track = self.a.track
         track.grid = SimpleNamespace(bpm=90.)
         track.genre_embedding = track.curves = track.timbre = None
-        start, finish = Event(), Event()
+        start, finish, prepared = Event(), Event(), Event()
+        playback = []
+
+        def decode(path, sr):
+            if path == self.b.path.resolve():
+                playback.append(ctrl.audio.telemetry['playing'])
+                prepared.set()
+            return track.audio
 
         def classify(tracks):
             start.set()
@@ -302,19 +410,25 @@ class ScheduleTest(TestCase):
             tracks[0].genre_embedding = np.array([1., 0.], dtype='f')
             tracks[0].genre_label = 'Test'
 
-        with (patch.object(controller, 'analyze_track', return_value=track),
+        with (patch.object(controller, 'has_stems', return_value=False),
+              patch.object(controller, 'analyze_track', return_value=track) as analyze,
               patch.object(controller, '_clip_from_start', return_value=self.a.clip),
               patch.object(controller, 'live_track_gain', return_value=1.),
               patch.object(controller, 'populate_genre_features', side_effect=classify),
-              patch.object(ctrl.library, 'record_analyzed_track'),
-              patch.object(prefetch.AudioPrefetch, 'read', return_value=track.audio),
+              patch.object(ctrl.library, 'record_analyzed_track', side_effect=lambda *a, **kw: ctrl._stop_flag.set()),
+              patch.object(prefetch, 'worker_limit', return_value=2),
+              patch.object(prefetch.io, 'load_audio', side_effect=decode),
               ThreadPoolExecutor(2) as pool):
-            ctrl.enqueue_paths([self.a.path])
+            ctrl.enqueue_paths([self.a.path, self.b.path])
             worker = pool.submit(ctrl._analyze_loop)
             try:
                 self.assertTrue(start.wait(2))
                 self.assertTrue(ctrl.audio.telemetry['playing'])
-                self.assertEqual(ctrl.state_snapshot()['analyzing_count'], 0)
+                self.assertTrue(prepared.wait(2))
+                self.assertEqual(playback, [True])
+                analyze.assert_called_once()
+                self.assertEqual(ctrl.state_snapshot()['analyzing_count'], 1)
+                self.assertFalse(ctrl.queue.upcoming)
                 result = pool.submit(ctrl._recommend_context)
                 with self.assertRaises(TimeoutError):
                     result.result(.05)

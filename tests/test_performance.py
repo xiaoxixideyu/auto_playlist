@@ -1,5 +1,6 @@
 """性能改动的等价性与对照。避免对运行机器的瞬时速度做断言。"""
 
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
@@ -10,10 +11,11 @@ import numpy as np
 import pyloudnorm
 import soundfile as sf
 
-from autodj import cache, clip_cache, io, mastering, pipeline
+from autodj import cache, clip_cache, io, mastering, pipeline, types
 from autodj.analyze import asr_phrases, stems
 from autodj.clip import Clip
 from autodj.handoff import double_drop_cost, entry_gain, short_peak_level
+from autodj.live import prefetch
 from autodj.render import _clip_lufs, _PlanMeasurements, render
 from autodj.types import TrackAnalysis
 from test_invariants import mk_curves, mk_grid
@@ -161,6 +163,58 @@ class TestClipMeasurements(TestCase):
         np.testing.assert_array_equal(serial[1], parallel[1])
         for k, field in vars(serial[2]).items():
             np.testing.assert_array_equal(field, getattr(parallel[2], k))
+
+    def test_prefetched_analysis_matches_normal_path_and_hashes_pcm_once(self):
+        t = self.track
+        path = t.source_path
+        with (patch.object(pipeline, 'analyze_beats_file', return_value=t.grid),
+              patch.object(pipeline, 'separate', return_value=None)):
+            expected = pipeline.analyze_track(path, t.sr, pyloudnorm.Meter(t.sr), audio=t.audio)
+        sha = expected.pcm_sha256
+        with (patch.object(prefetch, 'worker_limit', return_value=2),
+              patch.object(io, 'load_audio', return_value=t.audio) as load,
+              patch.object(types, 'pcm_fingerprint', wraps=types.pcm_fingerprint) as fingerprint,
+              closing(prefetch.AudioPrefetch(t.sr)) as reader):
+            reader.prime(path)
+            reader.prime(path)
+            result = reader.read(path)
+            actual = result.track
+            self.assertIs(actual.audio, result.audio)
+            self.assertIs(actual.audio, t.audio)
+            load.assert_called_once()
+            fingerprint.assert_called_once()
+            self.assertEqual(actual.pcm_sha256, sha)
+            fingerprint.assert_called_once()
+        for field in ('name', 'sr', 'source_path', 'loudness', 'timbre'):
+            np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+        for first, second in ((expected.grid, actual.grid), (expected.curves, actual.curves)):
+            for field, value in vars(first).items():
+                np.testing.assert_array_equal(value, getattr(second, field))
+
+    def test_preanalysis_misses_never_compute_or_write(self):
+        t = self.track
+        path, grid = t.source_path, t.grid
+        save = cache.save
+        with (patch.object(cache, 'save') as write, patch.object(pipeline, 'analyze_beats_file') as beats,
+              patch.object(pipeline, 'separate') as separate, patch.object(pipeline, 'compute_curves') as compute):
+            def miss():
+                self.assertIsNone(pipeline.cached_track(path, t.sr, t.audio))
+            miss()
+            save(path, 'grid', pipeline._GRID_V, {})
+            miss()
+            save(path, 'grid', pipeline._GRID_V, {'beats': grid.beats, 'bars': grid.bars},
+                 {'bpm': grid.bpm, 'confidence': grid.confidence, 'source': grid.source})
+            miss()
+            arrays = dict(pipeline.curves_to_arrays(mk_curves(1, 2.)), timbre=np.ones(2))
+            save(path, 'track', pipeline._TRACK_V, arrays, {'loudness': -14.}, cache.fingerprint(grid.bars + .1))
+            miss()
+            salt = cache.fingerprint(grid.bars)
+            save(path, 'track', pipeline._TRACK_V, {'timbre': np.ones(2)}, {'loudness': -14.}, salt)
+            miss()
+            cache._key(path, 'track', pipeline._TRACK_V, salt).write_bytes(b'truncated')
+            miss()
+            for operation in (write, beats, separate, compute):
+                operation.assert_not_called()
 
     def test_asr_and_boundary_refinement_share_one_decode(self):
         with (patch.object(asr_phrases, '_MEM_CACHE', {}),

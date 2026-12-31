@@ -326,6 +326,12 @@ class LiveDJController:
         with closing(AudioPrefetch(self.sr)) as reader:
             self._analyze_pending(reader)
 
+    def _prefetch_path(self) -> Path | None:
+        with self._lock:
+            if self._closed or self._rendering_handoff or not self._analyze_queue:
+                return None
+            return self._analyze_queue[0].path
+
     def _analyze_pending(self, reader: AudioPrefetch) -> None:
         meter = pyloudnorm.Meter(self.sr)
         while not self._stop_flag.is_set():
@@ -335,9 +341,7 @@ class LiveDJController:
                 if self._stop_flag.is_set():
                     return
                 item = self._analyze_queue.pop(0)
-                # 首曲优先开播。之后仅在没有交接渲染时为下一首预取 PCM。
-                prefetch = self.deck_a is not None and not self._rendering_handoff
-                following = self._analyze_queue[0].path if prefetch and self._analyze_queue else None
+                opening = self.deck_a is None
                 self._analyzing_item = item
                 self._analyzing_active = True
             try:
@@ -346,8 +350,11 @@ class LiveDJController:
                     # 全部重度计算（节拍、分轨、CLAP、LUFS、波形、能量 FFT、音色/9 维律动、首曲渲染）
                     # 一律在 self._lock 之外完成，把锁内临界区从 ~720ms 压到 <2ms，彻底消除 UI 卡顿
                     cold = not has_stems(item.path)
-                    track = analyze_track(item.path, self.sr, meter,
-                                          audio=reader.read(item.path, following))
+                    # 空台首次分轨优先使用内存。有现成分轨时可在首曲解码后立即准备下一首。
+                    decoded = reader.read(item.path, None if opening and cold else self._prefetch_path)
+                    if self._stop_flag.is_set():
+                        return
+                    track = decoded.track or analyze_track(item.path, self.sr, meter, audio=decoded.audio)
                     if self._stop_flag.is_set():
                         return
                     if self.exclude_chinese and language.chinese_track(track):
@@ -355,7 +362,6 @@ class LiveDJController:
                             if self.exclude_chinese:
                                 self.queue.discard_pending(item)
                                 self._log(f"已跳过中文歌「{item.title}」")
-                                del track
                                 continue
                     with self._lock:
                         will_be_first = self.deck_a is None and self.queue.playing is None
@@ -462,6 +468,8 @@ class LiveDJController:
                         self.audio.splice(0, need_first_splice.audio)
                         self.audio.play()
                         if defer_genre and not self._stop_flag.is_set():
+                            # 已经开播，首次分轨占用的内存也已释放。补齐曲风时可准备下一首。
+                            reader.prime(self._prefetch_path())
                             # 曲风不参与首曲选段、配平或渲染。分析线程在这里等齐种子，
                             # 自动续歌和下一首的曲风检查仍使用完整数据。
                             try:
@@ -482,6 +490,8 @@ class LiveDJController:
                 item.error = str(exc)
                 self._log(f"分析失败 {item.title}: {exc}", level="error")
             finally:
+                # 过滤或分析失败后，空闲的分析线程也不持有整首 PCM。
+                decoded = track = None
                 with self._analyze_cond:
                     self._analyzing_item = None
                     self._analyzing_active = False

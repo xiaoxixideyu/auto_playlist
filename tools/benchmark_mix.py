@@ -200,7 +200,7 @@ def first_run(source, directory):
         return identity, elapsed, ctrl.performance
 
 
-def queue_run(root, limit, directory):
+def queue_run(root, limit, directory, *, cold=False):
     """用独立曲库和软件时钟实测入队。暂停自动调度，在同一位置执行一次手动交接。"""
     rows = json.loads((root / 'library.json').read_bytes())['series'][:limit]
     paths = [(root/'local'/Path(row['path']).name).resolve(strict=True) for row in rows]
@@ -208,18 +208,24 @@ def queue_run(root, limit, directory):
         raise ValueError('至少需要两首本地歌曲')
     library = LibraryManager(config_dir=directory/'config', downloads_dir=directory/'downloads',
                              discover_dev_dirs=False)
-    with (patch.object(cache, 'CACHE_DIR', root/'cache'), patch.object(stems, 'STEM_DIR', root/'stems'),
+    storage = directory if cold else root
+    with (patch.object(cache, 'CACHE_DIR', storage/'cache'), patch.object(stems, 'STEM_DIR', storage/'stems'),
           patch.object(LiveDJController, '_scheduler_loop', return_value=None),
           closing(LiveDJController(library_manager=library, use_rust_engine=False,
                                    start_library_indexer=False)) as ctrl):
+        if cold:
+            random.seed(438)
+            np.random.seed(438)
         start = time.monotonic()
         if len(ctrl.enqueue_paths(paths)) != len(paths):
             raise ValueError('清单包含重复或不可用的录音')
-        first = None
+        first = next_ready = None
         while True:
             with ctrl._lock:
                 if first is None and ctrl.deck_a is not None:
                     first = time.monotonic() - start
+                if next_ready is None and ctrl.queue.upcoming:
+                    next_ready = time.monotonic() - start
                 if not ctrl._analyze_queue and not ctrl._analyzing_active:
                     break
             if time.monotonic() - start > 600:
@@ -227,9 +233,10 @@ def queue_run(root, limit, directory):
             time.sleep(.001)
         elapsed = time.monotonic() - start
         q = ctrl.queue
-        if first is None or not q.upcoming:
+        if first is None or next_ready is None or not q.upcoming:
             raise RuntimeError('没有可进行交接的候选曲目')
         ctrl.performance.record('first_deck_ready', first)
+        ctrl.performance.record('next_track_ready', next_ready)
         order = [[it.track.pcm_sha256, it.clip.start, it.clip.end, it.gain, it.balance, it.status.value]
                  for it in [q.playing, *q.upcoming, *q.parked]]
         if sorted(item[0] for item in order) != sorted(row['sha'] for row in rows):
@@ -263,11 +270,14 @@ def main():
     source.add_argument('--first', type=Path, help='清空临时缓存后测单个本地文件首次开播，原缓存不受影响')
     source.add_argument('--live', type=Path, help='包含 library.json、local、cache 和 stems 的目录')
     source.add_argument('--queue', type=Path, help='同 --live 的本地目录，测批量入队和 15 秒处手动切歌')
+    parser.add_argument('--cold', action='store_true', help='配合 --queue 使用空的临时分析和分轨目录')
     parser.add_argument('--limit', type=int, default=11, help='实时对照的前 N 首')
     parser.add_argument('--minutes', type=float, default=20, help='离线目标时长')
     parser.add_argument('--compare', type=Path, help='基线 JSON，任一结果有变化返回非零')
     parser.add_argument('-o', '--report', type=Path, required=True, help='新 JSON 报告路径')
     args = parser.parse_args()
+    if args.cold and not args.queue:
+        parser.error('--cold 仅用于 --queue')
     if args.report.exists():
         parser.error('报告已存在，请换一个新路径')
     baseline = json.loads(args.compare.read_bytes())['identity'] if args.compare else None
@@ -285,7 +295,10 @@ def main():
             identity, elapsed, monitor = first_run(args.first, Path(tmp))
             print(f"首次开播 {monitor.snapshot()['seconds']['first_play']['last']:.2f} 秒，以下为全部特征就绪耗时")
         elif args.queue:
-            identity, elapsed, monitor = queue_run(args.queue.resolve(), args.limit, Path(tmp))
+            identity, elapsed, monitor = queue_run(args.queue.resolve(), args.limit, Path(tmp), cold=args.cold)
+            timings = monitor.snapshot()['seconds']
+            print(f"首曲就绪 {timings['first_deck_ready']['last']:.3f} 秒，"
+                  f"首个待播候选就绪 {timings['next_track_ready']['last']:.3f} 秒，以下为整批耗时和切歌音频")
         else:
             identity, elapsed = live(args.live.resolve(), args.limit)
     usage = resources()
