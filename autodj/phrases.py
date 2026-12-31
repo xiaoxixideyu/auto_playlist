@@ -24,6 +24,11 @@ def _catalog() -> dict:
     return json.loads(CATALOG.read_text(encoding='utf-8'))
 
 
+@lru_cache(maxsize=1)
+def _live_exits() -> dict:
+    return json.loads(CATALOG.with_name('live-vocal-exits.json').read_text(encoding='utf-8'))
+
+
 @contextmanager
 def asr_phrase_scope(enabled: bool):
     """仅对人工目录中尚未建档的新录音启用本地 ASR 语义句界提取。
@@ -71,7 +76,16 @@ def recording(track, *, contextual=False) -> dict:
         from autodj.analyze.asr_phrases import extract_track_asr_phrases
         result = extract_track_asr_phrases(track)
         # 原有时序仍决定伴奏选点。人工目录、外部目录永远原样返回。
-        return result if contextual else result.get('timing', result)
+        if not contextual:
+            return result.get('timing', result)
+        # 局部词级复核只替换相交的自动尾句。不能改写共享缓存或整首的伴奏时序。
+        data = _live_exits()
+        fixes = data['recordings'].get(sha) if track.sr == data['sample_rate'] else None
+        if not fixes or 'timing' not in result:
+            return result
+        exits = [v for v in result['exits'] if not any(
+            v['at'] < row['end'] and row['at'] < v['end'] for row in fixes)]
+        return dict(result, exits=sorted(exits + fixes, key=lambda v: v['end']))
     return {}
 
 
@@ -104,14 +118,15 @@ def complete_exit(row) -> bool:
             and 0 <= row['at'] < row['end'] and .04 <= row['tail'] <= .25)
 
 
-def select_exit(track, plan, previous=None, *, follow_drums=False, exits=None):
+def select_exit(track, plan, previous=None, *, follow_drums=False, exits=None, allow_echo=False):
     """以已选好的 B 起句为界，给 A 保留最后一句与至少一拍间隔。
 
     记录源坐标。即使在小节线前已经收句，也只提前撤主唱，原鼓继续走。
     原曲上同一首歌的上一处进场确定后才可调用，不允许重新打开仅伴奏的歌。
     """
-    if (plan.get('accepted_recipe_reused') or plan.get('vocal_effect')
-            or plan.get('tech') not in ('blend', 'bass_swap', 'vocal_handoff')
+    echo = allow_echo and plan.get('tech') == 'vocal_echo_out' and plan.get('vocal_effect') == 'echo'
+    dry = not plan.get('vocal_effect') and plan.get('tech') in ('blend', 'bass_swap', 'vocal_handoff')
+    if (plan.get('accepted_recipe_reused') or not (dry or echo)
             or (plan.get('vocal_entry') or {}).get('evidence') != 'phrase_catalog'
             or plan.get('b_vocal_start_sec') is None
             or (previous and previous.get('evidence') != 'phrase_catalog')):
@@ -124,7 +139,8 @@ def select_exit(track, plan, previous=None, *, follow_drums=False, exits=None):
     # 额外留出局部节拍微调的余量。避免在过渡结束后把 A 重新带出。
     # 通常跟旋律退。仅在快唱接慢唱的留白方案里，允许多唱到换鼓前一小节。
     bars = plan['rhythm_bars'] if follow_drums else plan.get('body_bars', plan['fade'])
-    latest = min(plan['b_vocal_start_sec'] - bar/4 - .06, (bars - 1) * bar)
+    gap = max(bar/2, plan.get('echo_tail_sec', 0.)) if echo else bar/4
+    latest = min(plan['b_vocal_start_sec'] - gap - .06, (bars - 1) * bar)
     first = max(x - bar * rate, plan['ramp_at'] + .1)
     earliest_word = max(plan['ramp_at'], (previous or {}).get('phrase_end_sec', 0.))
     rows = (v for v in exits if complete_exit(v)
@@ -133,8 +149,11 @@ def select_exit(track, plan, previous=None, *, follow_drums=False, exits=None):
     row = max(rows, key=lambda v: v['end'], default=None)
     if row is None:
         return None
-    return dict(recording_sha256=track.pcm_sha256, phrase_start_sec=row['at'],
+    gate = dict(recording_sha256=track.pcm_sha256, phrase_start_sec=row['at'],
                 phrase_end_sec=row['end'], release_sec=row['tail'])
+    if echo and 'source' in row:
+        gate['source'] = row['source']
+    return gate
 
 
 def exit_gain(gate, source_start, n, sr):

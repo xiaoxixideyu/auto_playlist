@@ -3102,6 +3102,28 @@
           }
         }
       ]
+    },
+    {
+      "baseline": "live_dj_console",
+      "date": "2026-12-31",
+      "observations": [
+        {
+          "transition": 1,
+          "from": "Juice WRLD - All Girls Are The Same",
+          "to": "Juice WRLD - Lucid Dreams",
+          "pcm_sha256": [
+            "5ea8224e979293f7bf9ba1dd1a264afcbf0ee07b60ff3dd4abb0da4585334a6c",
+            "e3edaefd16080c5dd70ac153905d9b299f5a2075b8c6550cd6a85cfaf0c03375"
+          ],
+          "t_exit": 94.82,
+          "b_start": 102.98,
+          "comment": "all girls are the same 接 lucid dreams 好像开头和结尾的人声句子断了，其他的也有类似的情况",
+          "issues": [
+            "unfinished_phrase",
+            "hard_vocal_entry"
+          ]
+        }
+      ]
     }
   ]
 }

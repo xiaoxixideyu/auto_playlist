@@ -318,6 +318,22 @@ class ScheduleTest(TestCase):
         self.assertIs(ctrl.pending_handoff, self.chunk)
         self.assertFalse(self.render.call_args.args[6]['asr'])
 
+    def test_feedback_uses_vocals_that_survived_render_checks(self):
+        self.cached.update(('alpha', 'bravo'))
+        self.plan.return_value = dict(a_vocal_end_sec=1., b_vocal_start_sec=2., b_vocal_pickup_sec=1.)
+        tr = self.chunk.transition
+        tr.vocal_exit = dict(phrase_end_sec=42.)
+        tr.vocal_entry = dict(evidence='phrase_catalog', mix_sec=97.1)
+        tr.a_vocal_end_sec, tr.b_vocal_start_sec, tr.b_vocal_pickup_sec = 1.7, 3., 0.
+        with (patch.object(controller, 'extract_plan_features', return_value={'has_clean_exit': 1.}) as extract,
+              patch.object(self.ctrl.critic, 'score_features', return_value=(.8, None, None))):
+            self.ctrl._tick_schedule()
+        played = extract.call_args.args[2]
+        for key in ('vocal_exit', 'vocal_entry', 'a_vocal_end_sec', 'b_vocal_start_sec', 'b_vocal_pickup_sec'):
+            self.assertEqual(played[key], getattr(tr, key))
+        self.assertEqual(self.plan.return_value['a_vocal_end_sec'], 1.)
+        self.assertEqual(self.ctrl.transitions[-1]['plan_features'], extract.return_value)
+
     def test_close_while_warming_discards_result(self):
         with patch.object(controller, 'extract_track_asr_phrases', side_effect=lambda tr: self.ctrl.close()):
             self.ctrl._tick_schedule()

@@ -1,6 +1,8 @@
 """伴奏已锁定后的实时主唱选句。候选只能改变交接窗内的独立主唱。"""
 from __future__ import annotations
 
+from math import isclose
+
 import numpy as np
 
 from autodj import tempo
@@ -34,7 +36,13 @@ def phrase_pair(a, b, clip, p, previous, *, allow_stretch=True):
     # 没有明确关门点的慢混只有原速下能精确替换旧包络。
     exits = []
     original_speed = abs(p['ratio'] - 1.) < tempo.BYPASS
-    if ((not old or end >= 0.) and not p.get('vocal_effect') and not p.get('echo_tail_sec')
+    # 连唱时规划器没有找到停顿，会固定唱半小节再甩回声。只替换这种
+    # 兜底出口，不能挪动有意安排的效果，也不能把下一整句带进来。
+    echo = (p['tech'] == 'vocal_echo_out' and p.get('vocal_effect') == 'echo'
+            and not old and end is not None and isclose(end, bar/2)
+            and isclose(p.get('echo_tail_sec', 0.), bar/2) and p['fade'] >= 4)
+    if ((not old or end >= 0.)
+            and (echo or (not p.get('vocal_effect') and not p.get('echo_tail_sec')))
             and (original_speed or (end is not None and allow_stretch))):
         a_rows = recording(a, contextual=True)
         if 'timing' in a_rows:
@@ -43,7 +51,7 @@ def phrase_pair(a, b, clip, p, previous, *, allow_stretch=True):
             exits = [r for r in a_rows['exits'] if r['end'] >= at
                      and (not old or (r['at'] == old['phrase_start_sec']
                                       and r['end'] > old['phrase_end_sec'] + old['release_sec']))
-                     and (end is None or r['at'] <= at + end * p['ratio']
+                     and (end is None or r['at'] < at + end * p['ratio']
                           and at + (end + .08) * p['ratio'] <= r['end'] <= at + (end + bar) * p['ratio'])]
     expected = start if entry else (duration * .5 if p['tech'] == 'blend' else delay)
     choices = []
@@ -56,7 +64,7 @@ def phrase_pair(a, b, clip, p, previous, *, allow_stretch=True):
         q = protect_entry(a, b, clip, p, starts=[row])
         if q['entry_uncertain'] or q['b_vocal_pickup_sec'] > max(bar / 2, p.get('b_vocal_pickup_sec', 0.)):
             continue
-        tail = select_exit(a, q, previous, exits=exits)
+        tail = select_exit(a, q, previous, exits=exits, allow_echo=echo)
         if tail:
             q['vocal_exit'] = tail
             q['a_vocal_end_sec'] = (tail['phrase_end_sec'] - at) / p['ratio']
@@ -76,9 +84,9 @@ def phrase_pair(a, b, clip, p, previous, *, allow_stretch=True):
     return choice
 
 
-def safe_levels(original, changed, sr):
+def safe_levels(original, changed, sr, *, restored_tail=None):
     """比较两种真实整混。限制 400 ms 窗内的增减和新增峰值，不能靠再压伴奏来补救。"""
-    if not np.all(np.isfinite(changed)):
+    if not np.all(np.isfinite(changed)) or not np.all(np.isfinite(original)):
         return False
     modified = np.flatnonzero(np.any(changed != original, axis=1))
     if not len(modified):
@@ -94,4 +102,22 @@ def safe_levels(original, changed, sr):
         energy = np.r_[0., np.cumsum(np.sum(audio * audio, axis=1), dtype=float)]
         power = (energy[indices + width] - energy[indices]) / (width * 2)
         return 10. * np.log10(np.maximum(power, 1e-10))
-    return bool(len(indices) and np.max(np.abs(levels(changed) - levels(original))) <= 1.5)
+    before, after = levels(original), levels(changed)
+    if not len(indices) or np.any(before - after > 1.5):
+        return False
+    louder = after - before > 1.5
+    if not np.any(louder):
+        return True
+    if restored_tail is None:
+        return False
+    # 已逐词复核的尾句可能原本只剩很轻的伴奏。只准填谷，补回后仍须
+    # 低于原收声前一段的中位电平，不能在静音里凭空起声。
+    start, stop = (round(t * sr) for t in restored_tail)
+    prior = before[(indices >= start - 3 * width) & (indices + width <= start)]
+    if (not 0 < start < stop <= len(original) or len(prior) < 3
+            or np.any(before[louder] <= -50.) or np.any(after[louder] > np.median(prior) - 1.5)):
+        return False
+    # 400 ms 窗可能横跨句尾。把补词区还原后复测，窗外的变化仍须逐窗过关。
+    outside = changed.copy()
+    outside[start:stop] = original[start:stop]
+    return bool(np.all(np.abs(levels(outside) - before) <= 1.5))

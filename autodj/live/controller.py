@@ -1061,8 +1061,13 @@ class LiveDJController:
                     )
                     meta: dict[str, Any] | None = None
                     try:
+                        # 句界可能在合成后才通过电平检查。评分和反馈要对应实际播放的那版。
+                        tr = rendered.transition
+                        played = dict(base_plan, vocal_exit=tr.vocal_exit, vocal_entry=tr.vocal_entry,
+                                      a_vocal_end_sec=tr.a_vocal_end_sec, b_vocal_start_sec=tr.b_vocal_start_sec,
+                                      b_vocal_pickup_sec=tr.b_vocal_pickup_sec)
                         feat = extract_plan_features(
-                            a_state.track, nxt.track, base_plan,
+                            a_state.track, nxt.track, played,
                             a_state.gain_db, b_gain_db, a_state.balance, nxt.balance,
                         )
                         sc, _, _ = self.critic.score_features(feat)

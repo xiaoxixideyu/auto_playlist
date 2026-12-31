@@ -1,0 +1,14 @@
+{
+  "sample_rate": 44100,
+  "recordings": {
+    "5ea8224e979293f7bf9ba1dd1a264afcbf0ee07b60ff3dd4abb0da4585334a6c": [
+      {"at": 93.802, "end": 98.780, "tail": 0.065, "boundary": "sentence", "source": "word_alignment"}
+    ],
+    "e3edaefd16080c5dd70ac153905d9b299f5a2075b8c6550cd6a85cfaf0c03375": [
+      {"at": 188.480, "end": 194.670, "tail": 0.045, "boundary": "sentence", "source": "word_alignment"}
+    ],
+    "a3d83bef3404610ce99c2083fa4fb68afd7e94c5cc66d876f59a5c6d915896b2": [
+      {"at": 97.139, "end": 100.050, "tail": 0.040, "boundary": "sentence", "source": "word_alignment"}
+    ]
+  }
+}

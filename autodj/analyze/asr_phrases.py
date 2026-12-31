@@ -137,6 +137,18 @@ def _mark_segments(segments, envelope, duration):
     quiet = int(np.ceil(.12 / hop))
 
     def _pause_onset(seg, f_e, onset_f, lead):
+        # 两段转写共用一个词界时，前句拖音内部的小谷也会被当成后句的起音。
+        # 只纠正已经与上一句实测尾音重叠、随后有长停顿的候选。正常弱起不能跳过。
+        if (onset_f is not None and exits and seg["entry"]
+                and onset_f * hop < seg["prev_end"] - .08
+                and seg["prev_end"] <= exits[-1]["end"] <= seg["prev_end"] + .55):
+            left = _sec_to_f(exits[-1]["end"])
+            right = min(f_e - 100, _sec_to_f(seg["start"] + 3.))
+            active = np.flatnonzero(v_db[left:right] > quiet_thr)
+            if len(active) and active[0] * hop >= .6:
+                k = left + int(active[0])
+                if np.mean(v_db[k:k+80] > hi_thr) >= .5:
+                    return k, .12
         # 轻读的首音可能早于高能元音几百毫秒。仅在上句结束后有持续
         # 空隙、随后确实唱起来时补回弱起。每帧约 5 ms。
         left = max(quiet, _sec_to_f(max(seg["prev_end"], seg["start"] - .5)))

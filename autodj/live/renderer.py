@@ -303,6 +303,7 @@ def render_handoff_segment(
                            return_trim_db=return_trim, return_at=return_at, release_db=bass_release)
         if hybrid_low else blend.apply(sa, "a", env_a, n_a)
     )
+    wet = None
     if p.get("vocal_effect") == "echo" or tech == "echo_throw":
         vocal = sa["vocals"][:n_a] * env_a["a_vocal"][:n_a, None]
         wet = blend.vocal_echo_wet(vocal, sr, b_bar / 4.0 * ratio, tail_sec=echo_tail_sec * ratio)
@@ -393,19 +394,44 @@ def render_handoff_segment(
                  - sb["vocals"][:n] * env_b["b_vocal"][:n, None])
         if extra_trim < -0.01:
             delta *= entry_gain(n, sr, extra_trim, b_bar, offset=-b_delay)[:, None]
+        restored_tail = None
         if alternative.get("vocal_exit") != exit_gate:
-            new_a = exit_gain(alternative["vocal_exit"], int(t_exit * sr) / sr, n_a, sr)
-            extra = sa["vocals"][:n_a] * ((new_a - env_a["a_vocal"]) * carry_gain)[:, None]
+            tail = alternative["vocal_exit"]
+            new_a = exit_gain(tail, int(t_exit * sr) / sr, n_a, sr)
+            dry = sa["vocals"][:n_a]
+            extra = dry * ((new_a - env_a["a_vocal"]) * carry_gain)[:, None]
+            if wet is not None:
+                # 回声也要换成完整的末词。只甩能在 B 开口前放完的拍数，
+                # 保留原变速器的尾长，不能把原来截断的字再叠到补回的主唱上。
+                release = alternative["a_vocal_end_sec"] + tail["release_sec"] / ratio
+                space = alternative["b_vocal_start_sec"] - release
+                new_wet = blend.vocal_echo_wet(
+                    dry * new_a[:, None], sr, b_bar / 4. * ratio, tail_sec=echo_tail_sec * ratio,
+                    taps=3 if space >= .75 * b_bar + .06 else 2,
+                )
+                diff = (new_wet - wet) * carry_gain
+                diff[:n_a] += extra
+                extra = diff
+                if tail.get("source") == "word_alignment":
+                    restored_tail = a_vocal_end, release
             # 与已有的尾句延长共用时间映射。原速时 _outgoing 直接返回原样本。
             try:
                 _, voice = _outgoing(np.zeros_like(ramp), extra.astype(np.float32), sr,
-                                     ratio, n_fade, shift_sec=shift_sec)
+                                     ratio, n_fade + round(echo_tail_sec * sr), shift_sec=shift_sec)
                 delta += voice[:n]
             except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
-                # 已有可播放版本，额外的人声变速失败时不跳歌。
-                alternative = None
+                # A 的额外变速失败时仍可单独纠正 B 的误起音。只有不续唱时
+                # 也选中同一入口，才可复用已经算好的 B 差值，仍须过电平检查。
+                fallback = None
+                if wet is not None and abs(ratio - 1.) >= tempo.BYPASS:
+                    fallback = phrase_pair(a, b, b_clip, p, a_state.vocal_entry, allow_stretch=False)
+                restored_tail = None
+                if fallback and fallback["vocal_entry"] == alternative["vocal_entry"]:
+                    alternative = fallback
+                else:
+                    alternative = None
         changed = (region + delta).astype(np.float32)
-        if alternative and safe_levels(region, changed, sr):
+        if alternative and safe_levels(region, changed, sr, restored_tail=restored_tail):
             region = changed
             p = alternative
             gate, exit_gate = p["vocal_entry"], p.get("vocal_exit")

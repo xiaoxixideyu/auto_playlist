@@ -9,9 +9,10 @@ import numpy as np
 from autodj.analyze.asr_phrases import refine_asr_segments
 from autodj.analyze.sentences import Span, sentence_spans, standalone
 from autodj.clip import Clip
+from autodj.live import renderer
 from autodj.live.lyrics import phrase_pair, safe_levels
 from autodj.live.renderer import render_first_deck, render_handoff_segment
-from autodj.phrases import vocal_gain
+from autodj.phrases import asr_phrase_scope, recording, select_exit, vocal_gain
 from test_live_engine import _synth_live_track
 from tools.check_asr_boundaries import matches
 
@@ -96,6 +97,36 @@ class SentenceTest(TestCase):
     def test_candidate_cannot_count_for_two_reference_points(self):
         self.assertEqual(matches([3., 3.2], [3.1], .25), 1)
         self.assertEqual(matches([3., 3.2], [3.1], .25, shift=1.), 0)
+
+    def test_valley_inside_the_previous_word_before_a_long_pause(self):
+        segments = [dict(start=1., end=3., text='The train has arrived'),
+                    dict(start=3., end=6.5, text='We are here')]
+        # 2.7 秒是上句尾音内的低谷，3.38 秒才收完，下一句 4.60 秒开始。
+        v = np.full(1400, -72.)
+        v[200:676] = v[920:1300] = -19.
+        v[540:563] = -45.
+        v[562] = -47.
+        with patch('autodj.analyze.asr_phrases._vocal_fine_envelope', return_value=(v, .005, -19.)):
+            rows = refine_asr_segments(segments, np.empty(0), 44100, 7.)
+            self.assertEqual(rows['timing']['starts'][-1]['at'], 2.815)
+            self.assertEqual(rows['exits'][0]['end'], 3.38)
+            self.assertEqual(rows['starts'][-1]['at'], 4.6)
+            # 停顿内还有弱起时，不允许直接跳到后面的重读音节。
+            v[734:810] = -34.
+            other = refine_asr_segments(segments, np.empty(0), 44100, 7.)
+            self.assertLess(other['starts'][-1]['at'], 3.67)
+
+    def test_aligned_exit_only_changes_context_for_the_same_recording(self):
+        t = SimpleNamespace(sr=44100, pcm_sha256='one', source_path=Path('local.wav'))
+        raw = dict(timing={'starts': []}, exits=[dict(at=2., end=4.), dict(at=7., end=8.)])
+        fix = dict(at=2., end=5., tail=.05, boundary='sentence', source='word_alignment')
+        with (asr_phrase_scope(True), patch('autodj.analyze.asr_phrases.extract_track_asr_phrases', return_value=raw),
+              patch('autodj.phrases._live_exits', return_value=dict(sample_rate=44100, recordings={'one': [fix]}))):
+            self.assertIs(recording(t), raw['timing'])
+            self.assertEqual(recording(t, contextual=True)['exits'], [fix, raw['exits'][1]])
+            self.assertEqual(raw['exits'][0]['end'], 4.)
+            t.pcm_sha256 = 'different-master'
+            self.assertIs(recording(t, contextual=True), raw)
 
     def test_waveform_keeps_only_outer_edges_of_a_split_sentence(self):
         sr = 16000
@@ -189,6 +220,25 @@ class LiveLyricsTest(TestCase):
         self.b_rows.pop('timing')
         self.assertIsNone(self.choose())
 
+    def test_echo_completes_only_the_current_sentence_with_room_for_two_taps(self):
+        self.plan.update(tech='vocal_echo_out', vocal_effect='echo', echo_tail_sec=1.,
+                         a_vocal_end_sec=1., ratio=1.03, vocal_entry=dict(source_sec=11., rise_sec=.08),
+                         b_vocal_start_sec=2.9)
+        self.b_rows['starts'] = [start(11.)]
+        self.assertIsNone(select_exit(self.a, self.plan, exits=self.a_rows['exits']))
+        chosen = self.choose()
+        self.assertAlmostEqual(chosen['a_vocal_end_sec'], 1.65/1.03)
+        self.assertEqual(chosen['vocal_entry']['source_sec'], 11.)
+        self.assertIsNone(self.choose(allow_stretch=False))
+        self.assertIsNone(self.choose(dict(evidence='instrumental')))
+        self.a_rows['exits'][0]['end'] = 41.9  # 一拍足够，两拍不够
+        self.assertIsNone(self.choose())
+        self.a_rows['exits'][0].update(at=41.1, end=41.65)
+        self.assertIsNone(self.choose())
+        self.a_rows['exits'][0]['at'] = 39.5
+        self.a_rows.pop('timing')
+        self.assertIsNone(self.choose())
+
     def test_levels_reject_peaks_dips_and_non_finite_values(self):
         original = np.full((2000, 2), .1)
         self.assertTrue(safe_levels(original, original * 1.05, 1000))
@@ -199,6 +249,74 @@ class LiveLyricsTest(TestCase):
         altered = original.copy()
         altered[500] = .99
         self.assertFalse(safe_levels(original, altered, 1000))
+
+    def test_verified_words_can_only_fill_a_dip_inside_the_release(self):
+        baseline = np.full((4000, 2), .15)
+        baseline[1400:2500] = .03
+        y = baseline.copy()
+        y[1450:2190] = .08
+        self.assertFalse(safe_levels(baseline, y, 1000))
+        self.assertTrue(safe_levels(baseline, y, 1000, restored_tail=(1.45, 2.19)))
+        for span, value in ((slice(1450, 2190), .16), (slice(2190, 2440), .07),
+                            (slice(1450, 2190), .01), (1800, .99)):
+            modified = y.copy()
+            modified[span] = value
+            self.assertFalse(safe_levels(baseline, modified, 1000, restored_tail=(1.45, 2.19)))
+        baseline[1400:2500] = 0.
+        self.assertFalse(safe_levels(baseline, y, 1000, restored_tail=(1.45, 2.19)))
+
+    def test_echo_moves_from_cut_word_to_last_word_and_stops_before_b(self):
+        sr = 8000
+        a, b = [_synth_live_track(name, 120., np.zeros(1), 'test', sr=sr) for name in 'AB']
+        state = render_first_deck(a, Path('A'), self.clip, 1., (0., 0.))
+        self.plan.update(tech='vocal_echo_out', vocal_effect='echo', echo_tail_sec=1., a_vocal_end_sec=1.)
+        self.b_rows['starts'] = [start(11.)]
+
+        def stems(path, audio, sr, begin, end):
+            backing = audio[int(begin*sr):int(end*sr)].copy()
+            backing[:, 1] = 0.
+            vocals = np.zeros_like(backing)
+            if path == Path('A'):
+                for at in (.73, 1.48):
+                    k = round(at*sr)
+                    vocals[k:k+320, 1] = .01 * np.sin(np.arange(320)*.5)
+            return dict(vocals=vocals, other=backing, bass=backing*0, drums=backing*0)
+
+        def render(playhead):
+            return render_handoff_segment(state, b, Path('B'), self.clip, 1., (0., 0.),
+                                          self.plan, playhead_sec=playhead)
+
+        outgoing = renderer._outgoing
+
+        def fail_extra(ramp, audio, sr, ratio, frames, **kwargs):
+            self.assertEqual((len(audio), frames), (9 * sr, 9 * sr))
+            if not np.any(ramp):
+                raise RuntimeError('stretch failed')
+            return outgoing(ramp, audio, sr, ratio, frames, **kwargs)
+
+        with (patch('autodj.live.renderer.slice_stems', side_effect=stems),
+              patch('autodj.phrases.recording', return_value=self.b_rows)):
+            before, after = render(14.), render(0.)
+            with patch.object(renderer, '_outgoing', side_effect=fail_extra) as stretch:
+                failed = render(0.)
+                self.assertEqual(stretch.call_count, 2)
+        self.assertIsNone(failed.transition.vocal_exit)
+        self.assertEqual(before.transition, failed.transition)
+        np.testing.assert_array_equal(before.crossfade_pcm, failed.crossfade_pcm)
+        self.assertAlmostEqual(after.transition.a_vocal_end_sec, 1.65)
+        np.testing.assert_array_equal(before.ramp_pcm, after.ramp_pcm)
+        np.testing.assert_array_equal(before.b_body_pcm, after.b_body_pcm)
+        np.testing.assert_array_equal(before.crossfade_pcm[:, 0], after.crossfade_pcm[:, 0])
+
+        def peak(chunk, at):
+            k = round(at * sr)
+            return np.max(np.abs(chunk.crossfade_pcm[k:k+320, 1]))
+
+        self.assertGreater(peak(before, 1.23), .001)
+        self.assertLess(peak(after, 1.23), 1e-7)
+        for at in (1.48, 1.98, 2.48):
+            self.assertGreater(peak(after, at), .0005)
+        self.assertEqual(peak(after, 2.98), 0.)
 
     def test_renderer_keeps_backing_on_an_isolated_channel_and_can_revert(self):
         sr = 8000
