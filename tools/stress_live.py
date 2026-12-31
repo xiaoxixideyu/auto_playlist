@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from autodj import cache
 from autodj.analyze import stems
 from autodj.live.audio_bridge import RustAudioBridge, SoftClockBridge
-from autodj.live.controller import LiveDJController, _phrases_ready
+from autodj.live.controller import LiveDJController, _phrases_ready, handoff_lock_at
 from autodj.live.library import LibraryManager
 from autodj.performance import resources
 
@@ -95,7 +95,7 @@ def run(ctrl, paths, hours):
         n += 1
         add(n)
         # 仅快进到需要调度的窗口，交接计算和传输期间保持正常时钟。
-        advance(audio.telemetry['total_samples'] - round(77.75 * sr))
+        advance(round((handoff_lock_at(ctrl.deck_a) + .25) * sr))
         if ctrl.pending_handoff is None:
             raise RuntimeError(f'第 {n} 处未能准备交接 {ctrl.events[-1]}')
         advance(math.ceil(ctrl.pending_handoff.transition.crossfade_end * sr) + 1)

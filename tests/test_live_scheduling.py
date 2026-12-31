@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from autodj import render
 from autodj.analyze import asr_phrases
 from autodj.clip import Clip
 from autodj.live import controller, prefetch
@@ -20,6 +21,7 @@ from autodj.live.renderer import HandoffChunk, render_first_deck
 from autodj.performance import Performance
 from autodj.phrases import _ASR_AUTO, asr_phrase_scope
 from autodj.types import Transition
+from test_invariants import mk_curves, mk_grid
 
 
 class PlaybackClockTest(TestCase):
@@ -360,6 +362,73 @@ class ScheduleTest(TestCase):
             ctrl._tick_schedule()
             self.assertEqual(reorder.call_count, 4)
             self.assertIs(ctrl.queue.cued, self.b)
+
+    def _irregular_tail(self, *, unstable_entry=False):
+        # A 前段有足够的稳定小节，末段交替出现长短小节。
+        ctrl = self.ctrl
+        a_gaps = [3.] * 32 + [2.25, 3.] * 20
+        b_gaps = [3., 2.25] * 16 if unstable_entry else [3.] * 32
+        for item, gaps in ((self.a, a_gaps), (self.b, b_gaps)):
+            bars = np.r_[0., np.cumsum(gaps)]
+            item.track.grid = mk_grid(bars, bpm=80.)
+            item.track.curves = mk_curves(len(gaps))
+            item.track.curves.bars = bars[:-1]
+            item.track.audio = np.zeros((round(bars[-1] * ctrl.sr), 2), dtype='f')
+            item.clip = Clip(0., float(bars[-1]), len(gaps))
+        # 上一处交接后，本曲第 18 秒落在成品第 40 秒。
+        deck = ctrl.deck_a
+        deck.clip = self.a.clip
+        deck.body_start_sec = deck.a_floor = 18.
+        deck.body_start_frame = 18 * ctrl.sr
+        deck.mix_body_start_sec = 40.
+        deck.audio = self.a.track.audio[deck.body_start_frame:]
+        ctrl.audio.splice(40 * ctrl.sr, deck.audio)
+        ctrl.queue.cued = None
+        self.b.status = TrackStatus.READY
+        ctrl.queue.upcoming = [self.b]
+        self.plan.side_effect = render.plan_transition
+        self.enterContext(patch.object(ctrl.queue, 'reorder_upcoming'))
+
+    def test_prepares_before_last_stable_exit_even_with_asr_pending(self):
+        self._irregular_tail()
+        ctrl = self.ctrl
+        ctrl._asr_thread = Thread()
+        ctrl.audio.seek(40 * ctrl.sr)
+        ctrl._tick_schedule()
+        self.assertIsNone(ctrl.queue.cued)
+        ctrl.audio.seek(66 * ctrl.sr)  # 本地 44 秒，距最后一个可用 ramp 起点 16 秒
+        ctrl._tick_schedule()
+        self.assertIs(ctrl.pending_handoff, self.chunk)
+        plan = self.render.call_args.args[6]
+        self.assertGreaterEqual(plan['ramp_at'], 44. + 4.5)
+        self.assertTrue(self.a.track.grid.tempo_stable(plan['ramp_at'], plan['t_exit'] + plan['a_fade_sec']))
+        self.assertFalse(ctrl.queue.parked)
+
+    def test_late_arrival_keeps_next_track_when_only_outgoing_grid_is_unstable(self):
+        self._irregular_tail()
+        ctrl = self.ctrl
+        self.cached.update(('alpha', 'bravo'))
+        other = self.item('charlie')
+        ctrl.queue.upcoming.append(other)
+        ctrl.queue.pinned_next_id = self.b.id
+        ctrl.audio.seek(ctrl.audio.telemetry['total_samples'] - 78 * ctrl.sr)
+        ctrl._tick_schedule()
+        self.assertIs(ctrl.queue.cued, self.b)
+        self.assertEqual(ctrl.pending_handoff.transition.tech, 'tail_crossfade')
+        self.assertFalse(ctrl.queue.parked)
+        self.assertEqual(ctrl.queue.upcoming, [other])
+        ctrl._tick_schedule()
+        self.assertEqual(len(ctrl.transitions), 1)
+        self.plan.assert_called_once()
+
+    def test_unstable_entry_does_not_trigger_outgoing_fallback(self):
+        self._irregular_tail(unstable_entry=True)
+        self.cached.update(('alpha', 'bravo'))
+        self.ctrl.audio.seek(66 * self.ctrl.sr)  # A 仍有合格出口，只有 B 的入口不稳
+        self.ctrl._tick_schedule()
+        self.assertEqual(self.ctrl.queue.parked, [self.b])
+        self.assertIn('过渡最终窗口速度不稳定', self.b.park_reason)
+        self.assertIsNone(self.ctrl.pending_handoff)
 
     def test_failed_prewarm_yields_to_next_and_does_not_stall_handoff(self):
         ctrl = self.ctrl

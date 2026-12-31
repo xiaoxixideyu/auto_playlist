@@ -55,7 +55,7 @@ from autodj.phrases import asr_phrase_scope, recording
 from autodj.pipeline import analyze_track
 from autodj.performance import Performance, measure
 from autodj.preferences import FEEDBACK, accepted_pairs, clean_name, rejected_pairs
-from autodj.render import plan_transition
+from autodj.render import UnstableExitError, plan_transition
 
 
 _UPGRADE_MAX_ATTEMPTS_LOCAL = 1
@@ -63,6 +63,7 @@ _UPGRADE_MAX_ATTEMPTS_ONLINE = 2
 _AUTOFILL_TARGET = 4
 _AUTOFILL_LOW = 2
 _AUTOFILL_HISTORY = 100
+_RENDER_RESERVE_SEC = 20.
 
 _RESCUE_LABELS = {
     "relax_seed": "🛡️ 自动续歌防断音（放宽开场风格限制）",
@@ -83,6 +84,13 @@ def _phrases_ready(track) -> bool:
     # recording 优先使用人工精校。探测时不能因调用者启用了 ASR 就开始慢转写。
     with asr_phrase_scope(False):
         return bool(recording(track)) or has_cached_asr_phrases(track)
+
+
+def handoff_lock_at(deck: DeckRenderState) -> float:
+    """返回成品时轴上的锁歌时间。尾段不稳时，要在最后可用的变速起点前留足渲染时间。"""
+    normal = deck.mix_body_start_sec + len(deck.audio) / deck.track.sr - 78.
+    last_ramp = deck.last_stable_ramp_mix_sec
+    return normal if last_ramp is None else min(normal, last_ramp - _RENDER_RESERVE_SEC)
 
 
 def _waveform_peaks(track, clip, bins: int = 160) -> list[dict]:
@@ -549,8 +557,10 @@ class LiveDJController:
         if not missing:
             return True
         # 只在首次决定等待时按原预算估算。已经启动的转写不在下一轮被重复扣除 28 秒。
-        if (remaining < 20. or (self._asr_waiting_id != nxt.id
-                                and remaining < 28. * len(missing) + 20.)):
+        required = _RENDER_RESERVE_SEC
+        if self._asr_waiting_id != nxt.id:
+            required += 28. * len(missing)
+        if remaining < required:
             return False
         if self._asr_thread is not None:
             with self._lock:
@@ -992,16 +1002,11 @@ class LiveDJController:
                             self._log(f"交接完成，当前主播：{self.queue.playing.title}")
                     return
 
-                # 2. 尚未预备交接且存在已锁定 cued 或待播 upcoming：立刻锁定并预渲染 Deck A → Deck B
-                #    注意：长渐变速（12~16 小节）+ 4 小节交接 + ASR 缓存可能占用 45~75 秒；
-                #    延迟锁定过晚会导致 ramp_at 落到播放头之后而频繁降级为 4 秒硬 tail_crossfade。
-                #    这里在剩余 > 78 秒时留出早期动态换歌窗口，进入 78 秒内立刻预留充足余量走完整分轨混音。
+                # 2. 锁定下一首并预渲染交接。
                 if self.queue.cued is None and not self.queue.upcoming:
                     return
-                deck_a_end_mix = self.deck_a.mix_body_start_sec + len(self.deck_a.audio) / self.sr
-                remaining_mix = deck_a_end_mix - playhead_sec
                 if self.queue.cued is None:
-                    if remaining_mix > 78.0:
+                    if playhead_sec < handoff_lock_at(self.deck_a):
                         # 播放位置不参与排序。同一批曲目排到顺序稳定后，无需每 350ms 在主锁内重算。
                         # 用排序前的顺序做键，顺序有变时下一轮仍会继续检查。锁歌前始终最终重排。
                         key = (self.queue.playing.id if self.queue.playing else None,
@@ -1020,7 +1025,11 @@ class LiveDJController:
         finally:
             self._render_lock.release()
 
-        use_asr = self._handoff_asr(a_state, nxt, remaining_mix)
+        # 等待转写也不能错过最后的稳定窗口，已锁歌的后续轮询同样要检查。
+        deck_a_end_mix = a_state.mix_body_start_sec + len(a_state.audio) / self.sr
+        last_ramp = a_state.last_stable_ramp_mix_sec
+        deadline = deck_a_end_mix if last_ramp is None else min(deck_a_end_mix, last_ramp)
+        use_asr = self._handoff_asr(a_state, nxt, deadline - playhead_sec)
         if use_asr is None or not self._render_lock.acquire(blocking=False):
             return
         try:
@@ -1094,7 +1103,9 @@ class LiveDJController:
                     try:
                         chunk, critic_meta = _plan_and_render(safe_floor)
                     except Exception as exc:
-                        if remaining_mix < 25.0:
+                        if remaining_mix < 25.0 or isinstance(exc, UnstableExitError):
+                            if isinstance(exc, UnstableExitError):
+                                self._log(f"当前曲目尾段节拍不稳，保留下一首并采用短过渡：{nxt.title}")
                             cur_now = float(self.audio.telemetry.get("sample", 0)) / self.sr
                             chunk = render_short_handoff(
                                 a_state, nxt.track, nxt.path, nxt.clip,

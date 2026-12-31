@@ -22,7 +22,7 @@ from autodj import cache, cli, io, pipeline
 from autodj.analyze import stems
 from autodj.clip import _clip_from_start, _populate_clip_features, choose_clip
 from autodj.energy import acoustic_energy_vector
-from autodj.live.controller import LiveDJController, _waveform_peaks
+from autodj.live.controller import LiveDJController, _waveform_peaks, handoff_lock_at
 from autodj.live.library import LibraryManager
 from autodj.live.levels import live_track_gain, live_vocal_balance
 from autodj.live.renderer import render_first_deck, render_handoff_segment
@@ -96,7 +96,8 @@ def live(root, limit):
             if not i:
                 deck = render_first_deck(track, path, clip, gain, balance)
                 continue
-            floor = max(deck.a_floor, deck.body_start_sec + max(0., len(deck.audio)/sr - 78.) + 4.5)
+            body_elapsed = max(0., handoff_lock_at(deck) - deck.mix_body_start_sec)
+            floor = max(deck.a_floor, deck.body_start_sec + body_elapsed + 4.5)
             plan = plan_transition(deck.track, track, deck.clip, clip, deck.gain_db, 20*np.log10(gain),
                                    floor, deck.balance, balance, recent=[t['tech'] for t in transitions[-2:]])
             chunk = render_handoff_segment(deck, track, path, clip, gain, balance, plan)

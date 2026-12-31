@@ -673,9 +673,12 @@ def _level_of(c, t0: float, t1: float, lift_db: float = 0.0,
 
 def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
                floor: float, a_fade_sec: float | None = None, *,
-               early_exit: float | None = None) -> list[tuple[float, float, float]]:
+               early_exit: float | None = None,
+               stable_only: bool = False) -> list[tuple[float, float, float]]:
     """在 A 的片段里挑候选退出锚点(A 的本地时间轴),返回
     [(退出时刻, 该处本地 bar 长度, ramp 起点)]。
+
+    实时调度预估最后一次退场机会时用 stable_only，不能把兜底的试算点当作可用窗口。
 
     `floor` 是 A **自己进场的 crossfade 结束**的本地时刻。退出点必须在它之后,
     否则 ramp 会去切一段还没放出来的素材,成品的过渡时刻就不再单调递增 ——
@@ -700,6 +703,8 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
     lo = max(clip.start, floor) + bar * bars
     cand = local[(local >= lo) & (local <= want + bar)]
     if not len(cand):
+        if stable_only:
+            return []
         # 没有候选:floor 太靠后(此前进入点选得过晚)。退回 clip 末尾附近
         # 的 last resort。可能偏离网格 —— anchor_error 会记下,verify_mix
         # 的锚点检查就真的能失败。
@@ -735,7 +740,7 @@ def _pick_exit(grid, clip: Clip, bars: int, fade: int, bar: float,
             # 让排序有机会在节奏中断以前完成交接。
             if len(stable) >= EXIT_CANDIDATES and (early_exit is None or t0 <= early_exit):
                 break
-    if stable:
+    if stable or stable_only:
         return stable
 
     # 全都不稳定:退回**偏离最少**的那个,而不是默认位置。早期版本直接取默认
@@ -1163,6 +1168,10 @@ class _PlanMeasurements:
         return self._offsets[key]
 
 
+class UnstableExitError(ValueError):
+    """当前曲目的变速和交接窗口不稳定，不能据此判定下一首不可用。"""
+
+
 @measure('plan_transition')
 def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Clip,
                     ga_db: float, gb_db: float, a_floor: float = 0.0,
@@ -1437,14 +1446,15 @@ def plan_transition(a: TrackAnalysis, b: TrackAnalysis, a_clip: Clip, b_clip: Cl
         prev_a_fade = a_fade_sec
         a_fade_sec = fade * b_bar * ratio
         if nxt_bars == bars and nxt_fade == fade:
-            if not (a.grid.tempo_stable(ramp_at, t_exit + a_fade_sec)
-                    and b.grid.tempo_stable(b_start, b_start + fade * b_bar)):
+            stable_exit = a.grid.tempo_stable(ramp_at, t_exit + a_fade_sec)
+            if not stable_exit or not b.grid.tempo_stable(b_start, b_start + fade * b_bar):
                 if a_fade_sec > prev_a_fade + 1e-4:
                     # 最终精确倍率使窗口略微变长并越过一条小节线时，用更新后的真实
                     # a_fade_sec 再筛一轮候选，不放宽 tempo_stable 门禁。
                     visited.discard(state)
                     continue
-                raise ValueError(f"过渡最终窗口速度不稳定: {a.name} → {b.name}")
+                error = ValueError if stable_exit else UnstableExitError
+                raise error(f"过渡最终窗口速度不稳定: {a.name} → {b.name}")
             space = (plan_vocal_space(a, b, t_exit, b_start, b_bar, ratio, fade,
                                       ga_db, gb_db, bal_a, bal_b,
                                       lift_mix_bump(a.curves, t_exit-4., t_exit, bal_a),

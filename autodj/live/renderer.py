@@ -9,6 +9,7 @@ Deck A → Deck B 交接渲染器，**100% 复用既有验证通过的 DSP 模�
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 import subprocess
 import time
@@ -28,11 +29,13 @@ from autodj.phrases import exit_gain, protect_entry, select_exit, vocal_gain
 from autodj.render import (
     SEG_GAIN_BARS,
     SEG_GAIN_TRIM_DB,
+    TRANSITION_BARS_MIN,
     _decay,
     _level_of,
     _lift_span,
     _measure_after,
     _outgoing,
+    _pick_exit,
     lift_mix_bump,
 )
 from autodj.types import TrackAnalysis, Transition
@@ -56,6 +59,20 @@ class DeckRenderState:
     tail_gain: np.ndarray | None   # 与 `audio` 等长的历史平滑增益曲线（entry_gain × decay）
     mute_outgoing: bool = False    # 若本曲仅伴奏，退场时不得恢复人声
     vocal_entry: dict | None = None
+
+    @cached_property
+    def last_stable_ramp_mix_sec(self) -> float | None:
+        """变速曲目按常规 8+4 小节估计最晚起点。实际曲对仍由 plan_transition 校验。"""
+        grid = getattr(self.track, 'grid', None)
+        if grid is None or grid.tempo_stable(self.a_floor, self.clip.end):
+            return None
+        exits = _pick_exit(grid, self.clip, TRANSITION_BARS_MIN, 4, grid.bar_period,
+                           self.a_floor, stable_only=True)
+        if not exits:
+            return None
+        # 候选按时间倒序。ramp_at 在原曲时轴，调度用的是成品播放头。
+        _, _, ramp_at = exits[0]
+        return self.mix_body_start_sec + ramp_at - self.body_start_sec
 
 
 @dataclass
